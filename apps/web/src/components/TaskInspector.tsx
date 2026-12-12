@@ -1,0 +1,145 @@
+import { useEffect, useRef, useState } from 'react';
+import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare } from 'lucide-react';
+import type { AgentEvent } from '@agentdesk/shared';
+import type { Task, Terminal } from '../lib/api';
+import { useAction, useDesk, useResource } from '../lib/desk';
+import { active, statusText, tokens } from '../lib/state';
+import { DiffViewer } from './DiffViewer';
+import { clock, Loading, Modal, Notice, number, Status, Tabs } from './ui';
+
+function eventDetails(event: AgentEvent) {
+  switch (event.kind) {
+    case 'message': return { title: 'Agent', text: event.text, tone: 'cyan' };
+    case 'status': return { title: '状态更新', text: statusText[event.status], tone: 'violet' };
+    case 'diagnostic': return { title: '诊断 · ' + event.level, text: event.message, tone: event.level === 'error' ? 'rose' : 'muted' };
+    case 'permission_request': return { title: '权限请求 · ' + event.action, text: event.description, tone: 'amber' };
+    case 'usage': return { title: 'Token 用量', text: number(tokens(event.usage)) + ' Tokens', tone: 'muted' };
+    case 'tool_call': return { title: '调用 · ' + event.name, text: JSON.stringify(event.input, null, 2), tone: 'violet' };
+    case 'tool_result': return { title: '工具返回', text: JSON.stringify(event.output, null, 2), tone: event.isError ? 'rose' : 'emerald' };
+  }
+}
+
+function Timeline({ task }: { task: Task }) {
+  const { state, eventError, refresh } = useDesk();
+  const events = state.events[task.id];
+  const ref = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  useEffect(() => {
+    if (following.current && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [events]);
+  const rows: AgentEvent[] = [];
+  for (const event of events ?? []) {
+    const last = rows.at(-1);
+    if (event.kind === 'message' && last?.kind === 'message' && last.sessionId === event.sessionId) {
+      last.text += event.text;
+    } else rows.push({ ...event });
+  }
+  return <div ref={ref} className="scroll timeline grow" onScroll={({ currentTarget: el }) => {
+    following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 70;
+  }}>
+    <Notice error={eventError} retry={refresh}/>
+    <div className="entry"><div className="row"><b>任务指令</b><time>{clock(task.createdAt)}</time></div><pre>{task.prompt}</pre></div>
+    {events && events.length >= 600 && <small>显示最近 600 条事件</small>}
+    {rows.map((event, i) => {
+      const { title, text, tone } = eventDetails(event);
+      return <div key={i} className={'entry ' + tone}>
+        <div className="row"><b>{title}</b><time>{clock(event.timestamp)}</time></div>
+        <pre className={event.kind.startsWith('tool') ? 'code-box' : ''}>{text}</pre>
+      </div>;
+    })}
+    {active(task) && <div className="row cyan"><Activity/>{statusText[task.status]}</div>}
+  </div>;
+}
+
+function Contract({ task }: { task: Task }) {
+  const { api } = useDesk();
+  const plan = useResource(task.planId ?? '', async () =>
+    (await api.plans(task.projectId)).find(p => p.id === task.planId));
+  const fields = [
+    ['任务 ID', task.id], ['计划 ID', task.planId], ['执行节点', task.nodeId], ['Provider', task.providerId],
+    ['计划目标', plan.data?.objective],
+    ...(plan.data?.spec.sharedContracts.map(c => ['共享契约 · ' + c.id, c.description + '\n' + c.paths.join('\n')]) ?? []),
+    ['角色包', task.roleProfileId ?? '默认权限策略'], ['Worktree', task.worktreePath], ['分支', task.branchName],
+    ['写入范围', task.writeScope.join('\n') || '未指定'], ['验证命令', JSON.stringify(task.verifyCommand)],
+    ['预算 USD', task.budgetLimitUsd ?? '不限'], ['创建时间', new Date(task.createdAt).toLocaleString()],
+    ['任务指令', task.prompt], ['交叉审阅', task.reviewSummary],
+  ];
+  return <div className="scroll grow">
+    <Notice error={plan.error} retry={plan.reload}/>
+    <dl className="info">{fields.map(([key, value]) => value !== undefined &&
+      <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
+  </div>;
+}
+
+function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
+  const { run, busy, error } = useAction();
+  const [copied, setCopied] = useState(false);
+  const windows = spec.command.endsWith('.exe');
+  const quote = (s: string) => "'" + s.replaceAll("'", windows ? "''" : "'\\''") + "'";
+  const command = windows ? 'Set-Location -LiteralPath ' + quote(spec.cwd) + ' -ErrorAction Stop\n& ' +
+    [spec.command, ...spec.args].map(quote).join(' ') : 'cd ' + quote(spec.cwd) + ' && ' + [spec.command, ...spec.args].map(quote).join(' ');
+  return <Modal title="终端命令" close={close}>
+    <div className="stack">
+      <p>在执行节点的 {windows ? 'PowerShell' : 'Shell'} 中运行以下命令进入 Worktree。</p>
+      <textarea className="mono" readOnly rows={5} value={command} onFocus={e => e.target.select()}/>
+      <button className="primary" disabled={busy} onClick={() => run(async () => {
+        if (!navigator.clipboard) throw new Error('剪贴板不可用，请手动复制');
+        await navigator.clipboard.writeText(command);
+        setCopied(true);
+      })}><Copy/>{copied ? '已复制' : '复制命令'}</button>
+      <Notice error={error}/>
+    </div>
+  </Modal>;
+}
+
+const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
+export function TaskInspector({ task, review }: { task: Task; review?: () => void }) {
+  const { api, refresh, notify } = useDesk();
+  const [tab, setTab] = useState<typeof tabs[number]>('进度流');
+  const { run, busy, error } = useAction();
+  const [terminal, setTerminal] = useState<Terminal>();
+  const [prompt, setPrompt] = useState('');
+  const canPrompt = task.status === 'running' || task.status === 'awaiting_approval';
+  function send() {
+    if (!canPrompt || !prompt.trim()) return;
+    void run(async () => {
+      await api.prompt(task.id, prompt.trim());
+      setPrompt('');
+      notify('已将追加指令放入队列');
+    });
+  }
+  return <section className="panel inspector">
+    <div className="task-head stack">
+      <div className="row"><Status status={task.status}/><h2 className="truncate" title={task.title}>{task.title}</h2></div>
+      <div className="row muted"><Bot/><code>{task.providerId}</code><span>·</span><code>{task.nodeId}</code>
+        {task.branchName && <><GitBranch/><code className="truncate">{task.branchName}</code></>}
+      </div>
+      {review && <div className="row flex-wrap actions">
+        <button disabled={!task.worktreePath || busy} onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
+          <TerminalSquare/>终端命令</button>
+        <button disabled={task.status !== 'reviewing' || busy} onClick={review}><FileSearch/>交叉审阅</button>
+        {active(task) && <button className="danger ml-auto" disabled={busy} onClick={() => {
+          if (confirm('确定取消任务「' + task.title + '」？')) void run(async () => {
+            await api.cancel(task.id);
+            await refresh();
+            notify('任务已取消');
+          });
+        }}><CircleStop/>取消</button>}
+        {busy && <Loading text="处理中"/>}
+      </div>}
+    </div>
+    <Tabs tabs={tabs} current={tab} onChange={setTab}/>
+    <Notice error={error}/>
+    {tab === '进度流' ? <Timeline task={task}/> : tab === '实时 Diff' ? <DiffViewer task={task}/> : <Contract task={task}/>}
+    {review && <div className="composer">
+      <textarea rows={2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
+        placeholder={canPrompt ? '追加指令…  Ctrl + Enter 发送' : '运行中的任务可追加指令'} onKeyDown={e => {
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
+        }}/>
+      <button aria-label="发送追加指令" disabled={!canPrompt || busy || !prompt.trim()} className="primary" onClick={send}>
+        {busy ? <Braces/> : <ArrowUp/>}
+      </button>
+    </div>}
+    {terminal && <TerminalBox spec={terminal} close={() => setTerminal(undefined)}/>}
+  </section>;
+}
