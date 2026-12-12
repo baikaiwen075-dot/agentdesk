@@ -1,0 +1,13 @@
+# Already running a Dashboard-managed cloudflared tunnel on this Ubuntu 24.04 host?
+# Skip this file. Add just ONE Public Hostname in Cloudflare Zero Trust:
+# desk.example.com -> http://127.0.0.1:4790
+#
+# Locally managed tunnels only. Replace the UUID, credentials path and hostname.
+# For an existing config, insert just the hostname rule before the final catch-all.
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: desk.example.com
+    service: http://127.0.0.1:4790
+  - service: http_status:404

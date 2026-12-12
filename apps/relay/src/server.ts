@@ -72,7 +72,9 @@ export async function createRelayServer(options: RelayOptions = {}) {
     if (req.routeOptions.url === '/api/v1/*' && !validClient(bearer(req.headers.authorization))) {
       return reply.header('WWW-Authenticate', 'Bearer').code(401).send(unauthorized);
     }
-    const { origin, host: authority } = req.headers;
+    const { origin } = req.headers;
+    // With trustProxy disabled, Fastify reads Host or :authority and ignores X-Forwarded-Host.
+    const authority = req.host;
     if (origin && origin !== 'http://' + authority && origin !== 'https://' + authority) {
       return reply.code(403).send({ code: 'FORBIDDEN', message: 'Origin rejected' });
     }
@@ -82,6 +84,10 @@ export async function createRelayServer(options: RelayOptions = {}) {
       + "; style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'");
   });
   await app.register(websocket, { options: { maxPayload: MAX_RELAY_FRAME_BYTES } });
+  // ws writes the 101 response directly, bypassing Fastify's reply headers.
+  app.websocketServer.on('headers', headers => {
+    headers.push('Cache-Control: no-store');
+  });
 
   app.get('/relay/health', async () => tunnel.health());
   let attempts = 0;

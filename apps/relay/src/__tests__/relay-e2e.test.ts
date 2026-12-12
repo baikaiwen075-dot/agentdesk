@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
+import type { IncomingHttpHeaders } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
@@ -11,7 +12,7 @@ import {
   decodeRelayMessage, generateAccessToken, generatePairingCode, hashToken, RELAY_CLOSE_CODES,
 } from '@agentdesk/relay-protocol';
 import { contributor, decision, mock } from '../../../../packages/core/src/__tests__/fixtures.js';
-import { gitFixture } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
+import { gitFixture, temporaryDirectory } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
 import { parseFrame, type Push } from '../../../web/src/lib/ws.js';
 import { createRelayServer } from '../index.js';
 
@@ -20,6 +21,10 @@ const web = fileURLToPath(new URL('../../../web/', import.meta.url));
 const webDistDir = join(web, 'dist');
 const auth = (token: string) => ({ authorization: 'Bearer ' + token });
 const frame = (token: string, nodeId?: string) => JSON.stringify({ type: 'auth', version, token, nodeId });
+const cloudflare = {
+  host: 'desk.example.com', origin: 'https://desk.example.com', 'x-forwarded-proto': 'https',
+  'cf-ray': '0123456789abcdef-KUL', 'cf-connecting-ip': '192.0.2.10',
+};
 
 async function rejected(url: string, first?: string) {
   const socket = new WebSocket(url);
@@ -32,6 +37,70 @@ async function rejected(url: string, first?: string) {
 }
 
 describe('AgentDesk mobile relay', () => {
+  it.each([true, false])('sends Access headers only when configured, including on reconnect (enabled=%s)', async enabled => {
+    const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'] });
+    const url = (await relay.start()).replace('http:', 'ws:');
+    const upgrades: IncomingHttpHeaders[] = [];
+    relay.server.on('upgrade', request => {
+      if (request.url === '/ws/daemon') upgrades.push(request.headers);
+    });
+    const access = enabled ? { cfAccessClientId: 'fixture.access', cfAccessClientSecret: 'fixture-secret' } : undefined;
+    let daemon: Awaited<ReturnType<typeof createDaemonServer>> | undefined;
+    try {
+      daemon = await createDaemonServer({
+        dataDir: temporaryDirectory(), providers: [mock],
+        relay: { url, token: 'daemon', reconnectMinMs: 40, ...access },
+      });
+      const online = async () => (await relay.inject('/relay/health')).json<{ daemonConnected: boolean }>().daemonConnected;
+      await vi.waitUntil(online, wait);
+      for (const socket of relay.websocketServer.clients) socket.terminate();
+      await vi.waitUntil(() => upgrades.length >= 2 && online(), wait);
+      for (const headers of upgrades) {
+        expect(headers['cf-access-client-id']).toBe(access?.cfAccessClientId);
+        expect(headers['cf-access-client-secret']).toBe(access?.cfAccessClientSecret);
+        expect(headers['sec-websocket-extensions']).toBeUndefined();
+        expect(headers.authorization).toBeUndefined();
+      }
+    } finally {
+      await daemon?.close();
+      await relay.close();
+    }
+  }, 30_000);
+
+  it('accepts Cloudflare HTTPS and WS traffic while enforcing origin, authentication and no-store', async () => {
+    const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'] });
+    const ws = (await relay.start()).replace('http:', 'ws:');
+    const mobile = new WebSocket(ws + '/ws', { headers: cloudflare });
+    let cacheControl: string | undefined;
+    mobile.once('upgrade', response => { cacheControl = response.headers['cache-control']; });
+    try {
+      await once(mobile, 'open');
+      mobile.send(frame('mobile'));
+      expect(cacheControl).toBe('no-store');
+      // Exercise Fastify's authority fallback without an HTTP/1.1 Host header.
+      const client = await relay.injectWS('/ws', {
+        headers: { ':authority': cloudflare.host, origin: cloudflare.origin, ...auth('mobile') },
+      });
+      client.terminate();
+      const health = await relay.inject({ url: '/relay/health', headers: cloudflare });
+      expect(health.statusCode).toBe(200);
+      expect(health.headers['cache-control']).toBe('no-store');
+      expect(health.headers['content-security-policy']).toContain("connect-src 'self' wss://desk.example.com;");
+      const api = await relay.inject({ url: '/api/v1/health', headers: cloudflare });
+      expect(api.statusCode).toBe(401);
+      expect(api.headers['cache-control']).toBe('no-store');
+      const spoofed = { ...cloudflare, origin: 'https://other.example.com', 'x-forwarded-host': 'other.example.com' };
+      for (const url of ['/api/v1/health', '/relay/health', '/ws']) {
+        const rejected = await relay.inject({ url, headers: { ...spoofed, ...auth('mobile') } });
+        expect(rejected.statusCode).toBe(403);
+        expect(rejected.headers['cache-control']).toBe('no-store');
+      }
+    } finally {
+      mobile.terminate();
+      await relay.close();
+    }
+  });
+
   it('authenticates, pairs once and runs an approved Git task over real HTTP and WebSocket connections', async () => {
     // CI runs tests before the workspace build. Exercise the actual Vite bundle on a clean checkout too.
     if (!existsSync(join(webDistDir, 'index.html'))) {
@@ -98,6 +167,12 @@ describe('AgentDesk mobile relay', () => {
       await vi.waitUntil(async () => (await health()).nodes[0]?.status === 'online', wait);
       expect(await health()).toMatchObject({ daemonConnected: true, nodes: [{ id: 'local-win' }] });
       expect(await (await api('/health')).json()).toEqual({ ok: true, version, nodeId: 'local-win' });
+      const proxied = await relay.inject({ url: '/api/v1/health', headers: { ...cloudflare, ...auth(token) } });
+      expect(proxied.statusCode).toBe(200);
+      expect(proxied.headers['cache-control']).toBe('no-store');
+      const page = await relay.inject({ url: '/', headers: cloudflare });
+      expect(page.body).toBe(index);
+      expect(page.headers['content-security-policy']).toContain("connect-src 'self' wss://desk.example.com;");
       const mobile = new WebSocket(ws + '/ws');
       const second = new WebSocket(ws + '/ws', { headers: auth(clientToken) });
       sockets.push(mobile, second);

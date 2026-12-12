@@ -2,15 +2,60 @@ import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentDeskStore } from '@agentdesk/core';
 import { RelayMessageSchema, type PermissionRequest } from '@agentdesk/shared';
 import { contributor, decision, mock, reviewer, subtask } from '../../../../packages/core/src/__tests__/fixtures.js';
 import { git, gitFixture, temporaryDirectory, write } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
-import { createDaemonServer } from '../index.js';
+import { createDaemonServer, relayConfig, relayFromEnv } from '../index.js';
 
 const timeout = { timeout: 20_000, interval: 50 };
 const providers = [mock, reviewer, contributor];
+
+describe('Cloudflare Access relay configuration', () => {
+  const base = { url: 'wss://desk.example.com', token: 'daemon' };
+  const idKey = 'AGENTDESK_CF_ACCESS_CLIENT_ID';
+  const secretKey = 'AGENTDESK_CF_ACCESS_CLIENT_SECRET';
+  const access = { cfAccessClientId: 'test.access', cfAccessClientSecret: 'test-secret' };
+
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('keeps Access optional and requires a configured relay when credentials are present', () => {
+    vi.stubEnv('AGENTDESK_RELAY_URL', undefined).stubEnv('AGENTDESK_RELAY_TOKEN', undefined);
+    vi.stubEnv(idKey, undefined).stubEnv(secretKey, undefined);
+    expect(relayFromEnv()).toBeUndefined();
+    vi.stubEnv(idKey, access.cfAccessClientId).stubEnv(secretKey, access.cfAccessClientSecret);
+    expect(relayFromEnv).toThrow('Set both AGENTDESK_RELAY_URL and AGENTDESK_RELAY_TOKEN');
+    vi.stubEnv('AGENTDESK_RELAY_URL', base.url).stubEnv('AGENTDESK_RELAY_TOKEN', base.token);
+    expect(relayFromEnv()).toEqual({ ...base, ...access });
+    vi.stubEnv(idKey, undefined).stubEnv(secretKey, undefined);
+    expect(relayFromEnv()).toEqual(base);
+    expect(relayConfig(base).headers).toBeUndefined();
+  });
+
+  it('requires both credentials and rejects blank, split or unsafe header values from either source', () => {
+    vi.stubEnv('AGENTDESK_RELAY_URL', base.url).stubEnv('AGENTDESK_RELAY_TOKEN', base.token);
+    for (const invalid of [undefined, '', ' ', ' leading', 'trailing ', 'two words', 'a\tb', 'a\r', 'b\n', 'a\r\nX: b', 'a,b']) {
+      const error = invalid === undefined ? 'Set both ' + idKey + ' and ' + secretKey : 'non-blank single tokens';
+      for (const pair of [{ ...access, cfAccessClientId: invalid }, { ...access, cfAccessClientSecret: invalid }]) {
+        vi.stubEnv(idKey, pair.cfAccessClientId).stubEnv(secretKey, pair.cfAccessClientSecret);
+        expect(relayFromEnv).toThrow(error);
+        expect(() => relayConfig({ ...base, ...pair })).toThrow(error);
+      }
+    }
+  });
+
+  it('requires WSS for remote Access upgrades and keeps secrets out of the URL', () => {
+    const config = relayConfig({ ...base, ...access, url: 'https://desk.example.com' });
+    expect(config.url.href).toBe('wss://desk.example.com/ws/daemon');
+    expect(config.headers).toEqual({
+      'CF-Access-Client-Id': access.cfAccessClientId, 'CF-Access-Client-Secret': access.cfAccessClientSecret,
+    });
+    for (const url of ['ws://desk.example.com', 'http://desk.example.com', 'ws://localhost.example.com']) {
+      expect(() => relayConfig({ ...base, ...access, url })).toThrow('Remote relay connections require wss://');
+    }
+  });
+});
 
 describe('AgentDesk local daemon', () => {
   it('validates HTTP input, exposes nodes and probes, manages durable assets and projects, isolates SPA routes', async () => {

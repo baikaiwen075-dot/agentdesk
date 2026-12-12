@@ -4,17 +4,17 @@
 
 ## 中文部署指南
 
-适用 OCI Ampere ARM64 和 AMD/Intel x64。示例域名 `desk.example.com` 请全部替换成自己的子域名。Windows 的 Git、SQLite 和 CLI 留在本机，Windows 只向云端发起 WSS 连接。云端可以读取经过中继的任务、diff 和审批信息，并能调用本地控制 API。**请把中继主机和手机令牌当作具备本机执行权限的凭据边界。** 选择 Cloudflare 代理模式时，Cloudflare 也会终止 TLS。
+推荐使用 **Cloudflare Tunnel**。已有隧道时只需新增一条主机名规则，无需开放入站端口。没有 Cloudflare 的用户可选 **Caddy 自动 HTTPS**。下文用 `desk.example.com` 代表你的子域名。
 
-### 1. 准备 OCI 和域名
+Windows 的 Git、SQLite 和 CLI 留在本机，只向中继发起出站 WSS 连接。中继能调用本地控制 API，中继和 TLS 终止方（使用 Tunnel 时包括 Cloudflare）能读取任务、diff 和审批信息。**手机令牌具有完整 API 权限，请只使用可信的中继和设备。**
 
-1. 给 Ubuntu 24.04 实例分配公网 IPv4，在 Cloudflare 新建 `A` 记录 `desk`。没有配置 IPv6 时不要添加 AAAA。默认推荐 **DNS only**，浏览器直接与 Caddy 建立 TLS。
-2. 在 VCN 的安全列表或实例 NSG 放行入站 TCP 80、443。DNS only 的公网 IPv4 来源可用 `0.0.0.0/0`，SSH 仅允许自己的管理地址。保留 OCI 原有系统规则。不要开放 4789、4790 或 Windows 入站端口。[OCI 安全规则](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securityrules.htm)
-3. 以普通用户登录，准备系统级 Node.js ≥ 22.19（`/usr/bin` 或 `/usr/local/bin`）、仓库指定的 pnpm、Git、Caddy 2 和 `netfilter-persistent`。选择与 CPU 架构匹配的 Node。可参考 [Caddy 官方 Ubuntu 安装步骤](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)。
+### 1. 准备 Ubuntu
+
+适用 OCI Ubuntu 24.04 LTS（Ampere ARM64 或 AMD/Intel x64）。以普通用户登录，准备 Git、与 CPU 架构匹配的系统级 Node.js ≥ 22.19（`/usr/bin` 或 `/usr/local/bin`）和 `package.json` 指定的 pnpm。保留 OCI 系统规则，SSH 仅允许自己的管理地址。两种方案都不要把 4789、4790 暴露到公网。
 
 ### 2. 构建与安装
 
-首次安装在专用目录创建可信副本。将 `REPOSITORY_URL` 换成自己的仓库地址。已有副本时从 `cd` 开始。不要在会记录终端内容的 CI 或共享会话中首次安装。
+首次安装在专用目录创建可信副本。将 `REPOSITORY_URL` 换成自己的仓库地址。已有副本时从 `cd` 开始。请使用私密且不记录输出的终端。下方命令默认选择方案 A，选方案 B 时在安装命令末尾加 `--caddy`。脚本只打印所选方案的发布步骤，不修改代理或防火墙。
 
 ```bash
 sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /opt/agentdesk
@@ -30,7 +30,27 @@ curl -fsS http://127.0.0.1:4790/relay/health
 
 脚本用普通用户构建 shared、relay-protocol、web 和 relay，通过 sudo 安装并启动 [systemd 服务](agentdesk-relay.service)。服务使用动态低权限用户，内存上限 512 MiB，项目文件须可读。`/etc/agentdesk/relay.env` 归 root 所有，权限 0600，保存两种独立凭据的 SHA-256 摘要。初次生成时立即把终端中的手机链接和 Windows 片段转存到安全位置。重复运行会重建并重启服务，保留原有凭据。初次检查出现 `daemonConnected: false` 属正常现象。
 
-### 3. Ubuntu 防火墙与 Caddy
+### 3. 发布中继
+
+#### 方案 A（推荐）：Cloudflare Tunnel（零开放端口，可复用已有 `cloudflared` 隧道）
+
+**同一台 Ubuntu 24.04 已运行由控制台管理的隧道时，只需添加一条 Public Hostname。** 在 Cloudflare Zero Trust 控制台选择已有隧道，打开 **Routes → Add route → Published application**（部分界面称为 Public Hostname），保存下列映射。子域名填 `desk`，选择自己的域名，服务类型选 HTTP，地址填 `127.0.0.1:4790`。
+
+```text
+desk.example.com -> http://127.0.0.1:4790
+```
+
+Path 和 HTTP Host Header 留空，保留公网 `Host` 和全部路径。同一条规则覆盖 PWA、`/api`、`/relay`、`/ws` 和 `/ws/daemon`。无需再装一个连接器、创建指向实例 IP 的 A 记录、开放入站 80/443 或修改 `iptables`。[Tunnel 仅主动向外连接](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/)。如果限制出站流量，检查连接器能否访问 Cloudflare 的 7844 端口。
+
+- **没有隧道**时，先将域名接入 Cloudflare，按[控制台指南](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)创建隧道，在中继所在主机安装并启动 `cloudflared`，连接成功后添加上面的规则。妥善保管连接器安装命令中的令牌。
+- **本地管理隧道**时，参照 [cloudflared-config.yml.example](cloudflared-config.yml.example) 填写 UUID、凭据文件路径和域名。已有配置只需在末尾兜底规则前合并站点规则。使用默认配置路径时运行 `cloudflared tunnel ingress validate`，按[本地管理指南](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)为主机名配置隧道 DNS 并启动或重启连接器。
+- 保持 [WebSockets](https://developers.cloudflare.com/network/websockets/) 开启。浏览器可通过 HTTPS 使用 HTTP/2，`cloudflared` 到本机 HTTP 服务保留默认 HTTP/1.1，[HTTP/2 回源需要 HTTPS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/)。中继每 25 秒发送 WebSocket ping。中继对 `/api`、`/ws`、`/relay` 及各自子路径返回 `Cache-Control: no-store`。若有自定义缓存规则，请让这些路径绕过缓存，避免覆盖[默认缓存行为](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/)。
+
+**可选的 Cloudflare Access 登录保护**。为整个 `desk.example.com` 创建自托管 Access 应用，设置 **Allow** 策略，仅允许指定人员登录。为 Windows 守护进程创建独立的 [Service Token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)，另加一条 **Service Auth** 策略，只包含该令牌。保留默认的两个认证头，按第 4 节配置 Windows。Access 与 AgentDesk 各自验证身份，仍需保留守护进程和手机各自的 AgentDesk 令牌。
+
+#### 方案 B（备选）：Caddy 自动 HTTPS
+
+不用 Cloudflare 时运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com --caddy`。为实例分配公网 IPv4，在自己的 DNS 服务商处把 `desk` 的 A 记录指向实例，未配置 IPv6 时不要添加 AAAA。安装 [Caddy 2](https://caddyserver.com/docs/install#debian-ubuntu-raspbian) 和 `netfilter-persistent`。仅此方案需要在 [OCI 安全列表或 NSG](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securityrules.htm) 和主机防火墙放行入站 TCP 80、443。
 
 先检查 `sudo iptables -L INPUT -n --line-numbers`。安装脚本会打印以下 IPv4 命令，请先确认不会覆盖现有来源限制。自定义规则应将允许规则放在适当的拒绝规则之前。启用 IPv6 时也需配置独立的 IPv6 规则。不要清空现有防火墙。[OCI Ubuntu 防火墙说明](https://docs.oracle.com/en-us/iaas/Content/developer/apache-on-ubuntu/01oci-ubuntu-apache-summary.htm)
 
@@ -42,9 +62,9 @@ sudo netfilter-persistent save
 
 用 `sudoedit /etc/caddy/Caddyfile` 合并 [示例站点块](Caddyfile.example)，保留其他站点。`reverse_proxy` 自动转发两条 WebSocket 路径，保留原始路径和 Authorization。[Caddy 反向代理](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
-| Cloudflare 模式 | Caddy 与证书 |
+| DNS 模式 | Caddy 与证书 |
 | --- | --- |
-| **DNS only** 灰云 | 只改域名，保持 `tls` 行为注释。公网 80/443 可达后 Caddy 自动申请及续期受信任证书，例如 Let's Encrypt。[自动 HTTPS](https://caddyserver.com/docs/automatic-https) |
+| 普通 DNS 或 **DNS only** | 只改域名，保持 `tls` 行为注释。公网 80/443 可达后 Caddy 自动申请及续期受信任证书，例如 Let's Encrypt。[自动 HTTPS](https://caddyserver.com/docs/automatic-https) |
 | **Proxied** 橙云 | 在 Cloudflare 创建匹配域名的 [Origin CA 证书](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)，把 PEM 和私钥分别放在 `/etc/caddy/desk.pem`、`/etc/caddy/desk.key`，权限 `root:caddy 0640`。启用示例 `tls` 行，选择 [Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/)，开启 WebSockets，禁用 API 与配对缓存。建议把源站入站限制到 Cloudflare 网段。该证书仅用于回源，切回灰云前先换成公信证书。 |
 
 ```bash
@@ -63,13 +83,22 @@ AGENTDESK_RELAY_URL=wss://desk.example.com
 AGENTDESK_RELAY_TOKEN=<首次安装输出的守护进程令牌>
 ```
 
+仅启用 Cloudflare Access 时，在同一文件中追加以下两行。两项必须同时设置，值不能留空、包含空白或换行。未启用时省略两行。请勿将 Service Token 放入手机、仓库或 Ubuntu 的 `relay.env`。
+
+```dotenv
+AGENTDESK_CF_ACCESS_CLIENT_ID=<Service Token 的 Client ID>
+AGENTDESK_CF_ACCESS_CLIENT_SECRET=<Service Token 的 Client Secret>
+```
+
+守护进程会在每次向 `/ws/daemon` 建立 WSS 连接时发送 `CF-Access-Client-Id` 和 `CF-Access-Client-Secret`，无需人工登录。轮换 Service Token 后更新该文件并重启守护进程。
+
 从仓库根目录运行 PowerShell 命令。若原守护进程正运行，请先正常退出。
 
 ```powershell
 node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
 ```
 
-确认 `/relay/health` 返回 `daemonConnected: true` 和在线节点。在可信手机浏览器通过 HTTPS 打开安装脚本给出的 `https://desk.example.com/#token=<手机令牌>`，可添加到主屏幕。网页会清除地址栏片段并在该浏览器本地保留访问令牌。独立 PWA 若没有共享浏览器存储，可在“连接设置”重新输入手机令牌。清空令牌保存可退出本机。审批前核对任务、命令、目标路径和 diff。设备丢失时务必按下文在服务器撤销令牌。
+在可信手机浏览器访问 `https://desk.example.com/relay/health`，启用 Access 时先完成 Zero Trust 登录。确认返回 `daemonConnected: true` 和在线节点后，在同一浏览器打开安装脚本给出的 `https://desk.example.com/#token=<手机令牌>`，可添加到主屏幕。网页会清除地址栏片段并在该浏览器本地保留访问令牌。独立 PWA 若没有共享浏览器存储，可在“连接设置”重新输入手机令牌。清空令牌保存可退出本机。审批前核对任务、命令、目标路径和 diff。设备丢失时务必按下文在服务器撤销令牌。
 
 ### 5. 运维与配对
 
@@ -83,8 +112,55 @@ node --input-type=module -e 'import {randomBytes,createHash} from "node:crypto";
 
 ## English
 
-1. Use an OCI Ubuntu 24.04 ARM64 or x64 VM with public IPv4. Point the Cloudflare `desk` A record to it. Allow TCP 80 and 443 in the [OCI NSG or security list](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securityrules.htm), restrict SSH to your administrative IP and leave both AgentDesk ports private. Keep OCI system rules intact.
-2. Install Git, system-wide Node.js ≥ 22.19, the pnpm version pinned in `package.json`, Caddy 2 and netfilter-persistent. Use the [build commands above](#2-构建与安装) as the ordinary owner of a trusted, readable `/opt/agentdesk` checkout. Replace the repository URL and hostname. Run the installer in a private terminal. It builds the runtime and PWA, writes only SHA-256 hashes to root-only `/etc/agentdesk/relay.env` and starts the 512 MiB systemd service. Save the two credentials securely on first display. Later runs keep the hashes.
-3. Review the IPv4 INPUT rules and the printed commands before applying them. Allow both ports ahead of the final reject, preserving source restrictions. Merge [the site block](Caddyfile.example) into `/etc/caddy/Caddyfile`. **DNS only** enables [automatic public HTTPS](https://caddyserver.com/docs/automatic-https). **Proxied** can use a matching [Origin CA certificate](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/) and key readable by Caddy, the uncommented `tls` line and [Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/). Enable WebSockets, bypass API caching and restrict origin access. Validate and reload Caddy using the commands above.
-4. Build on Windows. Save the printed `AGENTDESK_RELAY_URL` and `AGENTDESK_RELAY_TOKEN` outside Git. Run `node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js`. Check `https://desk.example.com/relay/health` for an online daemon. Windows needs outbound WSS only. Open the printed HTTPS `#token=` link on a trusted phone, add it to the home screen and check the action, paths and diff before approving. The browser retains the token locally.
-5. The client token grants **full daemon API access**, including task dispatch. Trust the relay host and each TLS terminator with this data. Revoke by removing its digest from `RELAY_CLIENT_TOKEN_HASHES` and restarting `agentdesk-relay`. For a new credential use the generator above privately, keeping the first line on the device and the second on the server. Optional `RELAY_PAIRING_CODE` allows a single `POST /relay/pair` per process. Remove it from the environment file before restart to prevent reuse. Paired clients are memory-only. For durable access add a separate hash. Inspect `sudo journalctl -u agentdesk-relay -n 50` on failure. Check task state before retrying timed-out writes.
+### Install on Ubuntu 24.04 LTS
+
+Use an OCI ARM64 or x64 VM. Keep SSH restricted to your administrative IP and ports 4789 and 4790 private. Install Git, system-wide Node.js ≥ 22.19 and the pnpm version pinned in `package.json`. Run the [build and install commands](#2-构建与安装) as the ordinary owner of a trusted, readable `/opt/agentdesk` checkout. Replace the repository URL and hostname. Choose one of the installer modes below.
+
+Use a private terminal. The installer builds the relay and PWA, stores only SHA-256 digests of the two tokens in root-only `/etc/agentdesk/relay.env` (0600) and starts the 512 MiB [systemd service](agentdesk-relay.service). Save the credentials securely on first display. Later runs keep them. Check `curl -fsS http://127.0.0.1:4790/relay/health`. Expect `daemonConnected: false` until Windows connects. The selected mode changes the printed instructions only. Configure the proxy yourself.
+
+### Option A (recommended) · Cloudflare Tunnel
+
+```bash
+bash deploy/ubuntu24/install-relay.sh desk.example.com
+```
+
+**Already running a dashboard-managed `cloudflared` tunnel on this Ubuntu host?** Reuse it. In Cloudflare Zero Trust select the tunnel, then **Routes → Add route → Published application** (Public Hostname). Add one rule covering all paths.
+
+```text
+desk.example.com -> http://127.0.0.1:4790
+```
+
+Select HTTP and leave Path and HTTP Host Header blank to preserve the public hostname. This covers the PWA, API and both WebSockets. [Tunnel connects outbound](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/). No public origin IP, inbound 80/443, OCI ingress or `iptables` changes are needed. With restricted egress, check that the connector can reach Cloudflare on port 7844.
+
+- For a new tunnel, add your domain to Cloudflare, [create the tunnel and install the connector](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/) on the relay host, then add the same rule. Keep the connector token private.
+- For a locally managed tunnel, adapt [the ingress example](cloudflared-config.yml.example) with your UUID, credentials path and hostname. Merge the route before the final catch-all in an existing config. With the default config path, run `cloudflared tunnel ingress validate`, [route DNS to the tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/) and start or restart the connector.
+- Enable [WebSockets](https://developers.cloudflare.com/network/websockets/). The relay pings every 25 seconds. Browser HTTPS can use HTTP/2. Keep HTTP/1.1 for the local HTTP service because [HTTP/2 to origin requires HTTPS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/). The relay returns `Cache-Control: no-store` under `/api`, `/ws` and `/relay`. Exclude those paths and their descendants from custom cache rules that override [origin directives](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/).
+
+**Optional Cloudflare Access.** Protect the entire hostname with a self-hosted Access application. Add an **Allow** policy for authorized people and a **Service Auth** policy limited to a dedicated Windows daemon [Service Token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/). Keep the default two authentication headers. Access supplements both AgentDesk tokens.
+
+### Option B · Caddy automatic HTTPS without Cloudflare
+
+```bash
+bash deploy/ubuntu24/install-relay.sh desk.example.com --caddy
+```
+
+Point your DNS A record at the VM's public IPv4 address. Install [Caddy 2](https://caddyserver.com/docs/install#debian-ubuntu-raspbian) and `netfilter-persistent`. Only this option requires inbound TCP 80 and 443 in the [OCI NSG or security list](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securityrules.htm) and Ubuntu firewall. Review the printed IPv4 commands before applying them. Preserve existing restrictions and configure IPv6 separately if used. Merge [the site block](Caddyfile.example) into `/etc/caddy/Caddyfile`, replace the domain and leave `tls` commented for [automatic public HTTPS](https://caddyserver.com/docs/automatic-https). Validate, enable and reload Caddy with the commands above.
+
+### Connect Windows and your phone
+
+Build on Windows and save the two printed daemon settings in `%USERPROFILE%\.agentdesk\relay.env`, readable only by your account. Add the last two lines **only for Cloudflare Access**. Both values must be present and contain no whitespace. Keep them off phones, the relay and Git.
+
+```dotenv
+AGENTDESK_RELAY_URL=wss://desk.example.com
+AGENTDESK_RELAY_TOKEN=<daemon-token>
+AGENTDESK_CF_ACCESS_CLIENT_ID=<service-token-client-id>
+AGENTDESK_CF_ACCESS_CLIENT_SECRET=<service-token-client-secret>
+```
+
+From the Windows repository root, start the daemon with `node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js`. Windows only needs outbound WSS. When configured, each daemon upgrade sends `CF-Access-Client-Id` and `CF-Access-Client-Secret` automatically. Restart the daemon after rotating credentials.
+
+Visit `https://desk.example.com/relay/health` on a trusted phone, sign in to Access if enabled and confirm `daemonConnected: true`. In that browser, open the printed HTTPS `#token=` link, add it to the home screen and check the action, paths and diff before approving. The browser retains the token locally.
+
+### Operations and pairing
+
+The client token grants **full daemon API access**, including task dispatch. Trust the relay host and each TLS terminator with this data. Revoke by removing its digest from `RELAY_CLIENT_TOKEN_HASHES` and restarting `agentdesk-relay`. For a new credential use the generator above privately, keeping the first line on the device and the second on the server. Optional `RELAY_PAIRING_CODE` allows a single `POST /relay/pair` per process. Remove it from the environment file before restart to prevent reuse. Paired clients are memory-only. For durable access add a separate hash. Inspect `sudo journalctl -u agentdesk-relay -n 50` on failure. Check task state before retrying timed-out writes.

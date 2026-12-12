@@ -27,8 +27,9 @@ node .\apps\daemon\dist\cli.js
 Desktop browser ── HTTP / WS ──► Windows daemon 127.0.0.1:4789
                                  ├── SQLite · Permission Gate · Cost Calculator
                                  ├── Git worktrees · ACP / headless CLI
-                                 └── outbound WSS /ws/daemon ──────────┐
-Mobile PWA ── HTTPS / WSS ──► desk.example.com ──► Caddy ──► Relay 127.0.0.1:4790
+                                 └── outbound WSS /ws/daemon ──┐
+Mobile PWA ── HTTPS / WSS ─────────────────────────────────────► desk.example.com
+                                                               └── Cloudflare Tunnel or Caddy ──► Relay 127.0.0.1:4790
 ```
 
 | Location | Responsibility |
@@ -40,7 +41,7 @@ Mobile PWA ── HTTPS / WSS ──► desk.example.com ──► Caddy ──�
 | `packages/relay-protocol` | Token hashing, strict frames and correlated HTTP-over-WS requests. |
 | `apps/daemon` · `apps/relay` | Local HTTP/WS control, optional outbound bridge, authenticated remote proxy and static hosting. |
 | `apps/web` | Desktop Mission Control, Plan Studio, Review & Merge, Asset Hub, Telemetry & Nodes. Mobile approvals, monitoring and dispatch. |
-| `deploy/ubuntu24` | Caddy, systemd, installer and OCI networking guide. |
+| `deploy/ubuntu24` | Cloudflare Tunnel, optional Caddy, systemd, installer and OCI networking guide. |
 
 ## Providers
 
@@ -61,15 +62,16 @@ Billing and privacy defaults describe the selected account profile. Set the Muse
 
 ## Oracle Cloud 与手机审批
 
-1. 按[双语部署指南](deploy/ubuntu24/README.md)准备 Ubuntu 24.04 LTS（ARM64/x64）、Cloudflare 子域名、Caddy 和普通用户拥有的 `/opt/agentdesk`。在已安装锁定依赖的副本中运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com`。安装程序只在首次运行时显示凭据。
-2. 使用 Caddy 提供 HTTPS。只为本服务开放 TCP 80/443，保留 Windows 出站 WSS。把安装程序打印的 `AGENTDESK_RELAY_URL=wss://desk.example.com` 和 `AGENTDESK_RELAY_TOKEN` 保存到当前用户专用的配置文件，在 Windows 仓库根目录执行下方命令。
+1. 按[双语部署指南](deploy/ubuntu24/README.md)准备 Ubuntu 24.04 LTS（ARM64/x64）和已安装锁定依赖的 `/opt/agentdesk`。以普通用户运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com`，将域名换成自己的子域名。凭据只在首次安装时显示。
+2. **推荐 Cloudflare Tunnel，零新增入站端口。** 若同机已有由控制台管理的 `cloudflared` 隧道，只需在 Zero Trust 添加一条 Public Hostname 规则 `desk.example.com → http://127.0.0.1:4790`。无需开放 80/443 或修改 `iptables`。没有 Cloudflare 时可在安装命令末尾加 `--caddy`，按提示配置 Caddy 自动 HTTPS 和 TCP 80/443 入站规则。
+3. 把安装程序打印的 `AGENTDESK_RELAY_URL=wss://desk.example.com` 和 `AGENTDESK_RELAY_TOKEN` 保存到仅当前用户可读的 `%USERPROFILE%\.agentdesk\relay.env`。若启用 Cloudflare Access，再按指南填写 Service Token 的 ID 和 Secret。Windows 只需出站 WSS。在 Windows 仓库根目录运行下方命令。
 
 ```powershell
 node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
 ```
 
-3. 在 `https://desk.example.com/relay/health` 确认 `daemonConnected` 为 `true`。用手机打开初次生成的 `https://desk.example.com/#token=<手机令牌>` 并添加到主屏幕。打开“审批”检查请求、目标文件和差异，再批准或拒绝。也可通过“任务”和“派单”查看进度或发起新任务。
-4. 中继对 `/api/v1/*` 逐次校验 Bearer 令牌。`/ws` 验证手机身份后同步节点、任务、事件和审批。`POST /relay/pair` 可选的一次性配对只在本次服务运行期间有效。断线后守护进程自动重连，离线时请求返回 503。
+4. 用手机访问 `https://desk.example.com/relay/health`，如启用 Access，先完成登录。确认 `daemonConnected` 为 `true` 后，在同一浏览器打开首次生成的 `https://desk.example.com/#token=<手机令牌>` 并添加到主屏幕。打开“审批”检查请求、目标文件和差异，再批准或拒绝。也可通过“任务”和“派单”查看进度或发起新任务。
+5. 中继对 `/api/v1/*` 逐次校验 Bearer 令牌。`/ws` 验证手机身份后同步节点、任务、事件和审批。`POST /relay/pair` 可选的一次性配对只在本次服务运行期间有效。断线后守护进程自动重连，离线时请求返回 503。
 
 **安全范围**　手机令牌具备完整 API 权限，浏览器会在本机保存它。只在可信设备上使用。中继和 TLS 终止方能接触明文请求，包含代码差异和任务信息。中继保存令牌哈希。需要撤销、轮换或排查超时时，见[运维与配对](deploy/ubuntu24/README.md#5-运维与配对)。
 

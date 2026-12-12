@@ -4,6 +4,8 @@ set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 domain=${1:-desk.example.com}
+mode=${2:-}
+(( $# <= 2 )) && [[ -z $mode || $mode == --caddy ]] || fail 'Usage: install-relay.sh [hostname] [--caddy]'
 [[ $domain =~ ^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}$ ]] || fail 'Pass a DNS hostname without scheme or path.'
 (( EUID != 0 )) || fail 'Run as the checkout owner. Only system installation uses sudo.'
 source /etc/os-release
@@ -58,7 +60,7 @@ ENV
   sudo chmod 0600 "$env_file"
   printf '\nKeep these private. Only SHA-256 digests were installed on the relay.\n'
   printf 'Mobile PWA  https://%s/#token=%s\n' "$domain" "$client"
-  printf 'Windows .env (daemon only)\nAGENTDESK_RELAY_URL=wss://%s\nAGENTDESK_RELAY_TOKEN=%s\n\n' "$domain" "$daemon"
+  printf 'Windows relay.env (daemon only)\nAGENTDESK_RELAY_URL=wss://%s\nAGENTDESK_RELAY_TOKEN=%s\n\n' "$domain" "$daemon"
   unset daemon client
 fi
 
@@ -78,6 +80,19 @@ for (let i = 0; i < 20; i++) {
 console.error('Relay health check failed. Inspect sudo journalctl -u agentdesk-relay -n 50');
 process.exitCode = 1;
 NODE
+if [[ $mode != --caddy ]]; then
+  cat <<GUIDE
+Relay is up. Cloudflare Tunnel (recommended)
+In Cloudflare Zero Trust, reuse the cloudflared tunnel on this host and add one Public Hostname (Published application) rule:
+$domain -> http://127.0.0.1:4790
+Leave Path and HTTP Host Header empty. No inbound ports 80/443 or iptables changes are needed.
+For locally managed tunnels see deploy/ubuntu24/cloudflared-config.yml.example.
+For optional Cloudflare Access and Windows service token setup see deploy/ubuntu24/README.md.
+GUIDE
+  exit 0
+fi
+
+printf 'Merge deploy/ubuntu24/Caddyfile.example into /etc/caddy/Caddyfile for %s.\n' "$domain"
 cat <<'GUIDE'
 Relay is up. Configure Caddy and OCI ingress (TCP 80/443 only for this service).
 Review INPUT first. These IPv4 commands are printed, never run automatically.

@@ -11,15 +11,32 @@ import {
 export interface RelayBridgeOptions {
   url: string;
   token: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
 }
 
+function cfAccessCredentials(cfAccessClientId?: string, cfAccessClientSecret?: string) {
+  if (cfAccessClientId === undefined && cfAccessClientSecret === undefined) return undefined;
+  if (cfAccessClientId === undefined || cfAccessClientSecret === undefined) {
+    throw new Error('Set both AGENTDESK_CF_ACCESS_CLIENT_ID and AGENTDESK_CF_ACCESS_CLIENT_SECRET');
+  }
+  // Allow only a single visible ASCII value per header. Never echo credentials in errors.
+  for (const value of [cfAccessClientId, cfAccessClientSecret]) {
+    if (typeof value !== 'string' || !/^[\x21-\x7e]+$/.test(value) || value.includes(',')) {
+      throw new Error('Cloudflare Access client ID and secret must be non-blank single tokens without whitespace');
+    }
+  }
+  return { cfAccessClientId, cfAccessClientSecret };
+}
+
 export function relayFromEnv(): RelayBridgeOptions | undefined {
   const { AGENTDESK_RELAY_URL: url, AGENTDESK_RELAY_TOKEN: token } = process.env;
-  if (!url && !token) return undefined;
+  const access = cfAccessCredentials(process.env.AGENTDESK_CF_ACCESS_CLIENT_ID, process.env.AGENTDESK_CF_ACCESS_CLIENT_SECRET);
+  if (!url && !token && !access) return undefined;
   if (!url || !token) throw new Error('Set both AGENTDESK_RELAY_URL and AGENTDESK_RELAY_TOKEN');
-  return { url, token };
+  return { url, token, ...access };
 }
 
 export function relayConfig(options: RelayBridgeOptions) {
@@ -38,7 +55,12 @@ export function relayConfig(options: RelayBridgeOptions) {
     throw new Error('Use a relay URL without credentials, query or fragment and a separate token');
   }
   url.pathname = url.pathname.replace(/\/(?:ws\/daemon\/?)?$/, '') + '/ws/daemon';
-  return { url, token: options.token, min, max };
+  const access = cfAccessCredentials(options.cfAccessClientId, options.cfAccessClientSecret);
+  const headers = access && {
+    'CF-Access-Client-Id': access.cfAccessClientId,
+    'CF-Access-Client-Secret': access.cfAccessClientSecret,
+  };
+  return { url, token: options.token, min, max, headers };
 }
 
 type Rpc = Extract<RelayMessage, { type: 'rpc_request' }>;
@@ -70,6 +92,7 @@ export class RelayBridge {
 
   private connect() {
     const socket = new WebSocket(this.config.url, {
+      headers: this.config.headers, followRedirects: false,
       handshakeTimeout: 10_000, maxPayload: MAX_RELAY_FRAME_BYTES, perMessageDeflate: false,
     });
     this.socket = socket;

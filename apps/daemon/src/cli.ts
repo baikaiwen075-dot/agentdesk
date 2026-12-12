@@ -16,6 +16,8 @@ const { values } = parseArgs({
 const relay = relayFromEnv();
 // Providers, Git hooks and verification commands inherit the daemon environment.
 delete process.env.AGENTDESK_RELAY_TOKEN;
+delete process.env.AGENTDESK_CF_ACCESS_CLIENT_ID;
+delete process.env.AGENTDESK_CF_ACCESS_CLIENT_SECRET;
 const app = await createDaemonServer({
   relay,
   host: values.host, port: values.port === undefined ? undefined : Number(values.port),
