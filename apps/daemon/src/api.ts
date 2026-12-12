@@ -6,7 +6,7 @@ import {
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
-import { deleteAsset, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
+import { deleteAsset, discoverLocalMcpServers, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
 import {
   CreatePlanSchema, DispatchPlanSchema, DispatchTaskSchema, GeneratePlanSchema, MergeTaskSchema, NewProjectSchema,
   summarizeUsage, type AgentDeskOrchestrator,
@@ -196,12 +196,18 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
       mcps: [...library.mcpServers.values()], profiles: [...library.profiles.values()],
     };
   });
+  app.get('/assets/mcps/discover', async (req, reply) => {
+    z.object({}).strict().parse(req.query);
+    reply.header('Cache-Control', 'no-store');
+    return { discovered: discoverLocalMcpServers() };
+  });
   for (const group of ['rules', 'mcps', 'profiles'] as const) {
     const path = '/assets/' + group + '/:id';
     app.put(path, async (req) => {
       const id = pathId(req);
       const body = z.record(z.unknown()).parse(req.body);
-      return saveAsset(assetsDir, group, id, { id, ...body });
+      const { createOnly } = z.object({ createOnly: z.literal('1').optional() }).strict().parse(req.query);
+      return saveAsset(assetsDir, group, id, { id, ...body }, !!createOnly);
     });
     app.delete(path, async (req, reply) => {
       empty.parse(req.body);

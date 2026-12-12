@@ -1,5 +1,5 @@
 import type {
-  AgentEvent, ApprovalRecord, CostSummary, McpServerConfig, NodeDescriptor, PermissionDecision,
+  AgentEvent, ApprovalRecord, CostSummary, DiscoveredMcpServer, McpServerConfig, NodeDescriptor, PermissionDecision,
   OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
   RepositoryInspection, SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
 } from '@agentdesk/shared';
@@ -180,8 +180,9 @@ export function createApi(token = '') {
     decide: (id: string, data: Decision) =>
       request<Approval>('/approvals/' + segment(id) + '/decide', 'POST', data),
     assets: () => request<Assets>('/assets'),
-    saveAsset: <G extends WritableGroup>(group: G, value: Asset<G>) =>
-      request<Asset<G>>('/assets/' + group + '/' + segment(value.id), 'PUT', value),
+    discoverMcps: () => request<{ discovered: DiscoveredMcpServer[] }>('/assets/mcps/discover'),
+    saveAsset: <G extends WritableGroup>(group: G, value: Asset<G>, createOnly = false) =>
+      request<Asset<G>>('/assets/' + group + '/' + segment(value.id) + (createOnly ? '?createOnly=1' : ''), 'PUT', value),
     deleteAsset: (group: WritableGroup, id: string) => request<void>('/assets/' + group + '/' + segment(id), 'DELETE'),
     summary: (filter: UsageFilter = {}) => request<Summary>('/telemetry/summary' + query(filter)),
     usage: (filter: UsageFilter = {}) => request<Usage[]>('/telemetry/usage' + query(filter)),

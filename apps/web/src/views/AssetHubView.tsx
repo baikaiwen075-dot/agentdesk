@@ -1,16 +1,21 @@
-import { useState } from 'react';
-import { Boxes, Cpu, FilePenLine, Library, Plus, Radar, Trash2 } from 'lucide-react';
+import { useState, type ComponentProps } from 'react';
 import {
-  McpServerConfigSchema, RISK_LEVELS, RoleProfileSchema, RuleAssetSchema, type ProbeResult, type RoleProfile,
+  BookOpenCheck, BookOpenText, Boxes, BrainCircuit, ChartNoAxesColumnIncreasing, Check, Cloud, Cpu, DatabaseZap,
+  Download, FilePenLine, FolderOpen, Github, Globe2, Library, Network, NotebookText, PanelsTopLeft, Plus, Radar,
+  Search, Terminal, Trash2, type LucideIcon,
+} from 'lucide-react';
+import {
+  type McpServerConfig, RISK_LEVELS, RoleProfileSchema, RuleAssetSchema, type ProbeResult, type RoleProfile,
 } from '@agentdesk/shared';
 import type { Asset, Assets, WritableGroup } from '../lib/api';
+import { McpModal } from '../components/McpModal';
+import { formatCommandLine, MCP_CATEGORIES, MCP_PRESETS, type McpPreset } from '../lib/mcp';
 import { useAction, useDesk } from '../lib/desk';
 import { Empty, Field, Loading, Modal, Notice, Tabs } from '../components/ui';
 
 const labels = { rules: 'Rules / AGENTS.md', skills: 'Skills', mcps: 'MCP Servers', profiles: '角色包 Profiles' };
 const groups = Object.keys(labels) as (keyof Assets)[];
-const secret = '${secret:NAME}';
-const title = (asset: Asset) => 'name' in asset ? asset.name : asset.id;
+type EditorGroup = Exclude<WritableGroup, 'mcps'>;
 
 function ProbeCards() {
   const { state, api } = useDesk();
@@ -70,27 +75,19 @@ function ProfileFields({ profile }: { profile?: RoleProfile }) {
   </>;
 }
 
-function AssetEditor({ group, value, close }: { group: WritableGroup; value?: Asset; close: () => void }) {
+function AssetEditor({ group, value, close }: { group: EditorGroup; value?: Asset<EditorGroup>; close: () => void }) {
   const { api, assets, library, notify } = useDesk();
   const { busy, error, run } = useAction();
-  const mcp = value && 'transport' in value ? value : undefined;
-  const [transport, setTransport] = useState(mcp?.transport ?? 'stdio');
   async function submit(data: FormData) {
     const get = (key: string) => String(data.get(key) ?? '').trim();
     const id = get('id');
     const name = get('name');
     if (!value && assets[group].some(asset => asset.id === id)) throw new Error('该 ID 已存在，请使用编辑功能');
-    function json(field: string, fallback: string) {
-      try { return JSON.parse(get(field) || fallback) as unknown; }
-      catch { throw new Error(field + ' 需要有效的 JSON'); }
-    }
     const parsed = group === 'rules' ? RuleAssetSchema.safeParse({ id, name, content: data.get('content') }) :
-      group === 'profiles' ? RoleProfileSchema.safeParse({
+      RoleProfileSchema.safeParse({
         id, name, ruleIds: data.getAll('ruleIds'), skillIds: data.getAll('skillIds'), mcpServerIds: data.getAll('mcpServerIds'),
         permissionPolicy: { low: get('low'), medium: get('medium'), high: get('high') },
-      }) : McpServerConfigSchema.safeParse(transport === 'stdio' ? {
-        id, transport, command: get('command'), args: json('args', '[]'), env: json('env', '{}'),
-      } : { id, transport, url: get('url'), headers: json('headers', '{}') });
+      });
     if (!parsed.success) throw new Error('请检查字段 · ' + parsed.error.issues.map(i => i.path.join('.')).join(', '));
     await api.saveAsset(group, parsed.data);
     library.reload();
@@ -104,40 +101,133 @@ function AssetEditor({ group, value, close }: { group: WritableGroup; value?: As
       void run(() => submit(data));
     }}>
       <Field label="资产 ID"><input name="id" className="mono" required defaultValue={value?.id} readOnly={!!value}/></Field>
-      {group !== 'mcps' && <Field label="名称"><input required name="name" defaultValue={value && title(value)}/></Field>}
+      <Field label="名称"><input required name="name" defaultValue={value?.name}/></Field>
       {group === 'rules' && <Field label="规则正文 · Markdown"><textarea name="content" required rows={10} className="mono"
         defaultValue={value && 'content' in value ? value.content : ''}/></Field>}
       {group === 'profiles' && <ProfileFields profile={value && 'permissionPolicy' in value ? value : undefined}/>}
-      {group === 'mcps' && <>
-        <Field label="传输方式"><select value={transport} onChange={e => setTransport(e.target.value as typeof transport)}>
-          <option value="stdio">stdio</option><option value="streamable_http">streamable_http</option>
-        </select></Field>
-        {transport === 'stdio' ? <div className="stack" key="stdio">
-          <Field label="可执行文件"><input className="mono" required name="command" defaultValue={mcp?.transport === 'stdio' ? mcp.command : ''}/></Field>
-          <Field label="参数 · JSON 数组"><textarea className="mono" name="args"
-            defaultValue={JSON.stringify(mcp?.transport === 'stdio' ? mcp.args : [])}/></Field>
-          <Field label="环境变量 · JSON 对象"><textarea className="mono" name="env" rows={4}
-            defaultValue={JSON.stringify(mcp?.transport === 'stdio' ? mcp.env : {}, null, 2)}/></Field>
-        </div> : <div className="stack" key="http">
-          <Field label="服务 URL"><input type="url" required name="url" placeholder="https://example.com/mcp"
-            defaultValue={mcp?.transport === 'streamable_http' ? mcp.url : ''}/></Field>
-          <Field label="请求头 · JSON 对象"><textarea className="mono" name="headers" rows={4}
-            defaultValue={JSON.stringify(mcp?.transport === 'streamable_http' ? mcp.headers ?? {} : {}, null, 2)}/></Field>
-        </div>}
-        <p className="amber">在环境变量或请求头中使用 <code>{secret}</code> 引用密钥，请勿保存明文密钥。</p>
-      </>}
       <Notice error={error}/>
       <button className="primary" disabled={busy}>{busy ? <Loading text="保存中"/> : '保存资产'}</button>
     </form>
   </Modal>;
 }
 
-export function AssetHubView() {
+const presetIcons: Record<string, LucideIcon> = {
+  context7: BookOpenText, deepwiki: BookOpenCheck, github: Github, notion: NotebookText,
+  linear: ChartNoAxesColumnIncreasing, 'cloudflare-docs': Cloud, supabase: DatabaseZap,
+  playwright: PanelsTopLeft, 'sequential-thinking': BrainCircuit, memory: Network, filesystem: FolderOpen,
+};
+
+function summary(config: McpServerConfig) {
+  return config.transport === 'stdio' ? formatCommandLine(config) : config.url;
+}
+
+export function McpServers() {
   const { api, assets, library, notify } = useDesk();
-  const [group, select] = useState<keyof Assets>('rules');
-  const [editor, edit] = useState<{ group: WritableGroup; value?: Asset }>();
   const { busy, run, error } = useAction();
-  function remove(group: WritableGroup, id: string) {
+  const [modal, open] = useState<Omit<ComponentProps<typeof McpModal>, 'close'>>();
+  const [query, search] = useState('');
+  const [discovering, setDiscovering] = useState(false);
+  const [category, filter] = useState('全部');
+  const disabled = busy || library.loading || !!library.error;
+  const installed = new Map(assets.mcps.map(config => [config.id.toLowerCase(), config]));
+  const matches = (...words: string[]) => words.join(' ').toLowerCase().includes(query.trim().toLowerCase());
+  const presets = MCP_PRESETS.filter(preset => (category === '全部' || category === preset.category)
+    && matches(preset.name, preset.id, preset.category, preset.description, summary(preset.config)));
+  const connected = assets.mcps.filter(config => matches(config.id, summary(config),
+    MCP_PRESETS.find(item => item.id === config.id.toLowerCase())?.name ?? ''));
+
+  function connect(preset: McpPreset) {
+    const existing = installed.get(preset.id);
+    if (existing) return open({ value: existing });
+    if (preset.requiresSetup) return open({ preset });
+    void run(async () => {
+      try {
+        await api.saveAsset('mcps', preset.config, true);
+        notify('已连接 ' + preset.name);
+      } finally { library.reload(); }
+    });
+  }
+
+  function remove(id: string) {
+    if (confirm('确认删除 MCP「' + id + '」？引用它的角色包可能需要更新。')) void run(async () => {
+      await api.deleteAsset('mcps', id);
+      library.reload();
+      notify('已删除 ' + id);
+    });
+  }
+
+  return <div className="mcp-hub stack">
+    <div className="row mcp-toolbar">
+      <label className="mcp-search"><Search/>
+        <input type="search" aria-label="搜索 MCP" placeholder="搜索已添加或精选 MCP…" value={query}
+          onChange={e => search(e.target.value)}/>
+      </label>
+      <button disabled={disabled} onClick={() => void run(async () => {
+        setDiscovering(true);
+        try { open(await api.discoverMcps()); }
+        finally { setDiscovering(false); }
+      })}>
+        {discovering ? <Loading text="正在查找"/> : <><Download/>从本机导入</>}</button>
+      <button className="primary" disabled={disabled} onClick={() => open({})}><Plus/>连接自定义 MCP</button>
+    </div>
+    <Notice error={library.error ?? error} retry={library.error ? library.reload : undefined}/>
+    <section className="stack">
+      <h2>已连接的 MCP <span className="count">{connected.length}</span></h2>
+      {library.loading && !assets.mcps.length ? <Loading/> : !connected.length ?
+        <p className="mcp-empty muted">{query.trim() ? '没有匹配的已连接 MCP' : '暂无连接，可以从下方精选列表添加 MCP。'}</p> :
+        <div className="mcp-connected">{connected.map(config => {
+          const remote = config.transport === 'streamable_http';
+          return <div className="row" key={config.id}>
+            <div className="grow">
+              <div className="row flex-wrap"><h3>{config.id}</h3>
+                <span className={'pill ' + (remote ? 'cyan' : 'violet')}>{remote ? <><Globe2/>远程 HTTP</> : <><Terminal/>本地命令</>}</span>
+              </div>
+              <code className="truncate" title={summary(config)}>{summary(config)}</code>
+            </div>
+            <button className="icon" title="编辑" aria-label={'编辑 ' + config.id} disabled={disabled}
+              onClick={() => open({ value: config })}><FilePenLine/></button>
+            <button className="icon rose" title="删除" aria-label={'删除 ' + config.id} disabled={disabled}
+              onClick={() => remove(config.id)}><Trash2/></button>
+          </div>;
+        })}</div>}
+    </section>
+    <section className="stack">
+      <div className="row flex-wrap justify-between">
+        <h2>精选常用 MCP <small>点 + 一键连接</small></h2>
+        <div className="row mcp-categories" role="group" aria-label="MCP 分类">
+          {['全部', ...MCP_CATEGORIES].map(name => <button key={name} aria-pressed={category === name}
+            onClick={() => filter(name)}>{name}</button>)}
+        </div>
+      </div>
+      <div className="mcp-grid">
+        {presets.map(preset => {
+          const Icon = presetIcons[preset.id] ?? Boxes;
+          const added = installed.has(preset.id);
+          const action = added ? '编辑' : preset.requiresSetup ? '配置' : '一键连接';
+          return <button key={preset.id} className="mcp-card" data-id={preset.id} disabled={disabled}
+            aria-label={action + ' ' + preset.name} title={preset.hint ?? summary(preset.config)} onClick={() => connect(preset)}>
+            <span className="row"><span className="mcp-logo"><Icon/></span><strong>{preset.name}</strong>
+              {added ? <span className="pill emerald"><Check/>已连接</span> : <span className="mcp-add"><Plus/></span>}
+            </span>
+            <span className="mcp-description">{preset.description}</span>
+            <span className="row mcp-meta">{preset.config.transport === 'stdio' ? <><Terminal/>本地命令</> : <><Globe2/>远程 HTTP</>}
+              {!added && preset.requiresSetup && <span className="amber">{preset.id === 'github' ? '需配置密钥' : '需指定目录'}</span>}
+            </span>
+          </button>;
+        })}
+      </div>
+      {!presets.length && <p className="muted">没有匹配的精选 MCP，请尝试其他关键词或分类。</p>}
+    </section>
+    {modal && <McpModal {...modal} close={() => open(undefined)}/>}
+  </div>;
+}
+
+export function AssetHubView({ initialGroup = 'rules' }: { initialGroup?: keyof Assets }) {
+  const { api, assets, library, notify } = useDesk();
+  const [group, select] = useState<keyof Assets>(initialGroup);
+  const [editor, edit] = useState<{ group: EditorGroup; value?: Asset<EditorGroup> }>();
+  const { busy, run, error } = useAction();
+  function remove(group: EditorGroup, id: string) {
     if (confirm('确认删除资产「' + id + '」？引用它的角色包可能需要更新。')) void run(async () => {
       await api.deleteAsset(group, id);
       library.reload();
@@ -147,26 +237,27 @@ export function AssetHubView() {
   return <div className="page stack">
     <ProbeCards/>
     <div className="row justify-between mt-3"><h1><Library/>资产中心</h1>
-      {group !== 'skills' && <button disabled={library.loading || !!library.error} onClick={() => edit({ group })}>
+      {group !== 'skills' && group !== 'mcps' && <button disabled={library.loading || !!library.error} onClick={() => edit({ group })}>
         <Plus/>新建资产</button>}</div>
     <section className="panel">
       <Tabs tabs={groups.map(g => labels[g])} current={labels[group]} onChange={tab => select(groups.find(g => labels[g] === tab)!)}/>
-      <Notice error={library.error ?? error} retry={library.reload}/>
-      {library.loading && <div className="p-4"><Loading/></div>}
-      {group === 'skills' && <p className="p-4 muted">Skills 由 daemon 读取。请在全局资产目录的 skills 子目录中维护 SKILL.md。</p>}
-      {!assets[group].length && !library.loading && <Empty icon={Boxes} title={'暂无 ' + labels[group]}/>}
-      {assets[group].map(asset => <div className="asset-row row" key={asset.id}>
-        <div className="grow min-w-0">
-          <h3>{'name' in asset ? asset.name : asset.id}</h3><code className="muted">{asset.id}</code>
-          <p className="truncate">{'content' in asset ? asset.content : 'sourceDir' in asset ? asset.sourceDir :
-            'transport' in asset ? asset.transport + ' · ' + (asset.transport === 'stdio' ? asset.command : new URL(asset.url).origin) :
-            RISK_LEVELS.map(level => level + ' → ' + asset.permissionPolicy[level]).join('　')}</p>
-        </div>
-        {group !== 'skills' && !('sourceDir' in asset) && <>
-          <button disabled={busy} onClick={() => edit({ group, value: asset })}><FilePenLine/>编辑</button>
-          <button disabled={busy} className="danger" onClick={() => remove(group, asset.id)}><Trash2/>删除</button>
-        </>}
-      </div>)}
+      {group === 'mcps' ? <McpServers/> : <>
+        <Notice error={library.error ?? error} retry={library.reload}/>
+        {library.loading && <div className="p-4"><Loading/></div>}
+        {group === 'skills' && <p className="p-4 muted">Skills 由 daemon 读取。请在全局资产目录的 skills 子目录中维护 SKILL.md。</p>}
+        {!assets[group].length && !library.loading && <Empty icon={Boxes} title={'暂无 ' + labels[group]}/>}
+        {assets[group].map(asset => <div className="asset-row row" key={asset.id}>
+          <div className="grow min-w-0">
+            <h3>{asset.name}</h3><code className="muted">{asset.id}</code>
+            <p className="truncate">{'content' in asset ? asset.content : 'sourceDir' in asset ? asset.sourceDir :
+              RISK_LEVELS.map(level => level + ' → ' + asset.permissionPolicy[level]).join('　')}</p>
+          </div>
+          {group !== 'skills' && !('sourceDir' in asset) && <>
+            <button disabled={busy} onClick={() => edit({ group, value: asset })}><FilePenLine/>编辑</button>
+            <button disabled={busy} className="danger" onClick={() => remove(group, asset.id)}><Trash2/>删除</button>
+          </>}
+        </div>)}
+      </>}
     </section>
     {editor && <AssetEditor {...editor} close={() => edit(undefined)}/>}
   </div>;

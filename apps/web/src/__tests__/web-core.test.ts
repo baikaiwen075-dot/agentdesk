@@ -2,9 +2,16 @@ import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  McpServerConfigSchema, type McpServerConfig,
   PROTOCOL_VERSION as version, type AgentEvent, type NodeDescriptor, type PermissionRequest, type Project, type ProviderManifest,
 } from '@agentdesk/shared';
 import { App } from '../App';
+import { McpModal } from '../components/McpModal';
+import { AssetHubView } from '../views/AssetHubView';
+import {
+  deriveMcpIdFromCommand, deriveMcpIdFromUrl, formatCommandLine, MCP_PRESETS, parseMcpJsonSnippet,
+  planMcpImports, recordToRows, rowsToRecord, splitCommandLine, validateMcp,
+} from '../lib/mcp';
 import { AutoReviewSelect, executionOptions } from '../components/TaskFields';
 import { ProjectModal, RepositoryHint } from '../components/ProjectModal';
 import { QuickTaskForm } from '../components/QuickTaskModal';
@@ -41,6 +48,183 @@ const event: AgentEvent = { ...context, kind: 'message', text: '你好' };
 const push = (frame: Push) => parseFrame(JSON.stringify(frame));
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+describe('MCP connection and import', () => {
+  const preset = (id: string) => MCP_PRESETS.find(item => item.id === id)!;
+  const close = () => undefined;
+  function render(child: ReactNode, mcps: McpServerConfig[] = []) {
+    function Workspace() {
+      const desk = useDeskModel('');
+      const value = { ...desk, assets: { ...desk.assets, mcps }, library: { ...desk.library, loading: false } };
+      return createElement(DeskContext.Provider, { value }, child);
+    }
+    return renderToStaticMarkup(createElement(Workspace));
+  }
+
+  it('ships 11 distinct, schema-valid presets and reserves tokens and directory grants for review', () => {
+    expect(new Set(MCP_PRESETS.map(item => item.id)).size).toBe(11);
+    expect(MCP_PRESETS.filter(item => item.requiresSetup).map(item => item.id)).toEqual(['github', 'filesystem']);
+    for (const item of MCP_PRESETS) {
+      expect(item.config.id).toBe(item.id);
+      expect(McpServerConfigSchema.parse(item.config)).toEqual(item.config);
+      if (!item.requiresSetup) expect(validateMcp(item.config)).toEqual(item.config);
+    }
+    expect(preset('github').config).toMatchObject({ headers: { Authorization: 'Bearer ${secret:GITHUB_TOKEN}' } });
+    expect(() => validateMcp(preset('filesystem').config)).toThrow('允许访问的目录');
+  });
+
+  it.each([
+    ['https://mcp.context7.com/mcp', 'context7'], ['https://docs.mcp.cloudflare.com/mcp', 'cloudflare'],
+    ['https://api.example.com/v1/mcp', 'example'], ['http://localhost:8123', 'localhost'],
+    ['https://internal.EXAMPLE.co.uk/mcp', 'example'], ['javascript:void(0)', ''], ['invalid', ''],
+  ])('derives a portable server ID from %s', (input, id) => {
+    expect(deriveMcpIdFromUrl(input)).toBe(id);
+  });
+
+  it.each([
+    ['npx -y @playwright/mcp@latest', 'playwright'], ['npx -y @modelcontextprotocol/server-memory', 'memory'],
+    ['uvx mcp-server-fetch', 'fetch'], ['"C:\\Program Files\\nodejs\\npx.cmd" -y my-mcp', 'my-mcp'],
+    ['node "./my server.js"', 'my-server'], ['npm exec @example/mcp@1.2.3', 'example'],
+  ])('derives a portable server ID from %s', (input, id) => {
+    expect(deriveMcpIdFromCommand(input)).toBe(id);
+  });
+
+  it('parses quoted Windows paths and empty arguments without expanding shell syntax', () => {
+    expect(splitCommandLine('"C:\\Program Files\\nodejs\\npx.cmd" -y my-mcp --dir "D:\\My Docs"')).toEqual({
+      command: 'C:\\Program Files\\nodejs\\npx.cmd', args: ['-y', 'my-mcp', '--dir', 'D:\\My Docs'],
+    });
+    expect(splitCommandLine("  uvx \t'my tool' --flag='有 空格' '' && $HOME  ")).toEqual({
+      command: 'uvx', args: ['my tool', '--flag=有 空格', '', '&&', '$HOME'],
+    });
+    const command = { command: 'D:\\my tools\\node.exe', args: ['a "quoted" word', '', '\\\\host\\my path\\', "it's", 'a\\"b'] };
+    expect(splitCommandLine(formatCommandLine(command))).toEqual(command);
+    expect(() => splitCommandLine("'broken")).toThrow('引号未闭合');
+    expect(() => splitCommandLine('npx "abc')).toThrow('引号未闭合');
+    expect(() => splitCommandLine(' ')).toThrow('启动命令');
+    expect(() => splitCommandLine('a\nb')).toThrow('一行');
+    for (const input of ['x'.repeat(100), '工具', '@unknown/pkg@2', 'con.exe']) {
+      expect(deriveMcpIdFromCommand(input)).toMatch(/^[a-z0-9_-]{1,32}$/);
+    }
+  });
+
+  it('normalizes Claude, Cursor, Gemini, Antigravity, bare maps and single snippets before preview', () => {
+    const url = 'https://mcp.example.com/mcp';
+    const imported = parseMcpJsonSnippet(JSON.stringify({ mcpServers: {
+      alpha: { url, type: 'http', headers: {
+        Authorization: 'Bearer raw-demo', 'x-API-Key': 'raw-demo', 'x-access-token': 'raw-demo',
+        'Secret-Field': 'raw-demo', 'X-password': 'raw-demo', Accept: 'text/plain',
+      } },
+      ag: { serverUrl: url, type: 'streamable-http' },
+      gem: { httpUrl: url, type: 'streamable_http' },
+      local: { type: 'stdio', command: 'node', env: { TEST: 'raw-demo', GOOD: '${secret:KEEP}', NODE_ENV: 'production' } },
+    } }));
+    expect(JSON.stringify(imported)).not.toContain('raw-demo');
+    expect(imported[0]?.config).toMatchObject({ transport: 'streamable_http', headers: {
+      Authorization: 'Bearer ${secret:ALPHA_AUTHORIZATION}', 'x-API-Key': '${secret:ALPHA_X_API_KEY}', Accept: 'text/plain',
+    } });
+    expect(imported[0]?.redactedSecrets).toHaveLength(5);
+    for (const item of imported.slice(1, 3)) expect(item.config).toMatchObject({ url, transport: 'streamable_http' });
+    expect(imported[3]).toEqual({ config: { id: 'local', transport: 'stdio', command: 'node', args: [],
+      env: { TEST: '${secret:TEST}', GOOD: '${secret:KEEP}', NODE_ENV: '${secret:NODE_ENV}' } }, redactedSecrets: ['TEST', 'NODE_ENV'] });
+    expect(parseMcpJsonSnippet('{"abc":{"command":"node"}}')[0]?.config.id).toBe('abc');
+    expect(parseMcpJsonSnippet(JSON.stringify({ url }))[0]?.config.id).toBe('example');
+    expect(parseMcpJsonSnippet('{"command":"uvx","args":["mcp-server-fetch"]}')[0]?.config.id).toBe('fetch');
+    expect(parseMcpJsonSnippet('{"id":"one","command":"tool"}')[0]?.config.id).toBe('one');
+  });
+
+  it('rejects malformed input, plaintext credentials and conflicting transports without echoing the input', () => {
+    for (const input of ['{"raw-demo":', '{}', '[]', '{"command":"node","args":[1]}', '{"url":"file:///root"}',
+      '{"command":"node","type":"http"}', '{"command":"tool","url":"https://test.invalid"}',
+      '{"command":"node","args":["--token","raw-demo"]}', '{"url":"https://test.invalid/?key=raw-demo"}']) {
+      expect(() => parseMcpJsonSnippet(input)).toThrow(/^(?!.*raw-demo).+/);
+    }
+    expect(() => validateMcp({ id: 'x', transport: 'streamable_http', url: 'https://example.org',
+      headers: { Authorization: 'Bearer raw-demo' } })).toThrow('密钥引用');
+    const env = { FOO: '${secret:FOO}', LANG: 'zh-CN' };
+    expect(rowsToRecord(recordToRows(env), 'env')).toEqual(env);
+    expect(() => rowsToRecord([{ key: 'bad key', value: '1' }], 'env')).toThrow('环境变量名');
+    expect(() => rowsToRecord([{ key: 'token', value: '${secret:2}' }], 'headers')).toThrow('密钥引用格式');
+    expect(() => rowsToRecord(recordToRows({ Foo: '', foo: '' }), 'headers')).toThrow('重复');
+  });
+
+  it('skips installed and repeated IDs, allowing a different local source to be selected', () => {
+    const items = parseMcpJsonSnippet('{"ABC":{"command":"one"},"abc":{"command":"two"},"memory":{"command":"three"}}');
+    const installed = [preset('memory').config];
+    expect(planMcpImports(items, installed).map(e => e.duplicate)).toEqual([false, true, true]);
+    expect(planMcpImports(items, installed, new Set([0])).map(e => e.selected)).toEqual([false, true, false]);
+  });
+
+  it('keeps distinct references after normalization and shows existing secret dependencies', () => {
+    const items = parseMcpJsonSnippet(JSON.stringify({ id: 'one', url: 'https://example.org', headers: {
+      'X-Key': 'demo1', X_Key: 'demo2', 'X-Other': '${secret:ONE_X_KEY}', Authorization: 'Bearer ${secret:MY_TOKEN}',
+    } }));
+    expect(items[0]?.redactedSecrets).toEqual(['ONE_X_KEY_2', 'ONE_X_KEY_3']);
+    expect(planMcpImports(items, [])[0]?.references).toEqual(['ONE_X_KEY_2', 'ONE_X_KEY_3', 'ONE_X_KEY', 'MY_TOKEN']);
+    const html = render(createElement(McpModal, { close, discovered: [{ ...items[0]!, source: 'codex' }] }));
+    expect(html).toContain('MY_TOKEN');
+    expect(html).not.toContain('demo1');
+  });
+
+  it('renders one URL input by default, native collapsed settings, stdio, JSON and setup modes', () => {
+    const html = render(createElement(McpModal, { close }));
+    for (const label of ['远程网址', '本地命令', '粘贴 JSON', '其他设置', 'MCP 服务器网址', '连接并保存']) expect(html).toContain(label);
+    expect(html).toContain('type="url"');
+    expect(html).not.toMatch(/<details[^>]*open|<textarea/);
+    const local = render(createElement(McpModal, { close, initialMode: 'stdio' }));
+    expect(local).toContain('启动命令');
+    expect(local).toContain('添加环境变量');
+    expect(local).not.toContain('<textarea');
+    const json = render(createElement(McpModal, { close, initialMode: 'json' }));
+    expect(json).toMatch(/<textarea/);
+    expect(json).toMatch(/type="checkbox"[^>]*checked/);
+    expect(json).toContain('自动将疑似明文密钥转换为 ${secret:NAME} 占位符');
+    expect(json).toContain('导入 0 个 MCP');
+    const github = render(createElement(McpModal, { close, preset: preset('github') }));
+    expect(github).toMatch(/<details[^>]*open/);
+    expect(github).toContain('AGENTDESK_SECRET_GITHUB_TOKEN');
+    expect(render(createElement(McpModal, { close, preset: preset('filesystem') }))).toContain('允许访问的目录');
+  });
+
+  it('renders read-only IDs and visual rows in both editing modes and a safe discovery review', () => {
+    const config: McpServerConfig = { id: 'local', transport: 'stdio', command: 'uvx', args: ['fetch'], env: { A: '${secret:A}' } };
+    for (const value of [config, preset('github').config]) {
+      const html = render(createElement(McpModal, { close, value }));
+      expect(html).toMatch(/<details[^>]*open/);
+      expect(html).toMatch(/readOnly/i);
+      expect(html).toContain('插入密钥引用');
+      expect(html).toContain(value.transport === 'stdio' ? 'uvx fetch' : 'Authorization');
+      expect(html).not.toMatch(/粘贴 JSON|<textarea/);
+    }
+    const review = render(createElement(McpModal, { close, discovered: [
+      { source: 'codex', config, redactedSecrets: ['A'] }, { source: 'claude-code', config, redactedSecrets: [] },
+    ] }));
+    for (const text of ['codex', 'claude-code', '需要注入 A', '重复 ID', '导入 1 个 MCP']) expect(review).toContain(text);
+  });
+
+  it('renders connected status, search, filters and the full catalog in the MCP tab', () => {
+    const html = render(createElement(AssetHubView, { initialGroup: 'mcps' }), [preset('context7').config, preset('memory').config]);
+    for (const label of ['搜索已添加或精选 MCP…', '从本机导入', '连接自定义 MCP', '已连接的 MCP', '远程 HTTP',
+      '本地命令', '精选常用 MCP', '一键连接 DeepWiki', '编辑 Context7', '需配置密钥', '需指定目录', '文档与搜索', '协作与云服务']) {
+      expect(html).toContain(label);
+    }
+    expect(html.match(/class="mcp-card"/g)).toHaveLength(11);
+    expect(html.match(/已连接<\/span>/g)).toHaveLength(2);
+    for (const item of MCP_PRESETS) expect(html).toContain(item.name);
+    expect(render(createElement(AssetHubView))).toContain('新建资产');
+  });
+
+  it('uses authenticated discovery and create-only writes for imports', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ discovered: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = createApi('test-token');
+    expect(await api.discoverMcps()).toEqual({ discovered: [] });
+    await api.saveAsset('mcps', preset('context7').config, true);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/v1/assets/mcps/discover', '/api/v1/assets/mcps/context7?createOnly=1',
+    ]);
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('Authorization')).toBe('Bearer test-token');
+  });
+});
 
 describe('review and project workflows', () => {
   function provider(id: string, dataPolicy: Project['dataPolicy'] = 'private'): ProviderManifest {

@@ -219,6 +219,92 @@ button.task-row[aria-pressed=true] svg { color: var(--accent); }
 .asset-row { border-top: 1px solid var(--border); padding: 15px 18px; }
 .asset-row code { font-size: 12px; }
 .asset-row p { color: #b1bfd6; }
+.mcp-hub { padding: var(--gutter); gap: 26px; container-type: inline-size; }
+.mcp-toolbar { flex-wrap: wrap; }
+.mcp-toolbar button { min-height: 40px; border-radius: 10px; }
+.mcp-search { position: relative; flex: 1 1 220px; }
+.mcp-search > svg { position: absolute; top: 50%; transform: translateY(-50%); left: 13px; color: var(--muted); }
+.mcp-search input[type=search] { border-radius: 12px; padding-left: 40px; border-color: var(--border); }
+.mcp-empty { font-size: .93rem; padding: 14px 16px; border: 1px dashed var(--border); border-radius: 12px; }
+.mcp-connected, .mcp-review { border-radius: 12px; border: 1px solid var(--border); background: var(--input); }
+.mcp-connected > .row, .mcp-review > label { padding: 12px 15px; gap: 6px; }
+.mcp-connected > .row + .row, .mcp-review > label + label { border-top: 1px solid var(--border); }
+.mcp-connected code, .mcp-review code { display: block; color: var(--muted); font-size: .87rem; margin-top: 4px; }
+.mcp-hub h2 small { font-weight: 400; }
+.mcp-categories { gap: 5px; flex-wrap: wrap; }
+.mcp-categories button { min-height: 30px; padding: 5px 11px; border-radius: 20px; font-size: .87rem; }
+.mcp-categories button:not([aria-pressed=true]):not(:hover) { background: transparent; border-color: transparent; color: var(--muted); }
+.mcp-categories button[aria-pressed=true], .mcp-modes button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-color: #5664a8; color: #d6dbff;
+}
+.mcp-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(282px, 100%), 1fr)); }
+button.mcp-card {
+  display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; white-space: normal;
+  gap: 12px; padding: 17px; text-align: left; border-radius: 15px; font-weight: 400;
+  border-color: var(--border); background: color-mix(in srgb, var(--panel) 94%, var(--muted));
+}
+button.mcp-card:hover:enabled { border-color: #5664a8; background: #1b2740; }
+.mcp-logo, .mcp-add { display: grid; place-items: center; flex: none; }
+.mcp-logo { color: var(--accent); width: 37px; height: 37px; background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 11px; }
+.mcp-logo svg.lucide { width: 21px; height: 21px; }
+.mcp-card:is([data-id=context7],[data-id=supabase],[data-id=playwright]) .mcp-logo { color: var(--green); }
+.mcp-card:is([data-id=deepwiki],[data-id=filesystem]) .mcp-logo { color: #67caff; }
+.mcp-card:is([data-id=github],[data-id=notion]) .mcp-logo { color: #e1e8fa; }
+.mcp-card[data-id=cloudflare-docs] .mcp-logo { color: #ffa962; }
+.mcp-card[data-id=sequential-thinking] .mcp-logo { color: #e6a7ff; }
+.mcp-card strong { font-size: 1.05rem; overflow-wrap: anywhere; margin-right: auto; }
+.mcp-card .pill { flex: none; border-radius: 20px; }
+.mcp-add { width: 30px; height: 30px; border-radius: 50%; color: var(--accent); background: #9aa5ff14; transition: background .18s; }
+.mcp-card:hover .mcp-add { background: #5964e8; color: white; }
+.mcp-description { color: #bdc9df; line-height: 1.6; }
+.mcp-meta { margin-top: auto; gap: 6px; font-size: .84rem; color: var(--muted); }
+.mcp-meta svg.lucide { width: 14px; height: 14px; }
+.mcp-meta .amber { margin-left: auto; }
+dialog:has(.mcp-form) { width: min(580px, 94vw); border-radius: 19px; }
+.mcp-form, .mcp-form fieldset { gap: 19px; overflow-wrap: anywhere; }
+.mcp-form fieldset { min-inline-size: 0; }
+.mcp-form :is(input:not([type=checkbox]), textarea, select, button) { border-radius: 10px; }
+.mcp-modes { display: grid; grid-template-columns: repeat(3, 1fr); padding: 4px; background: var(--input); border-radius: 13px; }
+.mcp-modes button { padding-inline: 4px; color: var(--muted); background: transparent; border-color: transparent; }
+.mcp-settings { border-block: 1px solid var(--border); }
+.mcp-settings summary { padding: 13px 0; list-style: none; color: var(--text); }
+.mcp-settings summary::-webkit-details-marker { display: none; }
+.mcp-settings summary svg { transition: transform .18s; color: var(--accent); }
+.mcp-settings small.truncate { margin-left: auto; max-width: 62%; }
+.mcp-settings[open] summary svg { transform: rotate(180deg); }
+.mcp-settings[open] summary small { display: none; }
+.mcp-settings > .stack { padding: 2px 0 16px; }
+.mcp-kv { gap: 8px; }
+.mcp-kv button.ghost { color: var(--accent); padding-inline: 6px; }
+.mcp-fields { display: grid; grid-template-columns: 1fr 1.4fr auto auto; align-items: center; gap: 6px; }
+.mcp-fields button.mono { font-size: .8rem; padding-inline: 7px; color: var(--accent); }
+.mcp-trust { align-items: start; }
+.mcp-trust svg { color: var(--green); }
+.mcp-review { max-height: 34dvh; overflow: auto; }
+.mcp-review > label { gap: 12px; }
+.mcp-form input[type=checkbox] { flex: none; }
+.mcp-warning { font-size: .91rem; border-radius: 10px; padding: 10px 13px; color: #ffcf87; background: #f9bf5a10; }
+.mcp-convert { font-size: .91rem; }
+@container (max-width: 590px) {
+  .mcp-search { flex-basis: 100%; }
+  .mcp-toolbar button { flex: 1; font-size: .9rem; padding-inline: 6px; }
+  .mcp-categories { gap: 3px; }
+  .mcp-categories button { padding-inline: 8px; }
+  .mcp-connected > .row { padding: 10px; gap: 2px; }
+}
+@container (max-width: 285px) {
+  .mcp-toolbar button { flex-basis: 100%; }
+  button.mcp-card { padding: 12px; }
+}
+@media (max-width: 540px) {
+  dialog:has(.mcp-form) .modal-body { padding: 15px; }
+  .mcp-modes button svg { display: none; }
+  .mcp-fields { grid-template-columns: 1fr auto auto; }
+  .mcp-fields input:first-child { grid-column: 1 / 2; }
+  .mcp-fields input:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  .mcp-fields + .mcp-fields { margin-top: 6px; }
+}
+
 .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .kpis strong { font-size: clamp(19px, 1.7vw, 32px); overflow-wrap: anywhere; }
 .bar { display: grid; grid-template-columns: 24% 1fr 7.5rem; gap: 12px; align-items: center; }

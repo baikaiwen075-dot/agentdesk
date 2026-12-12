@@ -3,13 +3,13 @@ import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { describe, expect, it } from 'vitest';
 import {
-  AgentDeskError, PrivacyPolicyViolationError, ProviderManifestSchema, type McpServerConfig,
+  AgentDeskError, McpServerConfigSchema, PrivacyPolicyViolationError, ProviderManifestSchema, type McpServerConfig,
 } from '@agentdesk/shared';
 import { WorktreeManager } from '@agentdesk/git-worktree';
 import { git, gitFixture, temporaryDirectory, write } from '../../../git-worktree/src/__tests__/git-fixture.js';
 import {
   assertProviderDataPolicy, compileWorkspaceConfig, loadAssetLibrary, resolveSecretTemplates, revokeWorkspaceConfig,
-  SecretStore, serializeCodexToml,
+  discoverLocalMcpServers, SecretStore, serializeCodexToml,
 } from '../index.js';
 
 const providerIds = ['claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'muse-code', 'antigravity-cli'];
@@ -62,6 +62,75 @@ function workspaceFixture() {
     projectRulesMarkdown: 'Project brief.', contractBriefMarkdown: 'Contract brief.',
   };
 }
+
+describe('read-only MCP discovery', () => {
+  it('isolates four CLI sources, strips unrelated fields and redacts before returning entries', () => {
+    const homeDir = temporaryDirectory();
+    const json = (path: string, mcpServers: object) => write(join(homeDir, path), JSON.stringify({ mcpServers, token }));
+    json('.claude.json', {
+      docs: { type: 'http', url: http.url, headers: {
+        Authorization: 'Bearer ' + token, 'x-api-key': token, 'X-PASSWORD': token, 'X-Secret-Id': token,
+        'Service-Token': token, Accept: 'application/json', 'X-Key': '${secret:EXISTING}',
+      }, extra: token },
+      malformed: { command, args: [123] }, mixed: { command, url: http.url },
+      unsafe: { url: 'https://user:password@host.test/mcp' }, query: { url: http.url + '?api_key=' + token },
+      flags: { command, args: ['--token', token] },
+      auth: { command, args: ['--authorization', token] },
+      key: { command, args: ['--key', token] },
+      encoded: { url: http.url + '?api%5Fkey=' + token },
+    });
+    const toml = [
+      'model = "unrelated"', '[mcp_servers."工具"]', "command = 'C:\\Program Files\\MCP.exe'",
+      'args = ["run", # comment', '  "a,#b", "中文", ]', '[mcp_servers."工具".env]',
+      "NODE_ENV = 'production'", "USER_TOKEN = '" + token + "'", '[mcp_servers.docs]',
+      'url = "https://example.com/mcp"', 'http_headers = { "x-api-key" = "' + token + '", Accept = "a,b" }',
+      '[mcp_servers.broken]', 'command = 123', '[other]', 'url = "https://other.test"',
+    ].join('\r\n');
+    write(join(homeDir, '.codex/config.toml'), toml);
+    json('.gemini/settings.json', { gem: { httpUrl: http.url, headers: { authorization: 'Bearer ${secret:GEM}' } } });
+    json('.agents/mcp_config.json', {
+      ag: { serverUrl: http.url, headers: { authorization: token + '${secret:REF}' } },
+      mem: { command: 'npx', env: { PLAIN: token, REF: '${secret:KEEP}' } },
+    });
+    const result = discoverLocalMcpServers({ homeDir });
+    expect(result.map(r => [r.source, r.config.id])).toEqual([
+      ['claude-code', 'docs'], ['codex', '工具'], ['codex', 'docs'], ['gemini-cli', 'gem'],
+      ['antigravity-cli', 'ag'], ['antigravity-cli', 'mem'],
+    ]);
+    for (const { config } of result) expect(McpServerConfigSchema.parse(config)).toEqual(config);
+    expect(JSON.stringify(result)).not.toContain(token);
+    expect(result[0]).toMatchObject({ config: { headers: {
+      Authorization: 'Bearer ${secret:DOCS_AUTHORIZATION}', 'x-api-key': '${secret:DOCS_X_API_KEY}',
+      Accept: 'application/json', 'X-Key': '${secret:EXISTING}',
+    } } });
+    expect(result[0]?.redactedSecrets).toHaveLength(5);
+    expect(result[1]).toMatchObject({ config: { command: 'C:\\Program Files\\MCP.exe', args: ['run', 'a,#b', '中文'],
+      env: { NODE_ENV: '${secret:NODE_ENV}', USER_TOKEN: '${secret:USER_TOKEN}' } }, redactedSecrets: ['NODE_ENV', 'USER_TOKEN'] });
+    expect(result[2]?.config).toMatchObject({ headers: { 'x-api-key': '${secret:DOCS_X_API_KEY}', Accept: 'a,b' } });
+    expect(result[3]).toMatchObject({ config: { headers: { authorization: 'Bearer ${secret:GEM}' } }, redactedSecrets: [] });
+    expect(result[5]?.config).toMatchObject({ args: [], env: { PLAIN: '${secret:PLAIN}', REF: '${secret:KEEP}' } });
+    expect(read(join(homeDir, '.codex/config.toml'))).toBe(toml);
+  });
+
+  it('round trips generated TOML, recognizes environment references and tolerates missing or invalid files', () => {
+    const homeDir = temporaryDirectory();
+    expect(discoverLocalMcpServers({ homeDir })).toEqual([]);
+    write(join(homeDir, '.claude.json'), '{bad');
+    mkdirSync(join(homeDir, '.agents/mcp_config.json'), { recursive: true });
+    write(join(homeDir, '.gemini/settings.json'), '{"mcpServers":{"../invalid":{"command":"node"}}}');
+    write(join(homeDir, '.codex/config.toml'), serializeCodexToml([stdio, http]) + [
+      '', '[mcp_servers.extra]', 'url = "https://example.com/mcp"', 'bearer_token_env_var = "API_TOKEN"',
+      '[mcp_servers.extra.env_http_headers]', 'X-Key = "KEY"', '[mcp_servers.local]', 'command = "uvx"',
+      'env_vars = ["MY_VAR"]', '[mcp_servers.bad]', "args = ['oops'", '[mcp_servers.bad2]', 'url = "file:///root"',
+    ].join('\n'));
+    const entries = discoverLocalMcpServers({ homeDir });
+    expect(entries.map(e => e.config)).toEqual([stdio, http, {
+      id: 'extra', transport: 'streamable_http', url: 'https://example.com/mcp',
+      headers: { Authorization: 'Bearer ${secret:API_TOKEN}', 'X-Key': '${secret:KEY}' },
+    }, { id: 'local', transport: 'stdio', command: 'uvx', args: [], env: { MY_VAR: '${secret:MY_VAR}' } }]);
+    expect(entries.flatMap(e => e.redactedSecrets)).toEqual([]);
+  });
+});
 
 describe('asset library', () => {
   it('loads both layers by declared ID, validates records, and permits absent optional collections', () => {

@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -55,6 +56,49 @@ describe('Cloudflare Access relay configuration', () => {
     for (const url of ['ws://desk.example.com', 'http://desk.example.com', 'ws://localhost.example.com']) {
       expect(() => relayConfig({ ...base, ...access, url })).toThrow('Remote relay connections require wss://');
     }
+  });
+});
+
+describe('MCP discovery and writes', () => {
+  it('authenticates discovery and never exposes credentials or overwrites a duplicate on import', async () => {
+    const home = temporaryDirectory();
+    vi.stubEnv('HOME', home).stubEnv('USERPROFILE', home);
+    try {
+      expect(homedir()).toBe(home);
+      write(join(home, '.claude.json'), JSON.stringify({
+        mcpServers: { sample: { command: 'node', env: { API_KEY: 'raw-key' } } },
+      }));
+      const app = await createDaemonServer({ providers, dataDir: temporaryDirectory(), authToken: 'test' });
+      try {
+        const url = '/api/v1/assets/mcps/discover';
+        const headers = { authorization: 'Bearer test' };
+        expect((await app.inject({ url })).statusCode).toBe(401);
+        expect((await app.inject({ url, headers: { authorization: 'Bearer wrong' } })).statusCode).toBe(401);
+        expect((await app.inject({ url: url + '?homeDir=other', headers })).statusCode).toBe(400);
+        const res = await app.inject({ url, headers });
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['cache-control']).toBe('no-store');
+        expect(res.body).not.toContain('raw-key');
+        const config = { id: 'sample', command: 'node', args: [], env: { API_KEY: '${secret:API_KEY}' }, transport: 'stdio' };
+        expect(res.json()).toEqual({ discovered: [{ source: 'claude-code', config, redactedSecrets: ['API_KEY'] }] });
+        const put = (payload: object, query = '') => app.inject({
+          method: 'PUT', headers, url: '/api/v1/assets/mcps/sample' + query, payload,
+        });
+        for (const payload of [
+          { ...config, env: { API_KEY: 'raw-key' } },
+          { ...config, env: { ARBITRARY: 'raw-key' } },
+          { transport: 'streamable_http', url: 'https://test.invalid', headers: { Authorization: 'Bearer raw-key' } },
+        ]) {
+          const rejected = await put(payload);
+          expect(rejected.statusCode).toBe(400);
+          expect(rejected.body).not.toContain('raw-key');
+        }
+        expect((await put(config, '?createOnly=1')).statusCode).toBe(200);
+        expect((await put({ ...config, command: 'different' }, '?createOnly=1')).statusCode).toBe(409);
+        expect((await app.inject({ url: '/api/v1/assets', headers })).json().mcps).toEqual([config]);
+        expect((await put({ ...config, command: 'edited' })).statusCode).toBe(200);
+      } finally { await app.close(); }
+    } finally { vi.unstubAllEnvs(); }
   });
 });
 

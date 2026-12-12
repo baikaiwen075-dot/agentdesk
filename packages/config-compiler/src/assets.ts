@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import {
-  AgentDeskError, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, SkillAssetSchema,
+  AgentDeskError, McpAssetSchema, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, SkillAssetSchema,
   type McpServerConfig, type RoleProfile, type RuleAsset, type SkillAsset,
 } from '@agentdesk/shared';
 import { isMissing, writePrivateFile } from './files.js';
@@ -19,7 +19,7 @@ export interface AssetLibrary {
 export type WritableAssetGroup = 'rules' | 'mcps' | 'profiles';
 
 // Front matter and JSON can name an asset independently of the filename.
-function assetPath(root: string, group: WritableAssetGroup, id: string, create: boolean) {
+function assetPath(root: string, group: WritableAssetGroup, id: string, create: boolean, createOnly = false) {
   try { validateComponent(id); }
   catch { throw new AgentDeskError('INVALID_INPUT', 'Invalid asset ID'); }
   const dir = resolve(root, group);
@@ -31,6 +31,9 @@ function assetPath(root: string, group: WritableAssetGroup, id: string, create: 
     const path = join(dir, entry.name);
     const asset = group === 'rules' ? markdown(path, basename(path, extension))
       : group === 'mcps' ? jsonAsset(path, McpServerConfigSchema) : jsonAsset(path, RoleProfileSchema);
+    if (createOnly && typeof asset.id === 'string' && asset.id.toLowerCase() === id.toLowerCase()) {
+      throw new AgentDeskError('INVALID_STATE', '资产 ID 已存在，请使用编辑功能');
+    }
     if (asset.id === id) return path;
   }
   if (!create) throw new AgentDeskError('NOT_FOUND', 'Asset not found');
@@ -39,14 +42,14 @@ function assetPath(root: string, group: WritableAssetGroup, id: string, create: 
   return path;
 }
 
-export function saveAsset(root: string, group: WritableAssetGroup, id: string, input: unknown) {
-  const schema = { rules: RuleAssetSchema, mcps: McpServerConfigSchema, profiles: RoleProfileSchema }[group];
+export function saveAsset(root: string, group: WritableAssetGroup, id: string, input: unknown, createOnly = false) {
+  const schema = { rules: RuleAssetSchema, mcps: McpAssetSchema, profiles: RoleProfileSchema }[group];
   const asset = schema.parse(input);
   if (asset.id !== id) throw new AgentDeskError('INVALID_INPUT', 'Asset ID mismatch');
   const content = 'content' in asset
     ? '---\n' + JSON.stringify({ id, name: asset.name }) + '\n---\n' + asset.content
     : JSON.stringify(asset, null, 2) + '\n';
-  writePrivateFile(assetPath(root, group, id, true), content);
+  writePrivateFile(assetPath(root, group, id, true, createOnly), content);
   return asset;
 }
 

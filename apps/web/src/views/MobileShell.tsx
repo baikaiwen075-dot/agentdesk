@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { ArrowLeft, ClipboardList, FolderPlus, Plus, Settings2, ShieldAlert } from 'lucide-react';
+import { ArrowLeft, ClipboardList, FolderPlus, Plug, Plus, Settings2, ShieldAlert } from 'lucide-react';
+import { McpServers } from './AssetHubView';
 import { Approvals } from '../components/ApprovalCard';
 import { Brand, ConnectionStatus, ProjectPicker } from '../components/Header';
 import { QuickTaskForm } from '../components/QuickTaskModal';
@@ -19,7 +20,7 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
       <button className="icon" aria-label="连接设置" onClick={settings}><Settings2/></button>
     </header>
     <main className="mobile-main" key={project?.id}>
-      {tab === '审批' ? <Approvals mobile/> : <>
+      {tab === 'MCP' ? <section className="panel scroll"><McpServers/></section> : tab === '审批' ? <Approvals mobile/> : <>
         {tab === '任务' && detail && task ? <>
           <button className="ghost self-start" onClick={() => inspect(false)}><ArrowLeft/>返回队列</button>
           <TaskInspector key={task.id} task={task} deleted={() => inspect(false)}/>
@@ -36,7 +37,8 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
       </>}
     </main>
     <nav className="bottom-nav" aria-label="移动导航">
-      {[{ label: '审批', Icon: ShieldAlert }, { label: '任务', Icon: ClipboardList }, { label: '派单', Icon: Plus }].map(({ label, Icon }) =>
+      {[{ label: '审批', Icon: ShieldAlert }, { label: '任务', Icon: ClipboardList }, { label: '派单', Icon: Plus },
+        { label: 'MCP', Icon: Plug }].map(({ label, Icon }) =>
         <button key={label} aria-pressed={tab === label} onClick={() => { inspect(false); select(label); }}>
           <Icon/><span>{label}{label === '审批' && <b className={count ? 'amber' : ''}> ({count})</b>}</span>
         </button>)}
