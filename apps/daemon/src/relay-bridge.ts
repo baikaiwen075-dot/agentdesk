@@ -77,9 +77,11 @@ function compact(frame: RelayMessage): RelayMessage | undefined {
   switch (frame.type) {
     case 'rpc_response': return { ...frame, response: { result: tooLarge } };
     case 'task_updated': {
-      const { id, projectId, status, createdAt, updatedAt, nodeId, title, canPrompt, canOpenTerminal } = frame.task;
+      const { id, projectId, status, createdAt, updatedAt, nodeId, title, canPrompt, canOpenTerminal,
+        raceId, planId, providerId, mergedTargetCommit, autoReviewRound, verificationStatus, reviewSeverity } = frame.task;
       return { ...frame, task: {
         id, projectId, status, createdAt, updatedAt, nodeId, canPrompt, canOpenTerminal,
+        raceId, planId, providerId, mergedTargetCommit, autoReviewRound, verificationStatus, reviewSeverity,
         title: title.trim().slice(0, 256), prompt: '[Truncated by relay]', dependsOnTaskIds: [], writeScope: [],
       } };
     }

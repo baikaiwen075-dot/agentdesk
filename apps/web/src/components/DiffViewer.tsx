@@ -19,7 +19,9 @@ export function Patch({ patch, snippet = false }: { patch: string; snippet?: boo
 export function useTaskDiff(task?: Task) {
   const { api, revision } = useDesk();
   const id = task?.worktreePath && task.canOpenTerminal !== false ? task.id : '';
-  return useResource(id, () => api.diff(id), revision, task && active(task) ? 4000 : 0);
+  const polling = task && active(task);
+  const key = id && JSON.stringify([id, task?.worktreePath, polling ? 'active' : task?.updatedAt]);
+  return useResource(key, () => api.diff(id), revision, polling ? 4000 : 0);
 }
 
 export function DiffViewer({ task, resource }: { task: Task; resource?: ReturnType<typeof useTaskDiff> }) {

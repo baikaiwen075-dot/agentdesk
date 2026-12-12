@@ -51,6 +51,21 @@ const push = (frame: Push) => parseFrame(JSON.stringify(frame));
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('MCP connection and import', () => {
+  it('round-trips long Windows argv and rejects reserved keys and embedded credentials', () => {
+    const config = { command: 'C:\\Program Files\\node.exe', args: ['x ' + '\\'.repeat(32_000), 'a\\"b', '', '中文'] };
+    expect(splitCommandLine(formatCommandLine(config))).toEqual(config);
+    expect(deriveMcpIdFromCommand('npx', ['@scope/mcp@latest'])).toBe('scope');
+    expect(deriveMcpIdFromCommand('npx --token opaque')).toBe('npx');
+    expect(() => parseMcpJsonSnippet('{"url":"https:////user:opaque@example.com"}')).toThrow(/^(?!.*opaque).+/);
+    for (const key of ['constructor', '__proto__', 'prototype']) {
+      expect(() => rowsToRecord([{ key, value: 'unsafe' }], 'headers')).toThrow('无效');
+      expect(() => parseMcpJsonSnippet(JSON.stringify({ command: 'node', env: { [key]: 'unsafe' } }))).toThrow();
+    }
+    for (const arg of ['--http_headers', '-HAuthorization:opaque', '{"token":"opaque"}', 'https://test/?token%5B%5D=opaque']) {
+      expect(() => parseMcpJsonSnippet(JSON.stringify({ command: 'node', args: [arg] }))).toThrow(/^(?!.*opaque).+/);
+    }
+  });
+
   const preset = (id: string) => MCP_PRESETS.find(item => item.id === id)!;
   const close = () => undefined;
   function render(child: ReactNode, mcps: McpServerConfig[] = []) {
@@ -383,6 +398,8 @@ describe('review and project workflows', () => {
     const input = { ...reviewFixDraft(reviewed, project, providers), title: 'edited', writeScope: ['src'], autoReviewProviderId: null };
     const first = { taskId: reviewed.id, onMerged: vi.fn() };
     await expect(dispatchReviewFix(api, { ...input, writeScope: ['../unsafe'] }, first)).rejects.toThrow('写入范围');
+    await expect(dispatchReviewFix(api, { ...input, fallbackProviderIds: ['dup', 'dup'] }, first)).rejects.toThrow('备选');
+    await expect(dispatchReviewFix(api, { ...input, autoReviewMaxRounds: 0 }, first)).rejects.toThrow('审阅');
     expect(merge).not.toHaveBeenCalled();
     await expect(dispatchReviewFix(api, input, first)).rejects.toThrow('conflict');
     expect(dispatch).not.toHaveBeenCalled();
@@ -474,6 +491,36 @@ describe('review and project workflows', () => {
 });
 
 describe('real-time workspace', () => {
+  it('follows the winner across live deletes and reconnects, discarding late selections and history', () => {
+    const loser = { ...task, raceId: 'race' };
+    const winner: Task = { ...loser, id: 'winner', status: 'completed', mergedTargetCommit: 'commit' };
+    const unrelated = { ...task, id: 'unrelated' };
+    const other = { ...winner, id: 'other', projectId: 'outside' };
+    const before: State = {
+      ...initialState, projects: [project], projectId: project.id, taskId: loser.id, tasks: [loser, winner, unrelated, other],
+      pending: [request], events: { t: [event] }, lastSeq: { t: 5 }, eventOrder: ['t'],
+    };
+    const deletion = push({ type: 'task_deleted', version, taskId: loser.id });
+    const live = reducer(before, deletion);
+    const reconnected = reducer(before, { type: 'snapshot', snapshot: { tasks: [winner, unrelated, other], pending: [] }, concurrent: [] });
+    const replay = reducer(before, { type: 'snapshot', snapshot: { tasks: before.tasks }, concurrent: [deletion] });
+    const tasksOnly = reducer(before, { type: 'snapshot', snapshot: { tasks: reconnected.tasks }, concurrent: [] });
+    for (const after of [live, reconnected, replay, tasksOnly]) {
+      expect(selectedTask(after)).toEqual(winner);
+      expect(after).toMatchObject({ events: {}, lastSeq: {}, eventOrder: [], pending: [] });
+      expect(reducer(after, { type: 'history', id: loser.id, events: [event], concurrent: [] })).toBe(after);
+      expect(reducer(after, { type: 'task', id: loser.id })).toBe(after);
+      expect(reducer(after, { type: 'task', id: other.id })).toBe(after);
+    }
+    expect(reducer({ ...before, taskId: unrelated.id }, deletion).taskId).toBe(unrelated.id);
+  });
+
+  it('rejects invalid command argv before dispatch', () => {
+    for (const command of [['no\nexec'], ['node', 'arg\0']]) {
+      expect(() => executionOptions({ command: JSON.stringify(command), budget: '' })).toThrow('可执行文件');
+    }
+  });
+
   it('inserts queued and planning tasks once and updates capabilities over WS', () => {
     let state: State = { ...initialState, projects: [project], projectId: project.id };
     for (const status of ['planning', 'queued'] as const) {

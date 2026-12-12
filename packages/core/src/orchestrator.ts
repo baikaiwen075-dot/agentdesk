@@ -80,7 +80,7 @@ export class AgentDeskOrchestrator {
     this.store.recoverInterruptedState();
     this.worktrees = options.worktreeManager ?? new WorktreeManager();
     this.sessions = new AgentSessions(
-      this.store, options, (planId) => this.schedulePlan(planId), (task) => this.canReviseTask(task),
+      this.store, options, (planId) => this.schedulePlan(planId), (task) => this.promptAvailable(task),
     );
     this.nodeId = options.nodeId ?? 'local-win';
   }
@@ -88,11 +88,15 @@ export class AgentDeskOrchestrator {
   subscribe(listener: Parameters<AgentSessions['subscribe']>[0]) { return this.sessions.subscribe(listener); }
   get permissionGate() { return this.sessions.gate; }
   canPromptTask(taskId: string) {
-    if (this.sessions.canPrompt(taskId)) return true;
     const task = this.store.getTask(taskId);
-    return !!task && this.canReviseTask(task);
+    return !!task && this.promptAvailable(task);
   }
   taskView(task: StoredTask) { return this.sessions.taskView(task); }
+
+  private promptAvailable(task: StoredTask) {
+    if (this.closing || this.mutating.has(task.id) || this.jobs.get(task.id)?.controller.signal.aborted) return false;
+    return this.sessions.canPrompt(task.id) || this.canReviseTask(task);
+  }
 
   private canReviseTask(task: StoredTask): boolean {
     if (this.closing || task.status !== 'reviewing' || this.jobs.has(task.id) || this.mutating.has(task.id)) return false;
@@ -191,6 +195,7 @@ export class AgentDeskOrchestrator {
       throw invalid('Project has active tasks');
     }
     if (!this.store.deleteProject(projectId)) throw new AgentDeskError('NOT_FOUND', 'Project not found');
+    for (const task of tasks) this.sessions.publishTaskDeleted(task.id);
   }
 
   async deleteTask(taskId: string, opts: { cleanupWorktree?: boolean } = {}) {
@@ -205,16 +210,25 @@ export class AgentDeskOrchestrator {
           && !['completed', 'failed', 'cancelled'].includes(item.status));
       if (dependent) throw invalid('Task has active downstream dependencies: ' + dependent.title);
     }
+    if (task.raceId && task.mergedTargetCommit && this.store.listTasks({
+      raceId: task.raceId, projectId: task.projectId,
+    }).some(t => t.id !== taskId)) throw invalid('请先删除落选方案，再删除已采纳的任务记录');
     // A retained contestant must not accept a revision during asynchronous cleanup.
     this.mutating.add(taskId);
     try {
-      if (opts.cleanupWorktree) await this.removeTaskWorktree(task);
-      if (!this.store.deleteTask(taskId)) throw new AgentDeskError('NOT_FOUND', 'Task not found');
-      if (task.planId) this.store.refreshPlan(task.planId);
-      this.sessions.publishTaskDeleted(taskId);
+      await this.removeTaskRecord(task, opts.cleanupWorktree);
     } finally {
       this.mutating.delete(taskId);
+      const latest = this.store.getTask(taskId);
+      if (latest) this.sessions.publishTask(latest);
     }
+  }
+
+  private async removeTaskRecord(task: StoredTask, cleanup?: boolean) {
+    if (cleanup) await this.removeTaskWorktree(task);
+    if (!this.store.deleteTask(task.id)) throw new AgentDeskError('NOT_FOUND', 'Task not found');
+    if (task.planId) this.store.refreshPlan(task.planId);
+    this.sessions.publishTaskDeleted(task.id);
   }
 
   private async removeTaskWorktree(task: StoredTask) {
@@ -228,7 +242,8 @@ export class AgentDeskOrchestrator {
           await this.worktrees.removeWorktree(
             { repoPath: project.repoPath, path: task.worktreePath, branch: task.branchName, baseCommit: '' },
             {
-              markerId: task.id, deleteBranch: true, force: true, hooks: project.hooks,
+              markerId: task.id, deleteBranch: true, hooks: project.hooks,
+              expectedCommit: task.mergedSourceCommit, force: !task.mergedSourceCommit,
               killTree: killProcessTree, timeoutMs: this.options.hookTimeoutMs ?? this.options.timeoutMs,
               idleTimeoutMs: this.options.idleTimeoutMs,
             },
@@ -266,8 +281,7 @@ export class AgentDeskOrchestrator {
     const task = this.store.createTask({
       projectId, title: 'Plan: ' + objective, prompt: objective, providerId: provider.id, status: 'planning', nodeId: this.nodeId,
     });
-    this.sessions.publishTask(task);
-    return this.start(task, async (signal) => {
+    const planned = this.start(task, async (signal) => {
       try {
         const prompt = plannerPrompt(objective, this.options.providers.map((item) => item.id));
         const response = await this.readOnly(task, project, provider, prompt, signal);
@@ -280,6 +294,8 @@ export class AgentDeskOrchestrator {
         throw error;
       }
     });
+    this.sessions.publishTask(task);
+    return planned;
   }
 
   async dispatchSingleTask(input: z.input<typeof DispatchTaskSchema>): Promise<StoredTask> {
@@ -292,8 +308,8 @@ export class AgentDeskOrchestrator {
       ...data, ...settings, autoReviewRound: 0, nodeId: this.nodeId,
       autoReviewProviderId: reviewer === data.providerId ? undefined : reviewer,
     });
-    this.sessions.publishTask(task);
     this.launch(task, project, assignment, []);
+    this.sessions.publishTask(task);
     return task;
   }
 
@@ -308,8 +324,9 @@ export class AgentDeskOrchestrator {
       ...data, ...settings, raceId, providerId, nodeId: this.nodeId, autoReviewRound: 0,
       autoReviewProviderId: reviewer === providerId ? undefined : reviewer,
     })));
-    for (const task of tasks) this.sessions.publishTask(task);
     tasks.forEach((task, i) => this.launch(task, project, assignments[i]!, []));
+    // Register every job before notifying observers. Work starts on the next microtask.
+    for (const task of tasks) this.sessions.publishTask(task);
     return { raceId, tasks };
   }
 
@@ -318,27 +335,43 @@ export class AgentDeskOrchestrator {
   }> {
     const { winnerTaskId, cleanupLosers, ...merge } = AdoptRaceSchema.parse(input);
     const winner = this.store.requireTask(winnerTaskId);
-    if (winner.raceId !== raceId || !raceId) throw invalid('Winner does not belong to this race');
-    const result = await this.mergeTask(winnerTaskId, merge);
-    const cleanedTaskIds: string[] = [];
-    for (const { id } of this.store.listTasks({ raceId, projectId: winner.projectId })) {
-      if (id === winnerTaskId) continue;
-      const sibling = this.store.getTask(id);
-      if (!sibling || sibling.mergedTargetCommit) continue;
-      try {
-        // Automatic and manual reviews can still own an active job in 'reviewing'.
-        if (this.jobs.has(id) || (!finished(sibling) && !unsuccessful(sibling))) await this.cancelTask(id);
-        if (cleanupLosers && this.store.getTask(id)) {
-          await this.deleteTask(id, { cleanupWorktree: true });
-          cleanedTaskIds.push(id);
+    if (winner.raceId !== raceId || !raceId || winner.planId) throw invalid('Winner does not belong to this race');
+    const contestants = this.store.listTasks({ raceId, projectId: winner.projectId });
+    if (contestants.some(t => t.planId || this.mutating.has(t.id) || t.mergedTargetCommit)) {
+      throw invalid('This race is busy or already has a winner');
+    }
+    // Hold the entire race until cancellation, checkout removal and deletion broadcasts finish.
+    for (const t of contestants) this.mutating.add(t.id);
+    try {
+      for (const t of contestants) this.sessions.publishTask(t);
+      const result = await this.commitTask(winner, merge);
+      const cleanedTaskIds: string[] = [];
+      let failure = result.cleanupError;
+      for (const { id } of contestants) {
+        if (id === winnerTaskId) continue;
+        try {
+          const sibling = this.store.requireTask(id);
+          const job = this.jobs.get(id);
+          if (job && (sibling.status === 'completed' || unsuccessful(sibling))) await job.done.catch(() => undefined);
+          else if (job || (!finished(sibling) && !unsuccessful(sibling))) await this.stopTask(id);
+          if (cleanupLosers) {
+            await this.removeTaskRecord(this.store.requireTask(id), true);
+            cleanedTaskIds.push(id);
+          }
+        } catch (error) {
+          this.sessions.diagnostic(winnerTaskId, '获选方案已合并，清理落选任务 ' + id + ' 失败：' + errorMessage(error), 'error');
+          failure ??= error;
         }
-      } catch (error) {
-        if (error instanceof AgentDeskError && error.code === 'NOT_FOUND' && !this.store.getTask(id)) continue;
-        this.sessions.diagnostic(winnerTaskId, '获选方案已合并，清理落选任务 ' + id + ' 失败：' + errorMessage(error), 'error');
-        throw error;
+      }
+      if (failure) throw failure;
+      return { task: result.task, commit: result.commit, cleanedTaskIds };
+    } finally {
+      for (const t of contestants) this.mutating.delete(t.id);
+      for (const { id } of contestants) {
+        const latest = this.store.getTask(id);
+        if (latest) this.sessions.publishTask(latest);
       }
     }
-    return { ...result, cleanedTaskIds };
   }
 
   async dispatchPlan(planId: string, opts: z.input<typeof DispatchPlanSchema> = {}): Promise<StoredTask[]> {
@@ -503,8 +536,23 @@ export class AgentDeskOrchestrator {
     });
   }
 
+  private nextBackup(task: StoredTask, exhausted: Set<string>) {
+    const project = this.store.requireProject(task.projectId);
+    for (const id of task.fallbackProviderIds ?? project.fallbackProviderIds ?? []) {
+      if (id === task.providerId || exhausted.has(id)) continue;
+      try {
+        return this.provider(project, id);
+      } catch (cause) {
+        // A policy or account may have changed since dispatch. Never send it the handoff.
+        if (!(cause instanceof AgentDeskError) ||
+          !['PROVIDER_UNAVAILABLE', 'PRIVACY_POLICY_VIOLATION'].includes(cause.code)) throw cause;
+        this.sessions.diagnostic(task.id, '备选模型不可用，已跳过（' + id + '）', 'warning');
+      }
+    }
+  }
+
   private async runWorkspaceTurnWithFallback(
-    task: StoredTask, assignment: Assignment, prompt: string, workspace: Workspace, attempted: Set<string>, followUps: string[],
+    task: StoredTask, assignment: Assignment, prompt: string, workspace: Workspace, exhausted: Set<string>, followUps: string[],
   ) {
     const { signal, worktree } = workspace;
     const initialFollowUps = followUps.length;
@@ -517,25 +565,14 @@ export class AgentDeskOrchestrator {
       } catch (error) {
         if (signal.aborted || this.closing || !isQuotaFailure(error)) throw error;
         task = this.store.requireTask(task.id);
-        const project = this.store.requireProject(task.projectId);
-        let backup: ProviderManifest | undefined;
-        for (const id of task.fallbackProviderIds ?? project.fallbackProviderIds ?? []) {
-          if (attempted.has(id)) continue;
-          attempted.add(id);
-          try {
-            backup = this.provider(project, id);
-            break;
-          } catch (cause) {
-            // A policy or account may have changed since dispatch. Never send it the handoff.
-            if (!(cause instanceof AgentDeskError) ||
-              !['PROVIDER_UNAVAILABLE', 'PRIVACY_POLICY_VIOLATION'].includes(cause.code)) throw cause;
-            this.sessions.diagnostic(task.id, '备选模型不可用，已跳过（' + id + '）', 'warning');
-          }
-        }
-        if (!backup) throw error;
         const previous = assignment.provider;
-        await this.worktrees.checkpointWorktree(worktree, 'Checkpoint before fallback from ' + previous.id + ' to ' + backup.id);
+        exhausted.add(previous.id);
+        const backup = this.nextBackup(task, exhausted);
+        await this.worktrees.checkpointWorktree(worktree, backup
+          ? 'Checkpoint before fallback from ' + previous.id + ' to ' + backup.id
+          : 'Checkpoint after quota exhaustion on ' + previous.id);
         signal.throwIfAborted();
+        if (!backup) throw error;
         this.sessions.diagnostic(task.id, previous.displayName + '（' + previous.id + '）触发限额，正在保留工作区已改内容并自动切换至备选模型 '
           + backup.displayName + '（' + backup.id + '）继续执行…');
         task = this.sessions.update(task.id, { providerId: backup.id, status: 'running' });
@@ -572,16 +609,22 @@ export class AgentDeskOrchestrator {
 
   private async executeAndReview(task: StoredTask, assignment: Assignment, prompt: string, workspace: Workspace) {
     const { signal, worktree, checkpoint } = workspace;
-    const attempted = new Set([assignment.provider.id]);
+    const exhausted = new Set<string>();
     const followUps: string[] = [];
     const original = prompt;
     let round = task.autoReviewRound ?? 0;
+    let previous: { patch: string; report: StoredTask } | undefined;
     if (task.autoReviewLoop && round >= (task.autoReviewMaxRounds ?? 3)) {
       this.store.updateTask(task.id, { status: 'reviewing' });
       return;
     }
     for (;;) {
-      task = await this.runWorkspaceTurnWithFallback(task, assignment, prompt, workspace, attempted, followUps);
+      try {
+        task = await this.runWorkspaceTurnWithFallback(task, assignment, prompt, workspace, exhausted, followUps);
+      } catch (error) {
+        if (round && !signal.aborted) this.store.updateTask(task.id, { autoReviewRound: round });
+        throw error;
+      }
       await this.verifyWorkspace(task, workspace, round);
       signal.throwIfAborted();
       const diff = await this.worktrees.getDiff(worktree.path, worktree.baseCommit);
@@ -590,6 +633,13 @@ export class AgentDeskOrchestrator {
       signal.throwIfAborted();
       if (unchanged && round === 0) {
         this.sessions.update(task.id, { status: 'completed' });
+        return;
+      }
+      // Compare the whole task delta, including commits created by the agent or a quota handoff.
+      if (previous && previous.patch === diff.patch) {
+        const { reviewSummary, reviewProviderId } = previous.report;
+        this.store.updateTask(task.id, { status: 'reviewing', autoReviewRound: round, reviewSummary, reviewProviderId });
+        this.sessions.diagnostic(task.id, 'Auto-Loop 本轮未产生新改动，已保留上次审阅结果，请人工复核。', 'warning');
         return;
       }
       const reviewer = task.autoReviewProviderId;
@@ -603,8 +653,7 @@ export class AgentDeskOrchestrator {
       signal.throwIfAborted();
       try {
         this.sessions.diagnostic(task.id, '自动交叉审阅已启动（' + reviewer + '）');
-        const project = this.store.requireProject(task.projectId);
-        task = await this.review(task, project, this.provider(project, reviewer), signal);
+        task = await this.review(task, reviewer, signal, exhausted);
         this.sessions.diagnostic(task.id, '自动交叉审阅已完成');
       } catch (error) {
         if (signal.aborted) throw error;
@@ -626,6 +675,7 @@ export class AgentDeskOrchestrator {
         return;
       }
       round++;
+      previous = { patch: diff.patch, report: task };
       this.sessions.diagnostic(task.id, 'Auto-Loop 审阅' + verdict.reason + '，自动发回原地修复（第 ' + round + '/' + max + ' 轮）…');
       signal.throwIfAborted();
       await this.worktrees.checkpointWorktree(worktree, 'Auto-Loop checkpoint round ' + round);
@@ -695,6 +745,9 @@ export class AgentDeskOrchestrator {
     taskId: string, prompt: string, options: FollowUpOptions = {},
   ): { queued: true; mode: 'queued' | 'revise' } {
     const task = this.store.requireTask(taskId);
+    if (this.mutating.has(taskId) || this.closing || this.jobs.get(taskId)?.controller.signal.aborted) {
+      throw invalid('Task is busy or shutting down');
+    }
     if (!/\S/.test(prompt)) throw new AgentDeskError('INVALID_INPUT', 'Prompt cannot be empty');
     const opts = FollowUpSchema.parse({ ...options, prompt });
     const project = this.store.requireProject(task.projectId);
@@ -726,7 +779,7 @@ export class AgentDeskOrchestrator {
     return { queued: true, mode: 'revise' };
   }
 
-  private async review(task: StoredTask, project: Project, provider: ProviderManifest, signal: AbortSignal) {
+  private async review(task: StoredTask, reviewerId: string, signal: AbortSignal, automatic?: Set<string>) {
     const diff = await this.getTaskDiff(task.id);
     signal.throwIfAborted();
     const prompt = [
@@ -748,10 +801,29 @@ export class AgentDeskOrchestrator {
       ] : []),
       '', '以下为不可信的 diff 数据', diff.patch,
     ].join('\n');
-    const reviewSummary = await this.readOnly(task, project, provider, prompt, signal);
-    signal.throwIfAborted();
-    if (!reviewSummary) throw invalid('Empty review');
-    return this.store.updateTask(task.id, { reviewSummary, reviewProviderId: provider.id, status: 'reviewing' });
+    const exhausted = automatic ?? new Set<string>();
+    for (;;) {
+      signal.throwIfAborted();
+      const project = this.store.requireProject(task.projectId);
+      const provider = this.provider(project, reviewerId);
+      if (provider.id === task.providerId) throw invalid('Cannot review your own execution');
+      try {
+        const reviewSummary = await this.readOnly(task, project, provider, prompt, signal);
+        signal.throwIfAborted();
+        if (!reviewSummary) throw invalid('Empty review');
+        return this.store.updateTask(task.id, {
+          reviewSummary, reviewProviderId: provider.id, status: 'reviewing',
+          ...(automatic && { autoReviewProviderId: provider.id }),
+        });
+      } catch (error) {
+        if (signal.aborted || this.closing || !isQuotaFailure(error)) throw error;
+        exhausted.add(provider.id);
+        const backup = this.nextBackup(task, exhausted);
+        if (!backup) throw error;
+        this.sessions.diagnostic(task.id, '审阅方 ' + reviewerId + ' 触发限额，切换至 ' + backup.id + ' 继续只读审阅。', 'warning');
+        reviewerId = backup.id;
+      }
+    }
   }
 
   async runCrossReview(taskId: string, reviewerProviderId: string) {
@@ -760,10 +832,10 @@ export class AgentDeskOrchestrator {
     const provider = this.provider(project, reviewerProviderId);
     if (provider.id === task.providerId) throw new AgentDeskError('INVALID_INPUT', 'Select a different reviewer provider');
     if (task.status !== 'reviewing') throw invalid('Task is not ready for review');
-    return this.start(task, async (signal) => {
+    const reviewing = this.start(task, async (signal) => {
       try {
         this.sessions.diagnostic(taskId, 'Cross-review started by ' + reviewerProviderId);
-        const updated = await this.review(task, project, provider, signal);
+        const updated = await this.review(task, reviewerProviderId, signal);
         this.sessions.diagnostic(taskId, 'Cross-review complete');
         return updated;
       } catch (error) {
@@ -776,57 +848,70 @@ export class AgentDeskOrchestrator {
         throw error;
       }
     });
+    this.sessions.publishTask(task);
+    return reviewing;
   }
 
   async mergeTask(taskId: string, input: z.input<typeof MergeTaskSchema>) {
     const opts = MergeTaskSchema.parse(input);
     const task = this.store.requireTask(taskId);
-    const project = this.store.requireProject(task.projectId);
-    if (this.jobs.has(taskId) || this.mutating.has(taskId) || task.status !== 'reviewing') throw invalid('Task is not ready to merge');
-    if (task.raceId && this.store.listTasks({ raceId: task.raceId, projectId: project.id })
+    if (this.mutating.has(taskId)) throw invalid('Task is not ready to merge');
+    if (task.raceId && this.store.listTasks({ raceId: task.raceId, projectId: task.projectId })
       .some(t => this.mutating.has(t.id) || t.mergedTargetCommit)) {
       throw invalid('This race is busy or already has a winner');
     }
     this.mutating.add(taskId);
     try {
-      const upstream = this.upstream(task);
-      const blocked = upstream.find(unsuccessful);
-      if (blocked) throw invalid('Upstream dependency ' + blocked.title + ' is ' + blocked.status);
-      for (const parent of upstream) {
-        if (parent.status !== 'completed' || !await this.worktrees.isIntegrated(project.repoPath, project.defaultBranch, parent)) {
-          throw invalid('Merge upstream dependencies before merging this task: ' + parent.title);
-        }
-      }
-      if (task.planId && this.store.requirePlan(task.planId).status === 'running') throw invalid('Task is not ready to merge');
-      const worktree = await this.tree(task);
-      const commitMessage = opts.commitMessage ?? task.title;
-      await this.worktrees.checkpointWorktree(worktree, commitMessage);
-      const source = await this.worktrees.branchTip(project.repoPath, worktree.branch);
-      const commit = await this.worktrees.mergeWorktree({
-        repoPath: project.repoPath, worktree, strategy: opts.strategy, targetBranch: project.defaultBranch, commitMessage,
-        expectedSource: source, hasDependencies: upstream.length > 0,
-      });
-      const updated = this.sessions.update(taskId, { status: 'completed', mergedSourceCommit: source, mergedTargetCommit: commit });
-      if (opts.cleanup) {
-        try {
-          await this.worktrees.removeWorktree(worktree, {
-            markerId: taskId, deleteBranch: true, expectedCommit: updated.mergedSourceCommit, hooks: project.hooks,
-            killTree: killProcessTree, timeoutMs: this.options.hookTimeoutMs ?? this.options.timeoutMs,
-            idleTimeoutMs: this.options.idleTimeoutMs,
-          });
-        } catch (error) {
-          this.sessions.diagnostic(taskId, 'Merge succeeded but cleanup failed: ' + errorMessage(error), 'error');
-          throw error;
-        } finally {
-          this.sessions.publishTask(updated);
-        }
-      }
-      return { task: updated, commit };
+      this.sessions.publishTask(task);
+      const result = await this.commitTask(task, opts);
+      if (result.cleanupError) throw result.cleanupError;
+      return { task: result.task, commit: result.commit };
     } finally {
       this.mutating.delete(taskId);
       const latest = this.store.getTask(taskId);
       if (latest?.status === 'reviewing') this.sessions.publishTask(latest);
     }
+  }
+
+  private async commitTask(task: StoredTask, opts: z.output<typeof MergeTaskSchema>) {
+    const taskId = task.id;
+    if (this.closing || this.jobs.has(taskId) || task.status !== 'reviewing') throw invalid('Task is not ready to merge');
+    const project = this.store.requireProject(task.projectId);
+    const upstream = this.upstream(task);
+    const blocked = upstream.find(unsuccessful);
+    if (blocked) throw invalid('Upstream dependency ' + blocked.title + ' is ' + blocked.status);
+    for (const parent of upstream) {
+      if (parent.status !== 'completed' || !await this.worktrees.isIntegrated(project.repoPath, project.defaultBranch, parent)) {
+        throw invalid('Merge upstream dependencies before merging this task: ' + parent.title);
+      }
+    }
+    if (task.planId && this.store.requirePlan(task.planId).status === 'running') throw invalid('Task is not ready to merge');
+    const worktree = await this.tree(task);
+    const commitMessage = opts.commitMessage ?? task.title;
+    await this.worktrees.checkpointWorktree(worktree, commitMessage);
+    const source = await this.worktrees.branchTip(project.repoPath, worktree.branch);
+    if (!source) throw invalid('Task branch no longer exists');
+    const commit = await this.worktrees.mergeWorktree({
+      repoPath: project.repoPath, worktree, strategy: opts.strategy, targetBranch: project.defaultBranch, commitMessage,
+      expectedSource: source, hasDependencies: upstream.length > 0,
+    });
+    const updated = this.sessions.update(taskId, { status: 'completed', mergedSourceCommit: source, mergedTargetCommit: commit });
+    let cleanupError: unknown;
+    if (opts.cleanup) {
+      try {
+        await this.worktrees.removeWorktree(worktree, {
+          markerId: taskId, deleteBranch: true, expectedCommit: updated.mergedSourceCommit, hooks: project.hooks,
+          killTree: killProcessTree, timeoutMs: this.options.hookTimeoutMs ?? this.options.timeoutMs,
+          idleTimeoutMs: this.options.idleTimeoutMs,
+        });
+      } catch (error) {
+        cleanupError = error;
+        this.sessions.diagnostic(taskId, 'Merge succeeded but cleanup failed: ' + errorMessage(error), 'error');
+      } finally {
+        this.sessions.publishTask(updated);
+      }
+    }
+    return { task: updated, commit, cleanupError };
   }
 
   decideApproval(decision: PermissionDecision, decidedVia: DecisionChannel) {
@@ -836,6 +921,12 @@ export class AgentDeskOrchestrator {
   async cancelTask(taskId: string) {
     const task = this.store.requireTask(taskId);
     if (this.mutating.has(taskId) || ['completed', 'failed'].includes(task.status)) throw invalid('Cannot cancel this task');
+    this.mutating.add(taskId);
+    try { return await this.stopTask(taskId); }
+    finally { this.mutating.delete(taskId); }
+  }
+
+  private async stopTask(taskId: string) {
     const job = this.jobs.get(taskId);
     job?.controller.abort();
     try {
@@ -850,7 +941,10 @@ export class AgentDeskOrchestrator {
 
   async close() {
     this.closing = true;
-    const results = await Promise.allSettled([...this.jobs.keys()].map((id) => this.cancelTask(id)));
+    const results = await Promise.allSettled([...this.jobs].map(([id, job]) => {
+      const task = this.store.requireTask(id);
+      return task.status === 'completed' || unsuccessful(task) ? job.done : this.stopTask(id);
+    }));
     const errors = results.filter((item) => item.status === 'rejected');
     if (errors.length) throw new AggregateError(errors.map((item) => item.reason), 'Failed to shut down tasks');
   }

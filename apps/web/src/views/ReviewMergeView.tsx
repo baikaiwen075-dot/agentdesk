@@ -16,7 +16,7 @@ export function ReviewFixModal({ task, project, close, done }: {
   task: Task; project: Project; close: () => void; done: () => void;
 }) {
   const { api, state, tasks, dispatch, refresh, notify } = useDesk();
-  const { busy, run, error } = useAction();
+  const { busy, run, error, mounted } = useAction();
   const [draft] = useState(() => reviewFixDraft(task, project, state.providers));
   const [providerId, setProvider] = useState(draft.providerId);
   const [autoReviewProviderId, setReviewer] = useState<string | null | undefined>(draft.autoReviewProviderId);
@@ -36,12 +36,15 @@ export function ReviewFixModal({ task, project, close, done }: {
   const waiting = !!task.planId && tasks.some(t => t.planId === task.planId && active(t));
   const validProvider = (id: string) => state.providers.some(p => p.id === id && !blocked(project, p));
   const reviewer = autoReviewProviderId === undefined ? project.autoReviewProviderId : autoReviewProviderId;
-  const invalid = !validProvider(providerId) || (!!reviewer && !validProvider(reviewer));
+  const backups = automation.fallbackProviderIds ?? (inPlace ? task : project).fallbackProviderIds ?? [];
+  const invalid = !validProvider(providerId) || (!!reviewer && !validProvider(reviewer)) || backups.some(id => !validProvider(id));
+  const disabled = stale || invalid || state.health?.ok === false
+    || (!inPlace && (fallback.loading || (!!fallback.error && !scope?.trim()) || (shouldMerge && waiting)));
 
   return <Modal title={inPlace ? '发回原任务原地修复' : '按审阅意见派发修复'} close={close} busy={busy}>
     <form onSubmit={e => {
       e.preventDefault();
-      if (stale) return;
+      if (busy || disabled) return;
       const data = new FormData(e.currentTarget);
       const field = (key: string) => String(data.get(key) ?? '').trim();
       void run(async () => {
@@ -51,6 +54,7 @@ export function ReviewFixModal({ task, project, close, done }: {
               prompt: field('prompt'), providerId, autoReviewProviderId: reviewer ?? null, ...automation,
             });
             await refresh();
+            if (!mounted.current) return;
             dispatch({ type: 'task', id: task.id });
             notify('已发回原任务原地修复 · ' + task.title);
             done();
@@ -61,6 +65,7 @@ export function ReviewFixModal({ task, project, close, done }: {
             autoReviewProviderId, ...automation, writeScope: paths(field('scope')),
           }, shouldMerge ? { taskId: task.id, onMerged: () => setMerged(true) } : undefined);
           await refresh();
+          if (!mounted.current) return;
           dispatch({ type: 'task', id: created.id });
           notify('已派发修复任务 · ' + created.title);
           done();
@@ -116,7 +121,7 @@ export function ReviewFixModal({ task, project, close, done }: {
         <Field label={inPlace ? '发回原任务的修改指令' : '任务指令'}><textarea name="prompt" required rows={8} defaultValue={draft.prompt}/></Field>
         <Notice error={error}/>
         {stale && <small className="amber">任务已更新，请关闭并重新打开修复窗口。</small>}
-        <button className="primary" disabled={busy || stale || invalid || (!inPlace && (fallback.loading || (!!fallback.error && !scope?.trim()) || (shouldMerge && waiting)))}>
+        <button className="primary" disabled={busy || disabled}>
           {busy ? <Loading text="处理中…"/> : <><Wrench/>{inPlace ? '确认原地修复' : shouldMerge ? '确认合并并派发修复' : '确认派发修复'}</>}
         </button>
       </fieldset>
@@ -134,6 +139,7 @@ function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racin
   const [message, setMessage] = useState(task.title);
   const [cleanup, setCleanup] = useState(false);
   const waiting = !!task.planId && tasks.some(t => t.planId === task.planId && active(t));
+  const processing = !task.planId && task.canPrompt === false;
   return <aside className="scroll side-stack">
     <section className="panel">
       <div className="panel-head"><h2><FileSearch/>交叉审阅</h2><small>只读</small></div>
@@ -143,7 +149,7 @@ function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racin
           <ProviderSelect value={providerId} label="审阅 Provider" change={select} exclude={task.providerId}/>
           <PrivacyHint/>
           {!providerId && <small>需要一个与执行方不同且符合数据策略的 Provider。</small>}
-          <button disabled={busy || !providerId || (racing && task.canPrompt === false)} onClick={() => run(async () => {
+          <button disabled={busy || !providerId || processing || state.health?.ok === false} onClick={() => run(async () => {
             await api.review(task.id, providerId);
             await refresh();
             notify('交叉审阅已完成');
@@ -151,7 +157,7 @@ function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racin
         </> : <p className="muted">当前方案{statusText[task.status]}，可切换查看其他参赛方案。</p>}
         {task.reviewSummary && <>
           <pre className="code-box">{task.reviewSummary}</pre>
-          {task.status === 'reviewing' && <button disabled={busy} onClick={fix}>
+          {task.status === 'reviewing' && <button disabled={busy || processing} onClick={fix}>
             <Wrench/>{task.canPrompt ? '一键发回原任务原地修复' : '按审阅意见一键派发修复'}</button>}
         </>}
       </div>
@@ -160,6 +166,7 @@ function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racin
       <div className="panel-head"><h2><GitMerge/>合并变更</h2><code>→ {project?.defaultBranch}</code></div>
       <form className="stack p-4" onSubmit={e => {
         e.preventDefault();
+        if (busy || waiting || processing) return;
         if (!confirm('确认合并「' + task.title + '」至 ' + project?.defaultBranch + '？' +
           (cleanup ? '合并后将删除 Worktree 和任务分支。' : ''))) return;
         void run(async () => {
@@ -179,7 +186,7 @@ function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racin
         <label className="row"><input type="checkbox" checked={cleanup} onChange={e => setCleanup(e.target.checked)}/>
           清理 Worktree 与任务分支</label>
         {waiting && <small className="amber">同一计划仍有任务执行中，请稍后合并。</small>}
-        <button className="primary" disabled={busy || waiting}><GitMerge/>合并到 {project?.defaultBranch}</button>
+        <button className="primary" disabled={busy || waiting || processing}><GitMerge/>合并到 {project?.defaultBranch}</button>
       </form>
     </section>}
     {busy && <Loading text="处理中，请稍候…"/>}

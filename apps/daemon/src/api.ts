@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fastify';
 import { z } from 'zod';
 import {
-  AgentDeskError, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
+  AgentDeskError, parseMcpImport, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
@@ -142,7 +142,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   }, { background: 'operation' });
 
   app.get('/tasks', async (req) =>
-    store.listTasks(projectFilter.extend({ planId: text.optional() }).strict().parse(req.query)).map(taskView));
+    store.listTasks(projectFilter.extend({ planId: text.optional(), raceId: text.optional() }).strict().parse(req.query)).map(taskView));
   action('/tasks', 202, async req => {
     const task = await orchestrator.dispatchSingleTask(DispatchTaskSchema.parse(req.body));
     return taskView(task);
@@ -169,7 +169,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   action('/tasks/:id/prompt', 202, req => {
     const { prompt, ...options } = FollowUpSchema.parse(req.body);
     return orchestrator.sendFollowUpPrompt(pathId(req), prompt, options);
-  });
+  }, { dispatch: true });
   action('/tasks/:id/cancel', 200, async req => {
     empty.parse(req.body);
     return taskView(await orchestrator.cancelTask(pathId(req)));
@@ -178,7 +178,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     action(path, 200, async req => {
       const { reviewerProviderId } = z.object({ reviewerProviderId: text }).strict().parse(req.body);
       return taskView(await orchestrator.runCrossReview(pathId(req), reviewerProviderId));
-    }, { background: 'task' });
+    }, { dispatch: true, background: 'task' });
   }
   action('/tasks/:id/merge', 200, async req => {
     const result = await orchestrator.mergeTask(pathId(req), MergeTaskSchema.parse(req.body));
@@ -206,7 +206,13 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     const library = loadAssetLibrary({ globalDir: assetsDir });
     return {
       rules: [...library.rules.values()], skills: [...library.skills.values()],
-      mcps: [...library.mcpServers.values()], profiles: [...library.profiles.values()],
+      // Older libraries may contain literal secrets. Keep those files local and
+      // expose only entries that pass the same redaction policy as discovery.
+      mcps: [...library.mcpServers.values()].flatMap(server => {
+        try { return [parseMcpImport(server.id, server).config]; }
+        catch { return []; }
+      }),
+      profiles: [...library.profiles.values()],
     };
   });
   app.get('/assets/mcps/discover', async (req, reply) => {

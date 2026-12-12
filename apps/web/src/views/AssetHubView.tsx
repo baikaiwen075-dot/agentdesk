@@ -89,7 +89,7 @@ function AssetEditor({ group, value, close }: { group: EditorGroup; value?: Asse
         permissionPolicy: { low: get('low'), medium: get('medium'), high: get('high') },
       });
     if (!parsed.success) throw new Error('请检查字段 · ' + parsed.error.issues.map(i => i.path.join('.')).join(', '));
-    await api.saveAsset(group, parsed.data);
+    await api.saveAsset(group, parsed.data, !value);
     library.reload();
     notify('已保存 ' + id);
     close();

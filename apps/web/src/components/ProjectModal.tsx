@@ -41,7 +41,7 @@ export function ProjectModal({ close }: { close: () => void }) {
   const canRegister = info && !inspection.loading && (info.hasCommits || (needsInit && initGit));
 
   return <Modal title="项目管理" close={close} busy={busy}>
-    {project && <div className="box mb-5">
+    {project && <fieldset disabled={busy} className="box mb-5">
       <div className="row"><FolderGit2 className="cyan"/><b className="grow truncate">{project.name}</b>
         <span className="pill">{project.dataPolicy}</span>
         <button className="icon rose" aria-label="删除项目记录" onClick={() => setDeleting(!deleting)} disabled={busy}><Trash2/></button>
@@ -70,13 +70,14 @@ export function ProjectModal({ close }: { close: () => void }) {
           })}>确认删除记录</button>
         </div>
       </div>}
-    </div>}
+    </fieldset>}
     {!deleting && <form className="stack" onSubmit={e => {
       e.preventDefault();
-      if (!canRegister) return;
+      if (busy || !canRegister) return;
       const data = new FormData(e.currentTarget);
       const field = (key: string) => String(data.get(key) ?? '').trim();
       void run(async () => {
+        if (!field('name') || !field('branch')) throw new Error('请填写项目名称和默认分支');
         const created = await api.createProject({
           name: field('name'), repoPath: path, dataPolicy: policy, autoReviewProviderId: newReviewer ?? undefined,
           initGit: needsInit && initGit, ...newAutomation,
@@ -88,6 +89,7 @@ export function ProjectModal({ close }: { close: () => void }) {
         close();
       });
     }}>
+      <fieldset disabled={busy} className="stack">
       <h3>注册本地 Git 仓库</h3>
       <Field label="项目名称"><input name="name" placeholder="我的项目" required/></Field>
       <div className="flex items-end gap-2">
@@ -131,6 +133,7 @@ export function ProjectModal({ close }: { close: () => void }) {
       </div>
       <AutomationFields value={newAutomation} change={setNewAutomation} policy={policy}/>
       <p className="row muted"><LockKeyhole/>{policy === 'private' ? '只允许派发给私有 Provider 与账号' : '允许使用可能将数据用于训练的服务'}</p>
+      </fieldset>
       <button className="primary" disabled={busy || !canRegister}>{busy ? <Loading text="提交中"/> : '注册项目'}</button>
     </form>}
     <Notice error={error}/>

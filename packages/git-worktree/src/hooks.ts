@@ -72,6 +72,7 @@ export async function runHooks(
     if (key === 'ELECTRON_RUN_AS_NODE' || (process.platform === 'win32' && key.toUpperCase() === 'ELECTRON_RUN_AS_NODE')) delete env[key];
   }
   for (const hook of hooks?.[phase] ?? []) {
+    signal?.throwIfAborted();
     const { executable, script, runAsNode } = hookCommand(hook.command, path, env);
     const child = spawn(executable, script ? [script, ...hook.args] : hook.args, {
       cwd: path, env: runAsNode ? { ...env, ELECTRON_RUN_AS_NODE: '1' } : env,
@@ -79,7 +80,14 @@ export async function runHooks(
     });
     const closed = once(child, 'close');
     let stop: Promise<void> | undefined;
-    const abort = () => { stop ??= killTree(child); };
+    let stopFailure: unknown;
+    const abort = () => {
+      if (stop) return;
+      stop = Promise.resolve().then(() => killTree(child)).catch(error => {
+        stopFailure = error;
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      });
+    };
     const idle = setTimeout(abort, idleTimeoutMs);
     const deadline = timeoutMs === undefined ? undefined : setTimeout(abort, timeoutMs);
     child.stdout.on('data', () => idle.refresh());
@@ -89,6 +97,7 @@ export async function runHooks(
       const [code, reason] = await closed;
       await stop;
       signal?.throwIfAborted();
+      if (stopFailure) throw stopFailure;
       if (stop) throw new Error('timed out');
       if (code !== 0) throw new Error(String(reason ?? 'exit ' + code));
     } catch (cause) {

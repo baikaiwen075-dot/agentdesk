@@ -57,6 +57,9 @@ describe('relay frames and HTTP tunnel', () => {
   it('preserves race dispatch, async adoption and project automation resets', () => {
     const path = '/api/v1/races';
     const requests = [
+      { method: 'GET', path: '/api/v1/assets/mcps/discover' },
+      { method: 'POST', path: '/api/v1/tasks/a%2Fb/prompt', body: { prompt: '继续', autoReviewProviderId: null } },
+      { method: 'PATCH', path: '/api/v1/projects/%E9%A1%B9%20a..b', body: { autoReviewProviderId: null } },
       { method: 'POST', path, idempotencyKey: 'dispatch',
         body: { projectId: 'p', title: 'race', prompt: 'edit', providerIds: ['codex', 'claude-code'] } },
       { method: 'POST', path: path + '/r/adopt', idempotencyKey: 'adopt', respondAsync: true,

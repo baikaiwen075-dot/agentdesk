@@ -120,9 +120,11 @@ class Session {
       yield* stream as AsyncIterable<AgentEvent>;
       if (failure) throw failure;
     } finally {
-      if (!stream.readableEnded) await this.close(transport, true);
-      await finished;
-      this.stream = undefined;
+      try {
+        await Promise.all([finished, !stream.readableEnded && this.close(transport, true)]);
+      } finally {
+        this.stream = undefined;
+      }
     }
   }
 
@@ -155,6 +157,10 @@ abstract class Adapter implements AgentAdapter {
       extraArgs: options.config.extraArgs ?? this.options.extraArgs ?? [],
       cwd: options.worktree.path, env: { ...this.options.spawnOptions?.env, ...options.config.envOverrides },
     });
+    if (this.options.signal?.aborted) {
+      await session.close(transport, true);
+      this.options.signal.throwIfAborted();
+    }
     this.sessions.set(sessionId, { session, transport });
     return sessionId;
   }
@@ -178,8 +184,8 @@ abstract class Adapter implements AgentAdapter {
   private async stop(sessionId: string, cancel: boolean): Promise<void> {
     const entry = this.sessions.get(sessionId);
     if (!entry) return;
-    await entry.session.close(entry.transport, cancel);
-    this.sessions.delete(sessionId);
+    try { await entry.session.close(entry.transport, cancel); }
+    finally { this.sessions.delete(sessionId); }
   }
 
   cancel(sessionId: string): Promise<void> { return this.stop(sessionId, true); }
@@ -263,15 +269,20 @@ export class HeadlessJsonAdapter extends Adapter {
         let failure: string | undefined;
         readLines(proc.stderr, (line) => session.diagnostic(line));
         readLines(proc.stdout, (line) => {
-          for (const event of normalizeHeadlessLine(line, session.context)) {
-            if (event.kind === 'usage') usage = event;
-            else if (event.kind === 'diagnostic' && event.level === 'error') failure ??= event.message;
-            else session.emit(event);
+          try {
+            for (const event of normalizeHeadlessLine(line, session.context)) {
+              if (event.kind === 'usage') usage = event;
+              else if (event.kind === 'diagnostic' && event.level === 'error') failure ??= event.message;
+              else session.emit(event);
+            }
+          } catch {
+            failure ??= 'Invalid headless event';
           }
         });
         try {
           await runWithTimeout('Headless prompt', options, (activity) => new Promise<void>((resolve, reject) => {
             proc.stdout.on('data', activity);
+            proc.stderr.on('data', activity);
             proc.once('error', reject);
             proc.once('close', (code, signal) => code === 0 && !failure ? resolve()
               : reject(new Error(failure ?? 'Headless process exited: ' + (signal ?? code))));

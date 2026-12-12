@@ -1,5 +1,5 @@
 import { useId } from 'react';
-import type { DataPolicy } from '@agentdesk/shared';
+import { VerifyCommandSchema, type DataPolicy } from '@agentdesk/shared';
 import { useDesk } from '../lib/desk';
 import type { AutomationOptions, Execution, ReviewOptions } from '../lib/api';
 import { blocked } from '../lib/state';
@@ -50,13 +50,16 @@ export function ProviderChoices({ value, change, policy, ordered = false }: {
       const index = value.indexOf(p.id);
       const restricted = blocked(policy ? { dataPolicy: policy } : project, p);
       return <label key={p.id} className="row" title={p.id}>
-        <input type="checkbox" disabled={restricted} checked={index >= 0} value={p.id}
+        <input type="checkbox" disabled={restricted && index < 0} checked={index >= 0} value={p.id}
           onChange={e => change(e.target.checked ? [...value, p.id] : value.filter(id => id !== p.id))}/>
         <span className="truncate grow">{p.displayName}</span>
         {restricted ? <small className="amber">隐私限制</small>
           : ordered && index >= 0 && <small className="cyan">顺位 {index + 1}</small>}
       </label>;
     })}
+    {value.filter(id => !state.providers.some(p => p.id === id)).map(id =>
+      <label key={id} className="row amber"><input type="checkbox" checked
+        onChange={() => change(value.filter(item => item !== id))}/>{id} · 未注册，取消勾选以移除</label>)}
   </div>;
 }
 
@@ -121,10 +124,11 @@ export function executionOptions(fields: ExecutionFields): Execution {
       if (/['"]/.test(command)) throw new Error('带引号或含空格的参数请使用 JSON 数组');
       args = command.split(/\s+/);
     }
-    if (!Array.isArray(args) || !args.every(v => typeof v === 'string') || !args[0]?.trim()) {
+    const parsed = VerifyCommandSchema.safeParse(args);
+    if (!parsed.success) {
       throw new Error('请输入可执行文件和字符串参数');
     }
-    result.verifyCommand = args;
+    result.verifyCommand = parsed.data;
   }
   if (budget) {
     const amount = Number(budget);

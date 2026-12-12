@@ -98,8 +98,11 @@ export function splitCommandLine(input: string) {
 export function formatCommandLine({ command, args }: { command: string; args: string[] }) {
   return [command, ...args].map(arg => {
     if (arg && !/[\s"']/.test(arg)) return arg;
-    const escaped = arg.replace(/(\\*)("|$)/g, (_, slashes: string, quote: string) =>
-      slashes.repeat(2) + (quote ? '\\"' : ''));
+    const escaped = arg.replace(/\\+|"/g, (part, index: number) => {
+      if (part === '"') return '\\"';
+      const next = arg[index + part.length];
+      return next === '"' || next === undefined ? part.repeat(2) : part;
+    });
     return '"' + escaped + '"';
   }).join(' ');
 }
@@ -114,8 +117,11 @@ export function deriveMcpIdFromCommand(command: string, args?: string[]): string
   const base = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.(cmd|ps1|exe|js|mjs|cjs|py)$/i, '');
   const program = base(command);
   const target = /^(npx|uvx|node|python3?|bunx|pnpm|npm|uv)$/i.test(program)
-    ? args.find(arg => !arg.startsWith('-') && !['dlx', 'run', 'exec', 'tool'].includes(arg)) : undefined;
-  const pkg = target?.replace(/(?!^)@[^/]+$/, '') ?? program;
+    ? args.find(arg => !['-y', '--yes', '--', 'dlx', 'run', 'exec', 'tool'].includes(arg)) : undefined;
+  // An unknown switch may take a secret as its next argument. Never use that value as a suggested ID.
+  if (target?.startsWith('-')) return slug(program);
+  const version = target?.indexOf('@', 1) ?? -1;
+  const pkg = target && version > target.lastIndexOf('/') ? target.slice(0, version) : target ?? program;
   const scoped = /^@([^/]+)\/mcp$/.exec(pkg);
   return slug(scoped?.[1] ?? base(pkg).replace(/^(?:mcp-server-|server-|mcp-)/i, ''));
 }
@@ -133,7 +139,7 @@ export function rowsToRecord(rows: KeyValue[], kind: 'env' | 'headers') {
     if (!key && !row.value) continue;
     if (!key) throw new Error('请填写键名');
     if (kind === 'env' && !secretName.test(key)) throw new Error('环境变量名只能使用字母、数字和下划线，且不能以数字开头');
-    if (seen.has(key.toLowerCase()) || key.toLowerCase() === '__proto__') throw new Error('请检查重复或无效的键名');
+    if (seen.has(key.toLowerCase()) || /^(?:__proto__|constructor|prototype)$/i.test(key)) throw new Error('请检查重复或无效的键名');
     seen.add(key.toLowerCase());
     if (row.value.replace(/\$\{secret:[A-Za-z_][A-Za-z0-9_]*\}/g, '').includes('${')) {
       throw new Error('密钥引用格式应为 ' + secretReference('NAME'));
@@ -169,7 +175,7 @@ export function parseMcpJsonSnippet(input: string): McpImport[] {
   if (!record(raw)) throw new Error('请粘贴 MCP 配置对象');
   const url = raw.url ?? raw.httpUrl ?? raw.serverUrl;
   let servers: unknown = raw;
-  if ('mcpServers' in raw) servers = raw.mcpServers;
+  if (Object.hasOwn(raw, 'mcpServers')) servers = raw.mcpServers;
   else if (typeof url === 'string' || typeof raw.command === 'string') {
     const id = raw.id ?? (typeof url === 'string' ? deriveMcpIdFromUrl(url)
       : typeof raw.command === 'string' ? deriveMcpIdFromCommand(raw.command,

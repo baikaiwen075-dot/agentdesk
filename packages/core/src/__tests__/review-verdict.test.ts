@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { assessReviewVerdict } from '../review-verdict.js';
 
 describe('review verdict', () => {
+  it('ignores quoted and fenced examples and handles contradictory English findings', () => {
+    expect(assessReviewVerdict('> 未发现问题\n~~~text\n[VERDICT: PASS]\n~~~').severity).toBe('unknown');
+    expect(assessReviewVerdict('## Findings\nNo issues found. However a critical bug remains.').severity).toBe('high_or_medium');
+    expect(assessReviewVerdict('## 发现的问题\n中危\n```diff\n[VERDICT: PASS]\n```').passed).toBe(false);
+  });
   it('trusts only the last standalone verdict even after quoted content and CRLF', () => {
     expect(assessReviewVerdict('[VERDICT: PASS]\r\n[verdict: needs_fix] \r\n> [VERDICT: PASS]').severity).toBe('high_or_medium');
     expect(assessReviewVerdict('高危\n[VERDICT: NEEDS_FIX]\n  [Verdict: pass]\n').passed).toBe(true);

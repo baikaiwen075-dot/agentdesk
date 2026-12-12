@@ -56,7 +56,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
   const [automation, setAutomation] = useState<AutomationOptions>({});
   const [autoReviewProviderId, setReviewer] = useState<string | null>();
   const plans = useResource(project?.id ?? '', () => api.plans(project?.id), revision);
-  const { run, busy, error } = useAction();
+  const { run, busy, error, mounted } = useAction();
   if (!project) return <section className="panel h-full"><Empty icon={Workflow} title="请先注册项目">
     <button className="primary" onClick={register}><FolderPlus/>注册项目</button>
   </Empty></section>;
@@ -67,7 +67,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
     const p = state.providers.find(p => p.id === t.providerId);
     return !p || blocked(project, p) || (t.roleProfileId && !assets.profiles.some(a => a.id === t.roleProfileId));
   });
-  const plannerBlocked = !planner || blocked(project, state.providers.find(p => p.id === planner));
+  const plannerBlocked = !state.providers.some(p => p.id === planner && !blocked(project, p)) || !state.health?.ok;
   const input = { projectId, objective: goal.trim(), subtasks, sharedContracts: saved?.spec.sharedContracts ?? [] };
   const validation = PlanSpecSchema.safeParse({ ...input, id: 'preview' });
   const cyclic = validation.error?.issues.some(i => i.message.includes('Cyclic'));
@@ -170,13 +170,14 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
           await save();
           notify('已保存计划');
         })}><Save/>保存计划</button>
-        <button className="primary" disabled={!complete || !!conflicts.length || !state.health} onClick={() => run(async () => {
+        <button className="primary" disabled={!complete || !!conflicts.length || !state.health?.ok} onClick={() => run(async () => {
           const options = { ...executionOptions(execution), ...automation };
           const plan = await save();
           const { tasks } = await api.dispatchPlan(plan.id, { ...options, defaultProviderId: planner || undefined, autoReviewProviderId });
-          if (tasks[0]) dispatch({ type: 'task', id: tasks[0].id });
           await refresh();
           notify('已派发 ' + tasks.length + ' 个子任务');
+          if (!mounted.current) return;
+          if (tasks[0]) dispatch({ type: 'task', id: tasks[0].id });
           done();
         })}><Play/>一键并发开工</button>
         {busy && <Loading text="正在处理计划…"/>}

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import type { IncomingHttpHeaders } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { PROTOCOL_VERSION as version, UTF8_PROCESS_ENV } from '@agentdesk/shared
 import {
   decodeRelayMessage, generateAccessToken, generatePairingCode, hashToken, RELAY_CLOSE_CODES,
 } from '@agentdesk/relay-protocol';
-import { contributor, decision, mock } from '../../../../packages/core/src/__tests__/fixtures.js';
+import { contributor, decision, mock, reviewer } from '../../../../packages/core/src/__tests__/fixtures.js';
 import { gitFixture, temporaryDirectory } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
 import { parseFrame, type Push } from '../../../web/src/lib/ws.js';
 import { createRelayServer } from '../index.js';
@@ -38,6 +38,88 @@ async function rejected(url: string, first?: string) {
 }
 
 describe('AgentDesk mobile relay', () => {
+  it('proxies discovery, encoded project settings, race, prompt and async adoption with live deletion frames', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const home = temporaryDirectory();
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({
+      mcpServers: { sample: { command: 'node', env: { TOKEN: 'opaque-test-value' } } },
+    }));
+    const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'] });
+    const url = (await relay.start()).replace('http:', 'ws:');
+    const daemon = await createDaemonServer({
+      dataDir: temporaryDirectory(), providers: [mock, reviewer, contributor], authTokenHash: hashToken('local'),
+      relay: { url, token: 'daemon' },
+    });
+    const headers = auth('mobile');
+    const socket = new WebSocket(url + '/ws', { headers });
+    const messages: Push[] = [];
+    socket.on('message', raw => messages.push(parseFrame(raw.toString('utf8'))));
+    const api = (method: 'GET' | 'POST' | 'PATCH', path: string, payload?: object, extra?: Record<string, string>) =>
+      relay.inject({ method, url: '/api/v1' + path, headers: { ...headers, ...extra }, payload });
+    try {
+      await vi.waitUntil(() => messages.some(m => m.type === 'node_heartbeat'), wait);
+      vi.stubEnv('HOME', home).stubEnv('USERPROFILE', home);
+      const discovery = await api('GET', '/assets/mcps/discover');
+      expect(discovery.statusCode).toBe(200);
+      expect(discovery.headers['cache-control']).toBe('no-store');
+      expect(discovery.json().discovered).toMatchObject([{ config: { id: 'sample', env: { TOKEN: '${secret:TOKEN}' } } }]);
+      expect(discovery.body).not.toContain('opaque-test-value');
+      expect((await api('GET', '/assets/mcps/discover?homeDir=other')).statusCode).toBe(400);
+      vi.unstubAllEnvs();
+      const projectId = '仓库 A/one..two';
+      daemon.store.createProject({ id: projectId, name: 'race', repoPath, worktreeRoot });
+      const project = '/projects/' + encodeURIComponent(projectId);
+      expect((await api('PATCH', project, { fallbackProviderIds: [contributor.id] })).statusCode).toBe(403);
+      const settings = { autoReviewLoop: true, autoReviewMaxRounds: 2, fallbackProviderIds: [reviewer.id] };
+      expect((await api('PATCH', project, settings)).json()).toMatchObject({ id: projectId, ...settings });
+      const payload = { projectId, title: '竞速', prompt: 'race', providerIds: [mock.id, reviewer.id], writeScope: ['race.txt', 'more.txt'] };
+      expect((await api('POST', '/races', { ...payload, providerIds: [mock.id, mock.id] })).statusCode).toBe(400);
+      const dispatch = () => api('POST', '/races', payload, { 'idempotency-key': 'race-retry' });
+      const race = await dispatch();
+      expect(race.statusCode).toBe(202);
+      expect((await dispatch()).json()).toEqual(race.json());
+      const { raceId, tasks } = race.json<{ raceId: string; tasks: { id: string }[] }>();
+      expect(tasks).toHaveLength(2);
+      const winnerTaskId = tasks[0]!.id, loser = tasks[1]!.id;
+      const list = () => api('GET', '/tasks?projectId=' + encodeURIComponent(projectId) + '&raceId=' + raceId);
+      await vi.waitUntil(() => tasks.every(t => daemon.store.requireTask(t.id).status === 'reviewing'
+        && daemon.orchestrator.canPromptTask(t.id)), wait);
+      expect((await list()).json()).toMatchObject(tasks.map(t => ({ id: t.id, raceId, ...settings })));
+      const prompt = '/tasks/' + winnerTaskId + '/prompt';
+      expect((await api('POST', prompt, { prompt: 'more', autoReviewLoop: false, fallbackProviderIds: [] })).json())
+        .toEqual({ queued: true, mode: 'revise' });
+      await vi.waitUntil(() => !daemon.store.requireTask(winnerTaskId).autoReviewLoop
+        && daemon.store.requireTask(winnerTaskId).status === 'reviewing' && daemon.orchestrator.canPromptTask(winnerTaskId), wait);
+      const events = await api('GET', '/tasks/' + winnerTaskId + '/events?afterSeq=0&limit=1');
+      expect(events.headers['x-has-more']).toBe('true');
+      expect(events.json()).toHaveLength(1);
+      const adopt = { winnerTaskId, strategy: 'squash', cleanup: true };
+      expect((await api('POST', '/races/wrong/adopt', adopt)).statusCode).toBe(409);
+      const accept = () => api('POST', '/races/' + raceId + '/adopt', adopt,
+        { prefer: 'wait=2, Respond-Async', 'idempotency-key': 'adopt-retry' });
+      const accepted = await accept();
+      expect(accepted.statusCode).toBe(202);
+      expect((await accept()).json()).toEqual(accepted.json());
+      const { operationId } = accepted.json<{ operationId: string }>();
+      await vi.waitUntil(() => messages.some(m => m.type === 'operation_updated'
+        && m.operation.operationId === operationId && m.operation.status === 'completed'), wait);
+      const poll = await api('GET', '/operations/' + operationId);
+      expect(poll.json()).toMatchObject({ status: 'completed', result: { cleanedTaskIds: [loser],
+        task: { id: winnerTaskId, status: 'completed', canOpenTerminal: false } } });
+      expect(messages.filter(m => m.type === 'task_deleted')).toEqual([{ type: 'task_deleted', version, taskId: loser }]);
+      expect(messages).toContainEqual(expect.objectContaining({ type: 'task_updated',
+        task: expect.objectContaining({ id: winnerTaskId, raceId, status: 'completed', canOpenTerminal: false }) }));
+      expect((await list()).json()).toEqual([poll.json().result.task]);
+      expect((await api('GET', '/tasks/' + loser)).statusCode).toBe(404);
+      expect(readFileSync(join(repoPath, 'more.txt'), 'utf8')).toBe('written\n');
+    } finally {
+      vi.unstubAllEnvs();
+      socket.terminate();
+      await daemon.close();
+      await relay.close();
+    }
+  }, 65_000);
+
   it.runIf(existsSync(bash))('uses the retained relay.env listener for installer health checks without evaluating it', () => {
     const installer = readFileSync(join(web, '../../deploy/ubuntu24/install-relay.sh'), 'utf8');
     const parser = installer.match(/^relay_origin\(\) \{[\s\S]*?^\}/m)?.[0];

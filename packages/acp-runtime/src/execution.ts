@@ -18,7 +18,9 @@ export async function runWithTimeout<T>(
   signal?.addEventListener('abort', abort, { once: true });
   try {
     signal?.throwIfAborted();
-    return await Promise.race([interrupted, run(() => idle.refresh())]);
+    // Attach process listeners synchronously and turn a synchronous throw into a rejection.
+    const work = async () => run(() => idle.refresh());
+    return await Promise.race([interrupted, work()]);
   } catch (error) {
     await stop();
     throw error;

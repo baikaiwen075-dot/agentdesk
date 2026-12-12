@@ -60,6 +60,23 @@ describe('Cloudflare Access relay configuration', () => {
 });
 
 describe('MCP discovery and writes', () => {
+  it('keeps legacy plaintext assets local while exposing safe references to clients', async () => {
+    const dataDir = temporaryDirectory();
+    const file = join(dataDir, 'assets', 'mcps', 'legacy.json');
+    write(file, JSON.stringify({ id: 'old', command: 'node', transport: 'stdio', env: { VENDOR: 'private-value' } }));
+    write(join(dataDir, 'assets', 'mcps', 'unsafe.json'), JSON.stringify({
+      id: 'unsafe', transport: 'streamable_http', url: 'https://example.test/?token=private-value',
+    }));
+    const app = await createDaemonServer({ dataDir, providers });
+    try {
+      const result = await app.inject('/api/v1/assets');
+      expect(result.statusCode).toBe(200);
+      expect(result.json().mcps).toMatchObject([{ id: 'old', env: { VENDOR: '${secret:VENDOR}' } }]);
+      expect(result.body).not.toContain('private-value');
+      expect(readFileSync(file, 'utf8')).toContain('private-value');
+    } finally { await app.close(); }
+  });
+
   it('authenticates discovery and never exposes credentials or overwrites a duplicate on import', async () => {
     const home = temporaryDirectory();
     vi.stubEnv('HOME', home).stubEnv('USERPROFILE', home);
@@ -373,7 +390,7 @@ describe('AgentDesk local daemon', () => {
         expect((await post('/tasks')).statusCode).toBe(400);
         vi.advanceTimersByTime(100);
         expect(await health()).toMatchObject({ ok: false });
-        for (const path of ['/tasks', '/races', '/plans/generate', '/plans/id/dispatch']) {
+        for (const path of ['/tasks', '/races', '/plans/generate', '/plans/id/dispatch', '/tasks/a/prompt', '/tasks/a/review']) {
           expect((await post(path)).statusCode).toBe(503);
         }
         expect(store.listTasks()).toHaveLength(0);

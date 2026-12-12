@@ -64,6 +64,36 @@ function workspaceFixture() {
 }
 
 describe('read-only MCP discovery', () => {
+  it('bounds malformed TOML and refuses to traverse a link above the configured home', () => {
+    const root = temporaryDirectory();
+    const outside = temporaryDirectory();
+    const homeDir = join(outside, 'home');
+    write(join(homeDir, '.codex/config.toml'), [
+      '[mcp_servers.broken]', 'command = "' + '\\"'.repeat(50_000),
+      '[mcp_servers.ok]', 'command = "node"',
+    ].join('\n'));
+    expect(discoverLocalMcpServers({ homeDir })).toMatchObject([{ config: { id: 'ok' } }]);
+    symlinkSync(outside, join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
+    expect(discoverLocalMcpServers({ homeDir: join(root, 'alias', 'home') })).toEqual([]);
+  });
+
+  it('rejects linked directories, reserved keys and nested credentials without echoing vendor headers', () => {
+    const homeDir = temporaryDirectory();
+    const outside = temporaryDirectory();
+    write(join(outside, 'config.toml'), '[mcp_servers.linked]\ncommand = "node"');
+    symlinkSync(outside, join(homeDir, '.codex'), process.platform === 'win32' ? 'junction' : 'dir');
+    write(join(homeDir, '.claude.json'), JSON.stringify({ mcpServers: {
+      ['__proto__']: { command }, constructor: { command }, bad: { command, env: { ['__proto__']: token } },
+      encoded: { url: http.url + '?%2574oken=' + token }, malformed: { url: http.url + '?%74oken=' + token + '%' },
+      flagged: { command, args: ['--http-headers', token] },
+      docs: { url: http.url, headers: { 'X-Vendor': token } },
+    } }));
+    const found = discoverLocalMcpServers({ homeDir });
+    expect(found).toMatchObject([{ config: { id: 'docs', headers: { 'X-Vendor': '${secret:DOCS_X_VENDOR}' } } }]);
+    expect(JSON.stringify(found)).not.toContain(token);
+    expect(discoverLocalMcpServers({ homeDir: join(homeDir, '.codex') })).toEqual([]);
+  });
+
   it('isolates four CLI sources, strips unrelated fields and redacts before returning entries', () => {
     const homeDir = temporaryDirectory();
     const json = (path: string, mcpServers: object) => write(join(homeDir, path), JSON.stringify({ mcpServers, token }));

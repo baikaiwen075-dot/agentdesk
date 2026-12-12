@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  AgentDeskError, PlanSpecSchema, ProjectSchema, SubTaskSpecSchema, type PlanSpec, type ScopeConflict, type SubTaskSpec,
+  AgentDeskError, PlanSpecSchema, ProjectSchema, SubTaskSpecSchema, detectScopeConflicts, type PlanSpec,
 } from '@agentdesk/shared';
 import { VerifyCommandSchema } from './store.js';
 
@@ -42,39 +42,7 @@ export const AdoptRaceSchema = MergeTaskSchema.extend({
   winnerTaskId: text, cleanupLosers: z.boolean().default(true),
 }).strict();
 
-export function detectScopeConflicts(subtasks: readonly SubTaskSpec[]): ScopeConflict[] {
-  const byId = new Map(subtasks.map((task) => [task.id, task]));
-  const ancestors = new Map<string, Set<string>>();
-  for (const task of subtasks) {
-    const seen = new Set<string>();
-    const stack = [...task.dependsOn];
-    while (stack.length) {
-      const id = stack.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      stack.push(...(byId.get(id)?.dependsOn ?? []));
-    }
-    ancestors.set(task.id, seen);
-  }
-  const conflicts: ScopeConflict[] = [];
-  const normalize = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
-  for (const [i, left] of subtasks.entries()) {
-    for (const right of subtasks.slice(i + 1)) {
-      if (ancestors.get(left.id)!.has(right.id) || ancestors.get(right.id)!.has(left.id)) continue;
-      const paths = new Set<string>();
-      for (const a of left.writeScope) {
-        for (const b of right.writeScope) {
-          const x = normalize(a);
-          const y = normalize(b);
-          if (x === y || x.startsWith(y + '/')) paths.add(a);
-          else if (y.startsWith(x + '/')) paths.add(b);
-        }
-      }
-      for (const path of paths) conflicts.push({ path, subtaskIds: [left.id, right.id] });
-    }
-  }
-  return conflicts;
-}
+export { detectScopeConflicts };
 
 export function preparePlan(input: z.input<typeof CreatePlanSchema>) {
   const { plannerProviderId, ...data } = CreatePlanSchema.parse(input);

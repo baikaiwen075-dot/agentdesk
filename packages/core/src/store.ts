@@ -107,7 +107,7 @@ const sqlBoolean = (value?: boolean) => value === undefined ? undefined : Number
 
 // SQL NULL corresponds to a missing optional property. Validate decoded rows at the repository boundary.
 function decode(row: Row): Record<string, unknown> {
-  const data: Record<string, unknown> = {};
+  const data: Record<string, unknown> = Object.create(null);
   for (const [key, value] of Object.entries(row)) {
     if (value === null) continue;
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -128,6 +128,15 @@ export class AgentDeskStore {
   constructor(path = ':memory:') {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    try {
+      this.migrate();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  private migrate() {
     this.db.exec(schema);
     this.transaction(() => {
       this.migrateAutomation('projects');
@@ -396,10 +405,17 @@ export class AgentDeskStore {
       ...input, id: input.id ?? randomUUID(), recordedAt: input.recordedAt ?? now(), source: input.source ?? 'acp',
     });
     const u = r.usage;
-    this.run('INSERT INTO usage_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', r.id, r.projectId, r.taskId,
+    this.run(`INSERT INTO usage_records (id, project_id, task_id, session_id, provider_id, model, billing_mode,
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, source, recorded_at,
+      context_used, context_size, direct_cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.id, r.projectId, r.taskId,
       r.sessionId, r.providerId, r.model, r.billingMode, u.inputTokens, u.outputTokens, u.cacheReadTokens,
       u.cacheWriteTokens, r.estimatedCostUsd, r.source, r.recordedAt, u.contextUsed, u.contextSize, u.directCostUsd);
     return r;
+  }
+
+  taskCostUsd(taskId: string): number {
+    const row = this.db.prepare("SELECT total(estimated_cost_usd) AS cost FROM usage_records WHERE task_id=? AND billing_mode='api'").get(taskId);
+    return z.number().finite().nonnegative().parse(row?.cost);
   }
 
   listUsageRecords(filter: UsageFilter = {}): StoredUsageRecord[] {

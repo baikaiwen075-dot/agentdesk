@@ -1,6 +1,6 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import {
   parseMcpImport, secretName, secretReference, type DiscoveredMcpServer,
 } from '@agentdesk/shared';
@@ -19,7 +19,19 @@ function record(value: unknown): value is Record<string, unknown> {
 
 // Read only Codex MCP tables, quoted strings, string arrays and inline
 // string maps. Tokenize before stripping comments or splitting on commas.
-const token = /"(?:[^"\\]|\\.)*"|'[^']*'|#[^\r\n]*|[A-Za-z0-9_-]+|[^\s]/g;
+// Stop at the first broken quote. Searching for the next possible opening
+// quote on a long malformed line would repeatedly scan the same suffix.
+function tokenize(line: string) {
+  const token = /\s+|"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+|[^\s'"]/y;
+  const tokens: string[] = [];
+  while (token.lastIndex < line.length) {
+    const part = token.exec(line)?.[0];
+    if (!part || tokens.length >= 16384) throw new Error('Invalid TOML line');
+    if (part === '#') break;
+    if (!/^\s/.test(part)) tokens.push(part);
+  }
+  return tokens;
+}
 function stringValue(value: string | undefined): string {
   if (value?.startsWith("'") && value.length > 1) return value.slice(1, -1);
   if (value?.startsWith('"') && value.length > 1) return JSON.parse(value) as string;
@@ -74,15 +86,15 @@ function codexServers(text: string) {
       if (line.includes(multiline)) multiline = '';
       continue;
     }
-    const tokens = (line.match(token) ?? []).filter(t => !t.startsWith('#'));
-    if (!tokens.length) continue;
-    const triple = /^[^=]+=\s*("""|''')/.exec(line)?.[1];
+    const triple = /^[^#=]+=\s*("""|''')/.exec(line)?.[1];
     if (triple) {
       if (id) invalid.add(id);
       if (line.indexOf(triple) === line.lastIndexOf(triple)) multiline = triple;
       continue;
     }
     try {
+      const tokens = tokenize(line);
+      if (!tokens.length) continue;
       if (tokens[0] === '[') {
         if (pending.length) invalid.add(id);
         pending = [];
@@ -95,6 +107,7 @@ function codexServers(text: string) {
         continue;
       }
       if (!id || invalid.has(id)) continue;
+      if (pending.length + tokens.length > 16384) throw new Error('Oversized TOML entry');
       pending.push(...tokens);
       const eq = pending.indexOf('=');
       const start = pending[eq + 1];
@@ -147,20 +160,39 @@ function codexReferences(server: Record<string, unknown>) {
   }
 }
 
+function readConfig(homeDir: string, file: string) {
+  const path = resolve(homeDir, file);
+  if (!lstatSync(homeDir).isDirectory()) return;
+  if (file.includes('/') && !lstatSync(join(homeDir, file.split('/')[0]!)).isDirectory()) return;
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 4 * 1024 * 1024 || relative(path, realpathSync.native(path))) return;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (stat.dev !== opened.dev || stat.ino !== opened.ino || stat.size !== opened.size || !opened.isFile()
+      || relative(path, realpathSync.native(path))) return;
+    const bytes = Buffer.alloc(Number(stat.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!count) return;
+      offset += count;
+    }
+    return bytes.toString('utf8').replace(/^\uFEFF/, '');
+  } finally { closeSync(fd); }
+}
+
 export function discoverLocalMcpServers({ homeDir = homedir() }: { homeDir?: string } = {}): DiscoveredMcpServer[] {
   const discovered: DiscoveredMcpServer[] = [];
   for (const [source, relative] of files) {
     try {
-      const path = join(homeDir, relative);
-      if (relative.includes('/') && !lstatSync(join(homeDir, relative.split('/')[0]!)).isDirectory()) continue;
-      const stat = lstatSync(path);
-      if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
-      const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+      const text = readConfig(homeDir, relative);
+      if (!text) continue;
       let servers: Iterable<[string, unknown]>;
       if (source === 'codex') servers = codexServers(text);
       else {
         const config: unknown = JSON.parse(text);
-        if (!record(config) || !record(config.mcpServers)) continue;
+        if (!record(config) || !Object.hasOwn(config, 'mcpServers') || !record(config.mcpServers)) continue;
         servers = Object.entries(config.mcpServers);
       }
       for (const [id, raw] of servers) {

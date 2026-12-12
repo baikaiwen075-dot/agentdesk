@@ -11,7 +11,7 @@ import { AgentEventSchema, type AgentEvent, type PermissionDecision, type Provid
 import {
   AcpClient, buildTerminalLaunchSpec, extractUsage, HeadlessJsonAdapter, loadProviderManifests,
   normalizeAcpUpdate, normalizeHeadlessLine, normalizePermissionRequest, probeAllProviders, probeProvider,
-  killProcessTree, resolveExecutable, spawnSafeProcess, UniversalAcpAdapter,
+  killProcessTree, resolveExecutable, runWithTimeout, spawnSafeProcess, UniversalAcpAdapter,
 } from '../index.js';
 
 const providersDir = fileURLToPath(new URL('../../../../providers/', import.meta.url));
@@ -201,6 +201,30 @@ describe('safe executable and terminal resolution', () => {
 });
 
 describe('stdio ACP', () => {
+  it('observes synchronous abort plus throw and always disposes timers and listeners', async () => {
+    const controller = new AbortController();
+    const remove = vi.spyOn(controller.signal, 'removeEventListener');
+    const stop = vi.fn(async () => {});
+    vi.useFakeTimers();
+    try {
+      await expect(runWithTimeout('test', { signal: controller.signal, timeoutMs: 50 }, () => {
+        controller.abort(new Error('cancelled'));
+        throw new Error('also failed');
+      }, stop)).rejects.toThrow('cancelled');
+      expect(stop).toHaveBeenCalledOnce();
+      expect(remove).toHaveBeenCalledWith('abort', expect.any(Function));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('tears down a transport cancelled between the handshake and local registration', async () => {
+    const controller = new AbortController();
+    const adapter = new UniversalAcpAdapter({
+      manifest, signal: controller.signal, onProviderSessionId: () => controller.abort(new Error('late abort')),
+    });
+    await expect(adapter.startSession(start)).rejects.toThrow('late abort');
+  }, 15_000);
+
   it.each([undefined, 0, 2, '2.0', '1x', null])('rejects invalid negotiated protocol %j', async protocolVersion => {
     const response = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion } });
     const client = new AcpClient({ command: process.execPath, args: ['-e',
@@ -430,6 +454,25 @@ describe('stdio ACP', () => {
 });
 
 describe('headless event formats and policy', () => {
+  it('retains the final UTF-8 line without a newline and fails safely on invalid tool data', async () => {
+    const script = [
+      'const bytes = Buffer.from(JSON.stringify({type:"text",text:"你好"}) + "\\r\\n");',
+      'const i = bytes.indexOf("你")+1; process.stdout.write(bytes.subarray(0,i));',
+      'setTimeout(()=>{process.stdout.write(bytes.subarray(i));',
+      'process.stdout.write(\'{"type":"tool_use","input":1e999}\');},10);',
+    ].join('');
+    const adapter = new HeadlessJsonAdapter({ manifest: { ...manifest, headless: { command: process.execPath, args: ['-e', script] } } });
+    const id = await adapter.startSession(start);
+    const events: AgentEvent[] = [];
+    try {
+      await expect((async () => {
+        for await (const event of adapter.prompt(id, 'input')) events.push(event);
+      })()).rejects.toThrow('Invalid headless event');
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'message', text: '你好' }));
+      expect(events.at(-1)).toMatchObject({ kind: 'status', status: 'failed' });
+    } finally { await adapter.closeSession(id); }
+  }, 15_000);
+
   it.each([{ is_error: true }, { type: 'error' }, { subtype: 'error' }, { status: 'failed' }])
     ('rejects a terminal JSON failure on exit zero %j', async (flag) => {
       const script = 'console.log(JSON.stringify(' + JSON.stringify({ type: 'result', message: 'terminal failure', ...flag }) + '))';

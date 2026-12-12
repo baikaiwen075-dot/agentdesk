@@ -91,13 +91,14 @@ export function McpModal({ value, preset, initialMode, discovered, close }: Prop
   const [convert, setConvert] = useState(true);
   const [excluded, setExcluded] = useState(new Set<number>());
   const preview = useMemo(() => previewJson(snippet), [snippet]);
-  const plan = planMcpImports(discovered ?? preview.items, assets.mcps, excluded);
+  const plan = useMemo(() => planMcpImports(discovered ?? preview.items, assets.mcps, excluded),
+    [discovered, preview.items, assets.mcps, excluded]);
   const selected = plan.filter(item => item.selected);
   const duplicates = plan.filter(item => item.duplicate).map(item => item.config.id);
   const redactions = selected.flatMap(item => item.redactedSecrets);
   const stdio = mode === 'stdio';
   const importing = mode === 'json';
-  const command = previewCommand(line);
+  const command = useMemo(() => previewCommand(line), [line]);
   const derived = stdio ? (command.parsed ? deriveMcpIdFromCommand(command.parsed.command, command.parsed.args) : '')
     : deriveMcpIdFromUrl(url);
   const id = (ids[mode] ?? derived).trim();

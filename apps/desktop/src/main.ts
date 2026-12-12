@@ -69,6 +69,7 @@ function runDesktop() {
       // Let Electron destroy the window and release its renderer.
     });
     win.on('closed', () => {
+      if (window !== win) return;
       session.webRequest.onBeforeSendHeaders(null);
       window = undefined;
     });
@@ -113,13 +114,14 @@ function runDesktop() {
   }
 
   async function startService(restart: boolean) {
+    if (isQuitting || (restart && starting)) return;
     starting = true;
-    updateTray();
     try {
+      updateTray();
       const status = restart ? await host.restart() : await host.start();
       if (isQuitting) return;
       log('服务已就绪 ' + status.mode);
-      if (window && status.url) void window.loadURL(status.url).catch(() => log('刷新控制台失败'));
+      if (window && !window.isDestroyed() && status.url) void window.loadURL(status.url).catch(() => log('刷新控制台失败'));
     } catch (error) {
       const message = error instanceof Error && /^(端口 |本机服务端口|AGENTDESK_)/.test(error.message)
         ? error.message : '启动本机服务失败，请检查 relay.env 配置和数据目录权限。';
@@ -138,7 +140,7 @@ function runDesktop() {
   host.onPendingChanged(updateTray);
   host.subscribe(event => {
     if (isQuitting) return;
-    const notice = notices.next(event, window?.isFocused() ?? false);
+    const notice = notices.next(event, !!window && !window.isDestroyed() && window.isFocused());
     if (!notice || !Notification.isSupported()) return;
     const notification = new Notification({ ...notice, body: notice.body.replace(/\s+/g, ' ').slice(0, 160) });
     notification.on('click', showWindow);
@@ -150,8 +152,8 @@ function runDesktop() {
     event.preventDefault();
     if (isQuitting) return;
     isQuitting = true;
-    window?.close();
-    tray?.destroy();
+    if (window && !window.isDestroyed()) window.close();
+    if (tray && !tray.isDestroyed()) tray.destroy();
     void host.stop().then(() => {
       log('已退出');
       app.exit(0);

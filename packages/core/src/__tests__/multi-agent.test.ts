@@ -67,6 +67,54 @@ function setup(turn: (call: Call) => Outcome | Promise<Outcome>, startup?: (id: 
 }
 
 describe('multi-agent dispatch and adoption', () => {
+  it('cannot accept a prompt or delete a session while cancellation drains its last turn', async () => {
+    const released = Promise.withResolvers<void>();
+    const { engine, store, input, calls } = setup(async () => { await released.promise; return {}; });
+    const { id } = await engine.dispatchSingleTask(input);
+    await vi.waitUntil(() => calls.length === 1, wait);
+    const stopping = engine.cancelTask(id);
+    try {
+      expect(engine.canPromptTask(id)).toBe(false);
+      expect(engine.taskView(store.requireTask(id)).canPrompt).toBe(false);
+      expect(() => engine.sendFollowUpPrompt(id, 'too late')).toThrow();
+      await expect(engine.deleteTask(id)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    } finally { released.resolve(); }
+    expect((await stopping).status).toBe('cancelled');
+    expect(store.listSessions(id)).toMatchObject([{ exitCode: 130 }]);
+    expect(calls).toHaveLength(1);
+  }, 50_000);
+
+  it('protects both dirty edits and new commits when cleaning up a retained merge', async () => {
+    const { engine, store, input, ready } = setup(({ path }) => {
+      writeFileSync(join(path, 'result.txt'), 'original');
+      return {};
+    });
+    const { id } = await engine.dispatchSingleTask(input);
+    const path = (await ready(id)).worktreePath!;
+    await engine.mergeTask(id, { strategy: 'squash', cleanup: false });
+    const original = store.requireTask(id).mergedSourceCommit;
+    expect(original).toBe(git(path, 'rev-parse', 'HEAD').trim());
+    writeFileSync(join(path, 'result.txt'), 'new work');
+    await expect(engine.deleteTask(id, { cleanupWorktree: true })).rejects.toThrow();
+    expect(readFileSync(join(path, 'result.txt'), 'utf8')).toBe('new work');
+    git(path, 'commit', '-am', 'later work');
+    const tip = git(path, 'rev-parse', 'HEAD').trim();
+    expect(tip).not.toBe(original);
+    await expect(engine.deleteTask(id, { cleanupWorktree: true })).rejects.toThrow('changed since merge');
+    expect(git(path, 'rev-parse', 'HEAD').trim()).toBe(tip);
+    expect(store.requireTask(id).mergedSourceCommit).toBe(original);
+  }, 50_000);
+
+  it('publishes every cascaded task deletion after deleting a project', async () => {
+    const { engine, store, projectId } = setup(() => ({}));
+    const ids = ['one', 'two'].map(title => store.createTask({ projectId, title, prompt: title, status: 'completed' }).id);
+    const deleted: string[] = [];
+    engine.subscribe(frame => { if (frame.type === 'task_deleted') deleted.push(frame.taskId); });
+    engine.deleteProject(projectId);
+    expect(deleted).toEqual(ids);
+    expect(store.listTasks()).toEqual([]);
+  });
+
   it('rejects self-races and preflights all contestants, reviewers and backups before allocating anything', async () => {
     const { engine, store, input, race, projectId, worktreeRoot } = setup(() => ({}));
     for (const ids of [[], ['codex'], ['codex', 'codex']]) {
@@ -117,6 +165,10 @@ describe('multi-agent dispatch and adoption', () => {
     expect(store.listTasks({ raceId, projectId: race.projectId }).map(t => t.status))
       .toEqual(['reviewing', 'reviewing', 'awaiting_approval']);
     const merging = engine.adoptRaceWinner(raceId, adopt);
+    await expect(engine.adoptRaceWinner(raceId, adopt)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    await expect(engine.deleteTask(other)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    await expect(engine.mergeTask(other, { strategy: 'merge' })).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    expect(() => engine.sendFollowUpPrompt(other, 'race')).toThrow();
     await expect(engine.adoptRaceWinner(raceId, { ...adopt, winnerTaskId: other })).rejects.toMatchObject({ code: 'INVALID_STATE' });
     const result = await merging;
     expect(result.cleanedTaskIds).toEqual([other, pending]);
@@ -144,6 +196,33 @@ describe('multi-agent dispatch and adoption', () => {
     expect(outcome.cleanedTaskIds).toEqual([]);
     expect(store.requireTask(tasks[1]!.id).reviewSummary).toBe(green);
     expect(existsSync(results[1]!.worktreePath!)).toBe(true);
+    await expect(engine.deleteTask(tasks[0]!.id)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    await expect(engine.mergeTask(tasks[1]!.id, { strategy: 'merge' })).rejects.toMatchObject({ code: 'INVALID_STATE' });
+  }, 60_000);
+
+  it('isolates startup failures and holds the winner through the last deletion broadcast', async () => {
+    const { engine, store, race, ready } = setup(({ path, provider }) => {
+      writeFileSync(join(path, 'result.txt'), provider);
+      return {};
+    }, provider => {
+      if (provider === claude.id) throw new ProviderUnavailableError(provider, 'ENOENT');
+    });
+    const { raceId, tasks } = await engine.dispatchRaceTasks(race);
+    const [winner, failed, loser] = tasks.map(t => t.id) as [string, string, string];
+    await Promise.all([ready(winner), ready(loser), vi.waitUntil(() => store.requireTask(failed).status === 'failed', wait)]);
+    const deleted: string[] = [];
+    const blocked: Promise<unknown>[] = [];
+    const adopt = { strategy: 'squash', winnerTaskId: winner } as const;
+    engine.subscribe(frame => {
+      if (frame.type !== 'task_deleted') return;
+      deleted.push(frame.taskId);
+      blocked.push(expect(engine.deleteTask(winner)).rejects.toMatchObject({ code: 'INVALID_STATE' }));
+      blocked.push(expect(engine.adoptRaceWinner(raceId, adopt)).rejects.toMatchObject({ code: 'INVALID_STATE' }));
+    });
+    expect((await engine.adoptRaceWinner(raceId, adopt)).cleanedTaskIds).toEqual([failed, loser]);
+    await Promise.all(blocked);
+    expect(deleted).toEqual([failed, loser]);
+    expect(store.listTasks()).toMatchObject([{ id: winner, status: 'completed' }]);
   }, 60_000);
 });
 
@@ -236,6 +315,61 @@ describe('automatic review and in-place repair', () => {
 });
 
 describe('quota handoff', () => {
+  it('uses a distinct fallback for automatic and manual review, then stops on an unchanged repair', async () => {
+    const { engine, input, ready, calls, diagnostics } = setup(({ provider, path, prompt }) => {
+      if (provider === reviewer.id) return { error: 'HTTP 429', status: 'failed' };
+      if (prompt.startsWith('Read-only')) return { response: red };
+      writeFileSync(join(path, 'result.txt'), 'unchanged');
+      return {};
+    });
+    const { id } = await engine.dispatchSingleTask({
+      ...input, autoReviewProviderId: reviewer.id, autoReviewLoop: true, fallbackProviderIds: [codex.id, reviewer.id, third.id],
+    });
+    const task = await ready(id);
+    expect(task).toMatchObject({ status: 'reviewing', providerId: codex.id, reviewProviderId: third.id,
+      autoReviewProviderId: third.id, reviewSummary: red, autoReviewRound: 1 });
+    expect(calls.map(c => c.provider)).toEqual([codex.id, reviewer.id, third.id, codex.id]);
+    expect(diagnostics(id).at(-1)).toContain('未产生新改动');
+    expect(git(task.worktreePath!, 'status', '--porcelain')).toBe('');
+    expect((await engine.getTaskDiff(id)).patch).toContain('+unchanged');
+    expect((await engine.runCrossReview(id, reviewer.id)).reviewProviderId).toBe(third.id);
+    expect(calls.slice(-2).map(c => c.provider)).toEqual([reviewer.id, third.id]);
+    expect(calls[1]!.prompt).toBe(calls[2]!.prompt);
+  }, 50_000);
+
+  it('keeps work reviewable if all reviewers are exhausted and never reviews with the executor', async () => {
+    const { engine, input, ready, calls } = setup(({ provider, path }) => {
+      if (provider !== codex.id) return { error: 'HTTP 429', status: 'failed' };
+      writeFileSync(join(path, 'result.txt'), 'retain');
+      return {};
+    });
+    const { id } = await engine.dispatchSingleTask({
+      ...input, autoReviewProviderId: reviewer.id, autoReviewLoop: true, fallbackProviderIds: [codex.id, third.id],
+    });
+    expect((await ready(id)).reviewSummary).toBeUndefined();
+    expect(calls.map(c => c.provider)).toEqual([codex.id, reviewer.id, third.id]);
+    expect((await engine.getTaskDiff(id)).patch).toContain('+retain');
+  }, 50_000);
+
+  it('counts a failed repair once and preserves every partial edit after the last quota failure', async () => {
+    const { engine, store, input, calls } = setup(({ provider, path }) => {
+      if (provider === reviewer.id) return { response: red };
+      const file = join(path, 'result.txt');
+      const prior = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      writeFileSync(file, prior + provider);
+      return prior ? { error: 'HTTP 429', status: 'failed' } : {};
+    });
+    const { id } = await engine.dispatchSingleTask({
+      ...input, autoReviewProviderId: reviewer.id, autoReviewLoop: true, fallbackProviderIds: [codex.id, third.id],
+    });
+    await vi.waitUntil(() => store.requireTask(id).status === 'failed', wait);
+    const task = store.requireTask(id);
+    expect(task).toMatchObject({ autoReviewRound: 1, providerId: third.id });
+    expect(calls.map(c => c.provider)).toEqual([codex.id, reviewer.id, codex.id, third.id]);
+    expect(git(task.worktreePath!, 'status', '--porcelain')).toBe('');
+    expect(git(task.worktreePath!, 'show', 'HEAD:result.txt')).toBe(codex.id + codex.id + third.id);
+  }, 50_000);
+
   it('keeps the switched executor for repairs and never returns to an exhausted provider', async () => {
     let reviews = 0;
     const { engine, input, ready, calls } = setup(({ provider, path }) => {

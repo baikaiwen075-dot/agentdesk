@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Send } from 'lucide-react';
-import type { AutomationOptions } from '../lib/api';
+import type { AutomationOptions, Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
 import { blocked } from '../lib/state';
 import {
@@ -10,7 +10,7 @@ import {
 import { Field, Loading, Modal, Notice, Tabs } from './ui';
 
 const modes = ['单模型派单', '多模型赛马'] as const;
-type QuickTaskProps = { done: () => void; close?: () => void; initialMode?: typeof modes[number] };
+type QuickTaskProps = { done: (created: Task) => void; close?: () => void; initialMode?: typeof modes[number] };
 
 export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTaskProps) {
   const { project, state, api, dispatch, refresh, notify, library } = useDesk();
@@ -26,20 +26,19 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
   const [autoReviewProviderId, setReviewer] = useState<string | null>();
   const [profile, setProfile] = useState('');
   const [execution, setExecution] = useState(emptyExecution);
-  const { run, busy, error } = useAction();
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+  const { run, busy, error, mounted } = useAction();
+  const reviewer = autoReviewProviderId === undefined ? project?.autoReviewProviderId : autoReviewProviderId;
+  const invalidAutomation = (!!reviewer && !eligible.includes(reviewer))
+    || (automation.fallbackProviderIds ?? project?.fallbackProviderIds ?? []).some(id => !eligible.includes(id));
 
   const form = <form className="stack" onSubmit={e => {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     const field = (key: string) => String(data.get(key) ?? '').trim();
     void run(async () => {
-      if (!project || !state.health) throw new Error('请先连接 daemon 并选择项目');
-      if (invalid) throw new Error('请选择符合数据策略的执行方');
+      if (!project || !state.health?.ok) throw new Error('请先连接可用的 daemon 并选择项目');
+      if (invalid || invalidAutomation) throw new Error('请选择符合数据策略的可用模型');
+      if (!field('title') || !field('prompt')) throw new Error('请填写任务标题和指令');
       const shared = {
         projectId: project.id, title: field('title'), prompt: field('prompt'), autoReviewProviderId, ...automation,
         roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...executionOptions(execution),
@@ -50,9 +49,10 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
       notify((racing ? '已发起 ' + tasks.length + ' 路赛马' : '已派发任务') + ' · ' + shared.title);
       if (!mounted.current) return;
       dispatch({ type: 'task', id: tasks[0]!.id });
-      done();
+      done(tasks[0]!);
     });
   }}>
+    <fieldset className="stack" disabled={busy}>
     <Tabs tabs={modes} current={mode} onChange={next => {
       if (next === modes[0] && providerId === autoReviewProviderId) setReviewer(undefined);
       setMode(next);
@@ -79,8 +79,11 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
     <Notice error={library.error} retry={library.reload}/>
     <Field label="写入范围 · 每行一个相对路径"><textarea name="scope" className="mono" rows={2} placeholder="src/auth"/></Field>
     <ExecutionSettings value={execution} change={setExecution}/>
+    </fieldset>
+    {invalidAutomation && <small className="amber">审阅或备选模型已不可用，请重新选择或清空备选。</small>}
+    {state.health?.ok === false && <small className="amber">本机服务暂不可用，恢复后可继续派单。</small>}
     <Notice error={error}/>
-    <button className="primary" disabled={busy || invalid || !project || !state.health}>
+    <button className="primary" disabled={busy || invalid || invalidAutomation || !project || !state.health?.ok}>
       {busy ? <Loading text="派发中"/> : <><Send/>{racing ? '发起多模型赛马' : '派发任务'}</>}
     </button>
   </form>;

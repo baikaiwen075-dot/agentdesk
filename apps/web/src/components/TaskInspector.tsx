@@ -31,7 +31,7 @@ function Timeline({ task }: { task: Task }) {
   const rows: AgentEvent[] = [];
   for (const event of events ?? []) {
     const last = rows.at(-1);
-    if (event.kind === 'message' && last?.kind === 'message' && last.sessionId === event.sessionId) {
+    if (event.kind === 'message' && last?.kind === 'message' && last.sessionId === event.sessionId && last.channel === event.channel) {
       last.text += event.text;
     } else rows.push({ ...event });
   }
@@ -95,7 +95,7 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
 }
 
 const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
-export function TaskInspector({ task, review, deleted }: { task: Task; review?: () => void; deleted?: () => void }) {
+export function TaskInspector({ task, review }: { task: Task; review?: () => void }) {
   const { api, refresh, notify, tasks } = useDesk();
   const hasPeers = !!task.raceId && tasks.some(t => t.raceId === task.raceId && t.id !== task.id);
   const [tab, setTab] = useState<typeof tabs[number]>('进度流');
@@ -136,7 +136,9 @@ export function TaskInspector({ task, review, deleted }: { task: Task; review?: 
             await refresh();
             notify('任务已取消');
           });
-        }}><CircleStop/>取消</button>) : <button className="danger ml-auto" disabled={busy} onClick={() => {
+        }}><CircleStop/>取消</button>) : <button className="danger ml-auto"
+          title={hasPeers && task.mergedTargetCommit ? '请先删除落选方案' : undefined}
+          disabled={busy || !!(hasPeers && task.mergedTargetCommit)} onClick={() => {
           const cleanup = !!task.canOpenTerminal && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit));
           const warning = task.status === 'reviewing' && cleanup
             ? '该任务包含尚未合并的代码改动，确定删除任务并丢弃其 Worktree 与任务分支？'
@@ -147,7 +149,6 @@ export function TaskInspector({ task, review, deleted }: { task: Task; review?: 
             await api.deleteTask(task.id, cleanup);
             await refresh();
             notify('已删除任务');
-            deleted?.();
           });
         }}><Trash2/>删除</button>}
         {busy && <Loading text="处理中"/>}
@@ -159,7 +160,10 @@ export function TaskInspector({ task, review, deleted }: { task: Task; review?: 
     {review && <div className="composer">
       <textarea rows={2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
         title={promptHint} placeholder={promptHint} onKeyDown={e => {
-          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            send();
+          }
         }}/>
       <button aria-label="发送追加指令" title={promptHint} disabled={!canPrompt || busy || !prompt.trim()} className="primary" onClick={send}>
         {busy ? <Braces/> : <ArrowUp/>}

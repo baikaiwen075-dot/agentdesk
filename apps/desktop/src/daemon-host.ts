@@ -70,8 +70,9 @@ export class DaemonHost {
   }
 
   authorizationFor(url: string) {
-    if (!this.token || !this.connection) return;
+    if (!this.token || !this.connection || !URL.canParse(url)) return;
     const target = new URL(url);
+    if (target.username || target.password) return;
     const origin = this.connection.url;
     if ((target.origin === origin && target.pathname.startsWith('/api/v1/'))
       || (target.origin === origin.replace(/^http:/, 'ws:') && target.pathname === '/ws')) {
@@ -101,10 +102,16 @@ export class DaemonHost {
       this.snapshotChanges?.set(id, added);
       if (added) this.pending.add(id);
       else this.pending.delete(id);
-      for (const listener of this.countListeners) listener();
+      this.notifyCount();
     }
     for (const listener of this.listeners) {
       try { listener(event); } catch { /* An unavailable tray must not interrupt an approval. */ }
+    }
+  }
+
+  private notifyCount() {
+    for (const listener of this.countListeners) {
+      try { listener(); } catch { /* A destroyed tray cannot process further updates. */ }
     }
   }
 
@@ -178,7 +185,7 @@ export class DaemonHost {
       this.pending.clear();
       for (const request of requests) if (!changes.has(request.id)) this.pending.add(request.id);
       for (const [id, added] of changes) if (added) this.pending.add(id);
-      if (before !== this.pending.size) for (const listener of this.countListeners) listener();
+      if (before !== this.pending.size) this.notifyCount();
     } catch { /* The next WebSocket connection will refresh the snapshot. */ }
     finally { if (changes === this.snapshotChanges) this.snapshotChanges = undefined; }
   }
@@ -201,7 +208,10 @@ export class DaemonHost {
       } catch { /* Ignore malformed external frames. */ }
     };
     socket.onclose = () => {
-      if (this.socket === socket) this.reconnect = setTimeout(() => this.watchExternal(url), 3000);
+      if (this.socket !== socket) return;
+      this.socket = undefined;
+      this.snapshotChanges = undefined;
+      this.reconnect = setTimeout(() => this.watchExternal(url), 3000);
     };
   }
 
@@ -217,7 +227,10 @@ export class DaemonHost {
     this.socket = undefined;
     this.snapshotChanges = undefined;
     socket?.close();
-    this.pending.clear();
+    if (this.pending.size) {
+      this.pending.clear();
+      this.notifyCount();
+    }
     await server?.close();
   }
 }

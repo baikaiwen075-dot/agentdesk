@@ -34,8 +34,8 @@ function isApiPath(path: string): boolean {
   if (!path.startsWith('/api/v1/') || /[\x00-\x20\x7f]/.test(path)) return false;
   try {
     const decoded = decodeURIComponent(path);
-    return !/[\\%?#\x00-\x1f\x7f]/.test(decoded) && !decoded.includes('..')
-      && decoded.slice('/api/v1/'.length).split('/').every(part => part.length > 0 && part !== '.');
+    return !/[\\%?#\x00-\x1f\x7f]/.test(decoded)
+      && decoded.slice('/api/v1/'.length).split('/').every(part => part.length > 0 && part !== '.' && part !== '..');
   } catch { return false; }
 }
 

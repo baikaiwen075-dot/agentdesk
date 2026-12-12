@@ -11,6 +11,24 @@ const pricing = { inputUsd: 2, outputUsd: 10, cacheReadUsd: 0.5, cacheWriteUsd: 
 const timestamp = new Date().toISOString();
 
 describe('SQLite repository and cost accounting', () => {
+  it('keeps context and cost fields distinct when upgrading a partially migrated usage table', () => {
+    const path = join(temporaryDirectory(), 'usage.db');
+    const old = new AgentDeskStore(path);
+    const { id: projectId } = old.createProject({ name: 'legacy', repoPath: '/test' });
+    const { id: taskId, nodeId } = old.createTask({ projectId, title: 'legacy', prompt: 'test' });
+    const { id: sessionId } = old.createSession({ taskId, nodeId, providerId: 'mock', worktreePath: '/wt' });
+    old.close();
+    const db = new DatabaseSync(path);
+    try { db.exec('ALTER TABLE usage_records DROP COLUMN context_used'); }
+    finally { db.close(); }
+    const store = new AgentDeskStore(path);
+    try {
+      const data = { ...usage, contextUsed: 50, contextSize: 4096, directCostUsd: 0.25 };
+      store.recordUsage({ projectId, taskId, sessionId, providerId: 'mock', billingMode: 'api', usage: data });
+      expect(store.listUsageRecords()).toMatchObject([{ usage: data }]);
+    } finally { store.close(); }
+  });
+
   it('upgrades legacy project and task automation columns and reopens ordered JSON, flags and race index', () => {
     const path = join(temporaryDirectory(), 'race.db');
     const old = new AgentDeskStore(path);
@@ -227,6 +245,8 @@ describe('SQLite repository and cost accounting', () => {
       expect(store.listApprovals()).toMatchObject([{ request, decision, decidedVia: 'desktop' }]);
       expect(store.listTaskEvents(taskId, seq)).toMatchObject([{ seq: seq + 1, event: { text: '你好' } }]);
       const summary = summarizeUsage(store.listUsageRecords({ taskId }));
+      expect(store.taskCostUsd(taskId)).toBe(cost);
+      expect(store.taskCostUsd('missing')).toBe(0);
       expect(summary).toMatchObject({ estimatedApiCostUsd: cost, unpricedApiRecords: 1, subscriptionUsage: usage,
         apiUsage: { inputTokens: 200, cacheWriteTokens: 10 } });
       expect(summary.byProject[projectId]).toEqual(summary.byTask[taskId]);

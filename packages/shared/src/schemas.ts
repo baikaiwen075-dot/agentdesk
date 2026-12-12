@@ -162,6 +162,39 @@ export const ScopeConflictSchema = z.object({
 }).strict();
 export type ScopeConflict = z.infer<typeof ScopeConflictSchema>;
 
+// Use the same case-insensitive subtree comparison for plan previews and dispatch.
+export function detectScopeConflicts(tasks: readonly Pick<SubTaskSpec, 'id' | 'dependsOn' | 'writeScope'>[]): ScopeConflict[] {
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  const prepared = tasks.map(task => {
+    const ancestors = new Set<string>();
+    const stack = [...task.dependsOn];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (ancestors.has(id)) continue;
+      ancestors.add(id);
+      stack.push(...(byId.get(id)?.dependsOn ?? []));
+    }
+    const scope = task.writeScope.map(path => ({
+      path, key: path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase(),
+    }));
+    return { id: task.id, ancestors, scope };
+  });
+  const conflicts: ScopeConflict[] = [];
+  for (const [i, a] of prepared.entries()) {
+    for (let j = i + 1; j < prepared.length; j++) {
+      const b = prepared[j]!;
+      if (a.ancestors.has(b.id) || b.ancestors.has(a.id)) continue;
+      const paths = new Set<string>();
+      for (const left of a.scope) for (const right of b.scope) {
+        if (left.key === right.key || left.key.startsWith(right.key + '/')) paths.add(left.path);
+        else if (right.key.startsWith(left.key + '/')) paths.add(right.path);
+      }
+      for (const path of paths) conflicts.push({ path, subtaskIds: [a.id, b.id] });
+    }
+  }
+  return conflicts;
+}
+
 export const PlanSpecSchema = z.object({
   id: text,
   projectId: text,
@@ -286,10 +319,28 @@ export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 
 const nodeId = z.enum(['local-win', 'oci-phoenix']);
 export const ReviewSeveritySchema = z.enum(['pass', 'high_or_medium', 'unknown']);
+// Quoted reports and fenced examples are data, not the reviewer's conclusion.
+export function reviewLines(summary: string) {
+  const lines: string[] = [];
+  let fence = '';
+  for (const raw of summary.split(/\r?\n/)) {
+    const line = raw.trimStart();
+    if (fence) {
+      if (line.startsWith(fence) && /^(?:`+|~+)\s*$/.test(line)) fence = '';
+      continue;
+    }
+    fence = /^(`{3,}|~{3,})/.exec(line)?.[1] ?? '';
+    if (!fence && !line.startsWith('>')) lines.push(line);
+  }
+  return lines;
+}
+
 export function parseReviewVerdictTag(summary?: string): 'PASS' | 'NEEDS_FIX' | undefined {
+  if (!summary || !/\[VERDICT:/i.test(summary)) return;
   let last: 'PASS' | 'NEEDS_FIX' | undefined;
-  for (const match of (summary ?? '').matchAll(/^[ \t]*\[VERDICT:[ \t]*(PASS|NEEDS_FIX)\][ \t]*$/gim)) {
-    last = match[1]!.toUpperCase() === 'PASS' ? 'PASS' : 'NEEDS_FIX';
+  for (const line of reviewLines(summary)) {
+    const tag = /^\[VERDICT:[ \t]*(PASS|NEEDS_FIX)\][ \t]*$/i.exec(line)?.[1];
+    if (tag) last = tag.toUpperCase() === 'PASS' ? 'PASS' : 'NEEDS_FIX';
   }
   return last;
 }

@@ -24,7 +24,7 @@ export async function checkTaskFiles(path: string, names: string[], history = fa
     if (hasCode(error, 'ENOENT')) return '';
     throw error;
   });
-  const managed = nulFields(saved.toLowerCase());
+  const managed = new Set(nulFields(saved.toLowerCase()));
   // --no-index also matches files deleted before the tip. Bound each argument
   // list on Windows and prefix paths so a leading colon cannot introduce magic.
   let batch: string[] = [];
@@ -38,7 +38,11 @@ export async function checkTaskFiles(path: string, names: string[], history = fa
   };
   for (const name of new Set(names)) {
     const key = name.toLowerCase();
-    if (sensitive.test(name) || config.test(name) || managed.some((p) => key === p || key.startsWith(p + '/'))) {
+    let privatePath = managed.has(key);
+    for (let i = key.indexOf('/'); i >= 0 && !privatePath; i = key.indexOf('/', i + 1)) {
+      privatePath = managed.has(key.slice(0, i));
+    }
+    if (sensitive.test(name) || config.test(name) || privatePath) {
       throw new WorktreeError(path, message);
     }
     batch.push('./' + name);

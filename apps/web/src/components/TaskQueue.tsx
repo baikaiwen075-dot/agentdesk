@@ -6,7 +6,7 @@ import { groupTasks, reviewSelection } from '../lib/state';
 import { TaskBadges } from './TaskBadges';
 import { Empty, Notice, Status } from './ui';
 
-export function TaskQueue({ review = false, open }: { review?: boolean; open?: () => void }) {
+export function TaskQueue({ review = false, open }: { review?: boolean; open?: (task: Task) => void }) {
   const { tasks, task, dispatch, state, loading, errors, refresh } = useDesk();
   const syncError = errors.tasks;
   const [query, search] = useState('');
@@ -17,7 +17,7 @@ export function TaskQueue({ review = false, open }: { review?: boolean; open?: (
   function row(t: Task) {
     return <button className="task-row" key={t.id} aria-pressed={selected?.id === t.id} onClick={() => {
       dispatch({ type: 'task', id: t.id });
-      open?.();
+      open?.(t);
     }}>
       <span className="row w-full"><strong className="truncate" title={t.title}>{t.title}</strong><ChevronRight className="ml-auto"/></span>
       <span className="row w-full"><code className="truncate">{t.providerId ?? '—'}</code>
@@ -33,7 +33,7 @@ export function TaskQueue({ review = false, open }: { review?: boolean; open?: (
         search('');
       }}><ListFilter/></button>
     </div>
-    {filtering && <div className="row px-3 pt-3"><Search/><input autoFocus placeholder="标题、Provider 或 ID" value={query}
+    {filtering && <div className="row px-3 pt-3"><Search/><input autoFocus aria-label="搜索任务" placeholder="标题、Provider 或 ID" value={query}
       onChange={e => search(e.target.value)}/></div>}
     <div className="scroll grow">
       <Notice error={syncError} retry={refresh}/>

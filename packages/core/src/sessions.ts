@@ -56,6 +56,13 @@ interface Turn {
 }
 
 type Listener = (message: OrchestrationMessage & { version: typeof PROTOCOL_VERSION }) => void;
+interface ActiveSession {
+  adapter: AgentAdapter;
+  id: string;
+  queue?: string[];
+  followUps?: string[];
+  stopping?: Promise<void>;
+}
 const now = () => new Date().toISOString();
 
 // Provider errors may include argv, credentials or entire JSON payloads. Only
@@ -77,13 +84,13 @@ function startupReason(error: unknown): string {
 
 export class AgentSessions {
   private readonly listeners = new Set<Listener>();
-  private readonly sessions = new Map<string, { adapter: AgentAdapter; id: string; queue?: string[]; followUps?: string[] }>();
+  private readonly sessions = new Map<string, ActiveSession>();
   readonly gate: PermissionGate;
 
   constructor(
     private readonly store: AgentDeskStore, private readonly options: SessionOptions,
     private readonly onPlanChange?: (planId: string) => void,
-    private readonly canRevise?: (task: StoredTask) => boolean,
+    private readonly canPromptTask?: (task: StoredTask) => boolean,
   ) {
     this.gate = new PermissionGate({
       timeoutMs: options.approvalTimeoutMs,
@@ -113,7 +120,7 @@ export class AgentSessions {
     return {
       ...task,
       reviewSeverity: task.reviewSummary ? assessReviewVerdict(task.reviewSummary).severity : undefined,
-      canPrompt: this.canPrompt(task.id) || (this.canRevise?.(task) ?? false),
+      canPrompt: this.canPromptTask?.(task) ?? this.canPrompt(task.id),
       canOpenTerminal: !!task.worktreePath && existsSync(task.worktreePath),
     };
   }
@@ -208,7 +215,10 @@ export class AgentSessions {
   async cancel(taskId: string) {
     this.gate.cancelTaskPending(taskId);
     const session = this.sessions.get(taskId);
-    if (session) await session.adapter.cancel(session.id);
+    if (session) {
+      session.queue = undefined;
+      await (session.stopping ??= session.adapter.cancel(session.id));
+    }
   }
 
   // Only transport failures can trigger handoff. Permission, budget and
@@ -230,6 +240,7 @@ export class AgentSessions {
     signal.throwIfAborted();
     const handled = new Set<string>();
     const waiting = new Set<Promise<PermissionDecision>>();
+    const ended = new AbortController();
     let budgetPause: Promise<boolean> | undefined;
     const requiresCost = task.budgetLimitUsd !== undefined && provider.defaults.billingMode === 'api'
       && !provider.defaults.pricingPer1MTokens;
@@ -241,12 +252,13 @@ export class AgentSessions {
       if (request.taskId !== taskId || request.sessionId !== id) throw new Error('Invalid permission identity');
       handled.add(request.id);
       const result = (async () => {
-        const toolSignal = AbortSignal.any([signal, adapterSignal]);
+        const toolSignal = AbortSignal.any([signal, adapterSignal, ended.signal]);
         const deny = (reason: string): PermissionDecision => ({
           requestId: request.id, decision: 'deny', decidedBy: 'policy:deny', reason, decidedAt: now(),
         });
         // Process preceding usage frames before authorizing the next tool.
         await setImmediate();
+        if (toolSignal.aborted) return deny('Task cancelled');
         if (requiresCost && !direct) return deny(unpriced);
         if (budgetPause && !await budgetPause) return deny('Task budget exceeded');
         const decision = await this.permission(turn, request, toolSignal);
@@ -279,6 +291,8 @@ export class AgentSessions {
         taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],
       });
     } catch (error) {
+      ended.abort();
+      await Promise.allSettled(waiting);
       if (error instanceof AgentDeskError && error.code === 'PRIVACY_POLICY_VIOLATION') throw error;
       if (!signal.aborted && error instanceof Error && isQuotaLimitMessage(error.message)
         && !/ENOENT|EACCES|EPERM|unauthorized|authentication|login/i.test(error.message)) {
@@ -288,7 +302,7 @@ export class AgentSessions {
     }
 
     const queue = [config.promptPrefix ? config.promptPrefix + '\n' + turn.prompt : turn.prompt];
-    const session = { adapter, id, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps };
+    const session: ActiveSession = { adapter, id, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps };
     this.sessions.set(taskId, session);
     let exitCode = 1;
     let saved = false;
@@ -297,8 +311,7 @@ export class AgentSessions {
       saved = true;
       if (session.queue) this.publishTask(this.store.requireTask(taskId));
       let response = '';
-      let cost = this.store.listUsageRecords({ taskId }).reduce((sum, r) =>
-        sum + (r.billingMode === 'api' ? r.estimatedCostUsd ?? 0 : 0), 0);
+      let cost = task.budgetLimitUsd === undefined ? 0 : this.store.taskCostUsd(taskId);
       let approvedCost = task.budgetLimitUsd;
       while (queue.length) {
         direct = false;
@@ -342,11 +355,13 @@ export class AgentSessions {
       exitCode = 0;
       return response.trim();
     } finally {
+      ended.abort();
       this.sessions.delete(taskId);
-      if (session.queue && saved) this.publishTask(this.store.requireTask(taskId));
+      if (!turn.readOnly && saved) this.publishTask(this.store.requireTask(taskId));
       this.gate.cancelTaskPending(taskId);
       try {
-        if (signal.aborted || exitCode !== 0) await adapter.cancel(id);
+        if (session.stopping) await session.stopping;
+        else if (signal.aborted || exitCode !== 0) await adapter.cancel(id);
         else await adapter.closeSession(id);
       } finally {
         await Promise.allSettled(waiting);

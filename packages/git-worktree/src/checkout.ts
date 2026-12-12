@@ -54,6 +54,11 @@ async function directoryIdentity({ path, repoPath, branch }: Checkout): Promise<
 export async function removeCheckout(tree: Checkout, force: boolean, registered = true): Promise<void> {
   const { repoPath, path } = tree;
   const remove = () => git(repoPath, ['worktree', 'remove', ...(force ? ['--force'] : []), '--', path]);
+  // Even a missing directory can have a registered worktree. Remove only this entry.
+  if (registered && !existsSync(path)) {
+    await remove();
+    return;
+  }
   if (process.platform !== 'win32') {
     if (registered) await remove();
     else if (existsSync(path)) throw new WorktreeError(path, 'Directory is not a registered worktree');

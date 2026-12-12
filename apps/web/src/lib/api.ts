@@ -5,7 +5,7 @@ import type {
 } from '@agentdesk/shared';
 
 export type NodeId = NodeDescriptor['id'];
-export type Health = { ok: true; version: typeof PROTOCOL_VERSION; nodeId: NodeId };
+export type Health = { ok: boolean; version: typeof PROTOCOL_VERSION; nodeId: NodeId };
 export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project> & { initGit?: boolean };
 export type AutomationOptions = Pick<Project, 'autoReviewLoop' | 'autoReviewMaxRounds' | 'fallbackProviderIds'>;
 export type ReviewOptions = AutomationOptions & { autoReviewProviderId?: string | null };
@@ -168,7 +168,7 @@ export function createApi(token = '') {
       request<Plan>('/plans/generate', 'POST', data, true),
     dispatchPlan: (id: string, data: PlanOptions = {}) =>
       request<{ tasks: Task[] }>('/plans/' + segment(id) + '/dispatch', 'POST', data),
-    tasks: (filter: { projectId?: string; planId?: string } = {}) => request<Task[]>('/tasks' + query(filter)),
+    tasks: (filter: { projectId?: string; planId?: string; raceId?: string } = {}) => request<Task[]>('/tasks' + query(filter)),
     dispatchTask: (data: NewTask) => request<Task>('/tasks', 'POST', data),
     dispatchRace: (data: NewRace) => request<{ raceId: string; tasks: Task[] }>('/races', 'POST', data),
     adoptRace: (raceId: string, data: MergeOptions & { winnerTaskId: string; cleanupLosers?: boolean }) =>

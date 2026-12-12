@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { WorktreeError } from '@agentdesk/shared';
@@ -149,6 +149,26 @@ describe('worktree paths and ports', () => {
 });
 
 describe('real Git worktrees', () => {
+  it('removes a missing checkout without pruning an unrelated temporarily offline worktree', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const create = (taskId: string) => manager.createWorktree({ repoPath, worktreeRoot, taskId });
+    const { worktree } = await create('missing');
+    const { worktree: other } = await create('offline');
+    renameSync(other.path, other.path + '-offline');
+    renameSync(worktree.path, worktree.path + '-moved');
+    await manager.removeWorktree(worktree, { force: true, deleteBranch: true });
+    expect((await manager.listWorktrees(repoPath)).map(t => t.branch)).toEqual(['main', other.branch]);
+    expect(await manager.branchTip(repoPath, worktree.branch)).toBe('');
+  }, 20_000);
+
+  it('reaps the hook and surfaces termination failures that occur before the child closes', async () => {
+    const killTree = vi.fn(async () => { throw new Error('stop failed'); });
+    await expect(runHooks('setup', {
+      setup: [{ command: process.execPath, args: ['-e', 'setTimeout(()=>{},250)'] }], cleanup: [],
+    }, temporaryDirectory(), {}, { timeoutMs: 10, killTree })).rejects.toThrow('stop failed');
+    expect(killTree).toHaveBeenCalledOnce();
+  });
+
   it('reclaims dead and old corrupt locks and serializes contenders behind a live owner', async () => {
     const file = join(temporaryDirectory(), 'metadata.lock');
     const dead = 2147483647;

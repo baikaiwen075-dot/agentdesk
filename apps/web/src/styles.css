@@ -78,6 +78,7 @@
 .app { height: 100dvh; display: flex; flex-direction: column; }
 .row { display: flex; align-items: center; gap: 9px; }
 .stack { display: flex; flex-direction: column; gap: 14px; }
+fieldset, .field, .race-card, .mcp-connected .grow, .mcp-review .grow { min-width: 0; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .scroll { overflow: auto; overscroll-behavior: contain; }
 .muted { color: var(--muted); }
@@ -356,7 +357,9 @@ dialog .panel-head { position: sticky; top: 0; background: var(--panel); z-index
 .mobile .brand img { width: 27px; }
 .mobile-main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px; }
 .mobile-main > .panel { flex: 1; min-height: 0; }
-.mobile .pair { grid-template-columns: 1fr; }
+.mobile .pair { grid-template-columns: minmax(0, 1fr); }
+.mobile .task-head { max-height: 42dvh; overflow-y: auto; }
+.mobile .task-head .task-badges { flex-wrap: wrap; }
 .mobile .provider-choices label, .mobile .fallback summary { min-height: 44px; }
 .mobile .automation select { width: 100%; }
 .mobile .picker label { flex: 1; }

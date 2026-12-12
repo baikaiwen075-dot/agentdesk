@@ -284,8 +284,7 @@ export class WorktreeManager {
       opts.signal?.throwIfAborted();
       if (opts.deleteBranch && opts.expectedCommit !== undefined) await checkTip();
       // Git removes the private exclude and config along with the linked metadata.
-      await removeCheckout(worktree, opts.force ?? false, present);
-      await git(repoPath, ['worktree', 'prune']);
+      await removeCheckout(worktree, opts.force ?? false, !!checkout);
       if (opts.deleteBranch && await checkTip()) {
         if (opts.expectedCommit === undefined) await git(repoPath, ['branch', '-D', '--', branch]);
         else {

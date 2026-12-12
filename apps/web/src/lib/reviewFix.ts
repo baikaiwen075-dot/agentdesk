@@ -1,4 +1,4 @@
-import { SubTaskSpecSchema, type Project, type ProviderManifest } from '@agentdesk/shared';
+import { ProjectSchema, SubTaskSpecSchema, type Project, type ProviderManifest } from '@agentdesk/shared';
 import type { Api, NewTask, ReviewOptions, Task } from './api';
 import { blocked } from './state';
 export { parseReviewVerdictTag } from '@agentdesk/shared';
@@ -36,6 +36,10 @@ export async function reviseFromReview(
   return api.prompt(taskId, prompt.trim(), options);
 }
 
+const reviewSettings = ProjectSchema.pick({
+  autoReviewProviderId: true, autoReviewLoop: true, autoReviewMaxRounds: true, fallbackProviderIds: true,
+}).strip();
+
 export async function dispatchReviewFix(
   api: Pick<Api, 'merge' | 'dispatchTask'>, input: NewTask, merge?: { taskId: string; onMerged: () => void },
 ) {
@@ -43,6 +47,10 @@ export async function dispatchReviewFix(
   if (!input.title.trim() || !input.prompt.trim() || !input.providerId) throw new Error('请填写任务标题、执行方与任务指令');
   if (!SubTaskSpecSchema.shape.writeScope.safeParse(input.writeScope ?? []).success) {
     throw new Error('请检查写入范围，每行填写一个仓库内的相对路径');
+  }
+  if (!SubTaskSpecSchema.shape.providerId.unwrap().safeParse(input.providerId).success ||
+    !reviewSettings.safeParse({ ...input, autoReviewProviderId: input.autoReviewProviderId ?? undefined }).success) {
+    throw new Error('请检查执行方、审阅设置和备选模型');
   }
   if (merge) {
     await api.merge(merge.taskId, { strategy: 'squash', cleanup: true });

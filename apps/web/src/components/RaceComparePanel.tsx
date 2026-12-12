@@ -121,11 +121,11 @@ export function RaceComparePanel({ selected, tasks, selectedDiff }: {
     {!winner && <details className="px-4 pb-2">
       <summary>合并设置 · {strategy} → {project?.defaultBranch}</summary>
       <div className="row flex-wrap">
-        <Field label="合并策略"><select value={strategy} onChange={e => setStrategy(e.target.value as MergeOptions['strategy'])}>
+        <Field label="合并策略"><select disabled={busy} value={strategy} onChange={e => setStrategy(e.target.value as MergeOptions['strategy'])}>
           <option value="squash">压缩提交 · squash</option><option value="merge">保留提交 · merge</option>
         </select></Field>
-        <Field label="提交信息"><input value={message} placeholder={selected.title} onChange={e => setMessage(e.target.value)}/></Field>
-        <label className="row"><input type="checkbox" checked={cleanup} onChange={e => setCleanup(e.target.checked)}/>
+        <Field label="提交信息"><input disabled={busy} value={message} placeholder={selected.title} onChange={e => setMessage(e.target.value)}/></Field>
+        <label className="row"><input type="checkbox" disabled={busy} checked={cleanup} onChange={e => setCleanup(e.target.checked)}/>
           清理获选 Worktree 与任务分支</label>
       </div>
     </details>}

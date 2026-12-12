@@ -114,6 +114,8 @@ describe('in-process desktop daemon', () => {
       expect(host.authorizationFor(health)).toBe('Bearer test-token');
       expect(host.authorizationFor(next.url!.replace('http:', 'ws:') + '/ws')).toBe('Bearer test-token');
       expect(host.authorizationFor('https://example.invalid/api/v1/health')).toBeUndefined();
+      expect(host.authorizationFor('invalid url')).toBeUndefined();
+      expect(host.authorizationFor(health.replace('://', '://user@'))).toBeUndefined();
       expect(host.authorizationFor(next.url + '/')).toBeUndefined();
       const authenticated = await fetch(health, { headers: { Authorization: 'Bearer test-token' } });
       expect(await authenticated.json()).toMatchObject({ ok: true, nodeId: 'oci-phoenix' });
@@ -130,6 +132,9 @@ describe('in-process desktop daemon', () => {
     const credentials = { AGENTDESK_DAEMON_AUTH_TOKEN: 'test-attachment' };
     const host = new DaemonHost(paths, { ...credentials, AGENTDESK_PORT: '0' }, create);
     const events: DesktopEvent[] = [];
+    host.onPendingChanged(() => { throw new Error('tray destroyed'); });
+    const countChanged = vi.fn();
+    host.onPendingChanged(countChanged);
     const stop = host.subscribe(event => events.push(event));
     const { url } = await host.start();
     const peer = new DaemonHost(paths, { ...credentials, AGENTDESK_PORT: new URL(url!).port });
@@ -156,6 +161,7 @@ describe('in-process desktop daemon', () => {
       const first = request('one');
       expect(events.map(event => event.type)).toEqual(['task_updated', 'approval_request']);
       expect(host.getStatus().pendingApprovals).toBe(1);
+      expect(countChanged).toHaveBeenCalledOnce();
       expect(await peer.start()).toMatchObject({ mode: 'attached', url, pendingApprovals: 1 });
       expect(store.requireTask(task.id).status).toBe('awaiting_approval');
       await vi.waitUntil(() => server.websocketServer.clients.size === 1);

@@ -103,6 +103,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   });
   // Local control routes can execute project commands. Apply the same origin check to HTTP and WS upgrades.
   app.addHook('onRequest', async (request, reply) => {
+    if (reserved(request.url)) reply.header('Cache-Control', 'no-store');
     const { origin, host: authority } = request.headers;
     const validHost = !authority || [host, 'localhost', '127.0.0.1', '[::1]', request.socket.localAddress].includes(request.hostname);
     const validOrigin = !origin || origin === 'http://' + authority || origin === 'https://' + authority
@@ -116,7 +117,10 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
       }
     }
   });
-  await app.register(cors, { origin: [...(options.allowedOrigins ?? [])], methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] });
+  await app.register(cors, {
+    origin: [...(options.allowedOrigins ?? [])], methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+    exposedHeaders: ['X-Has-More'],
+  });
   await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
 
   const authorized = new WeakSet<WebSocket>();

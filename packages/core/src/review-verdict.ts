@@ -1,4 +1,4 @@
-import { parseReviewVerdictTag } from '@agentdesk/shared';
+import { parseReviewVerdictTag, reviewLines } from '@agentdesk/shared';
 
 export interface ReviewVerdict {
   passed: boolean;
@@ -17,16 +17,16 @@ export function assessReviewVerdict(summary: string): ReviewVerdict {
 
   // Older reviewers sometimes omit headings. If headings are present, skip
   // speculation about possible future risks outside the actual findings.
-  let inspect = !/^[ \t]*#{1,3}\s/m.test(summary);
+  const lines = reviewLines(summary);
+  let inspect = !lines.some(line => /^#{1,3}\s/.test(line));
   let hasClean = false;
-  for (const raw of summary.split(/\r?\n/)) {
-    const line = raw.trimStart();
+  for (const line of lines) {
     if (/^#{1,3}\s/.test(line)) {
-      inspect = /^###\s*(发现的问题|安全审查)/.test(line);
+      inspect = /^#{1,3}\s*(发现的问题|安全审查|findings\b|security review\b)/i.test(line);
       if (!inspect) continue;
     }
     if (!inspect) continue;
-    for (const clause of line.split(/[，,。；;！？]|但是?|然而|不过|仍有|仍存在/)) {
+    for (const clause of line.split(/[，,。；;！？]|\.\s+|\b(?:but|however|yet)\b|但是?|然而|不过|仍有|仍存在/i)) {
       const issue = clause.search(severity);
       const negation = clause.search(clean);
       if (issue >= 0 && (negation < 0 || issue < negation)) return { ...flagged };

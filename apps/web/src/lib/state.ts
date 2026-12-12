@@ -1,6 +1,5 @@
 import type {
-  AgentEvent, NodeDescriptor, PermissionRequest, Project, ProviderManifest, ScopeConflict,
-  SubTaskSpec, TaskStatus, TokenUsage,
+  AgentEvent, NodeDescriptor, PermissionRequest, Project, ProviderManifest, TaskStatus, TokenUsage,
 } from '@agentdesk/shared';
 import type { Health, Task } from './api';
 import type { Push } from './ws';
@@ -87,6 +86,16 @@ function cacheEvents(state: State, id: string, rows: TimelineEvent[]): State {
   return { ...state, events, lastSeq, eventOrder };
 }
 
+// A live deletion and a reconnect snapshot should select the same surviving
+// contestant. Unrelated active tasks must not take over the inspector.
+function reconcileSelection(previous: State, next: State) {
+  const tasks = projectTasks(next);
+  if (tasks.some(t => t.id === next.taskId)) return next;
+  const removed = previous.tasks.find(t => t.id === previous.taskId && t.projectId === next.projectId);
+  const winner = removed?.raceId && tasks.find(t => t.raceId === removed.raceId && t.mergedTargetCommit);
+  return { ...next, taskId: winner ? winner.id : selectedTask(next, tasks)?.id };
+}
+
 export function reducer(state: State, action: Action): State {
   switch (action.type) {
     case 'snapshot': {
@@ -95,17 +104,23 @@ export function reducer(state: State, action: Action): State {
       const merged = action.concurrent.reduce<State>(reducer, next);
       if (action.snapshot.tasks) {
         const ids = new Set(merged.tasks.map(t => t.id));
+        if (merged.pending.length) {
+          // Tasks and approvals refresh independently. Keep requests for newly arriving tasks.
+          const removed = new Set(state.tasks.filter(t => !ids.has(t.id)).map(t => t.id));
+          merged.pending = merged.pending.filter(request => !removed.has(request.taskId));
+        }
         merged.eventOrder = merged.eventOrder.filter(id => ids.has(id));
         merged.events = Object.fromEntries(Object.entries(merged.events).filter(([id]) => ids.has(id)));
         merged.lastSeq = Object.fromEntries(Object.entries(merged.lastSeq).filter(([id]) => ids.has(id)));
       }
-      return { ...merged, taskId: selectedTask(merged)?.id };
+      return reconcileSelection(state, merged);
     }
     case 'project': {
       const next = { ...state, projectId: action.id, taskId: undefined };
       return { ...next, taskId: selectedTask(next)?.id };
     }
-    case 'task': return { ...state, taskId: action.id };
+    case 'task': return state.tasks.some(t => t.id === action.id && t.projectId === state.projectId)
+      ? { ...state, taskId: action.id } : state;
     case 'operation_updated': return state;
     case 'node_heartbeat': return { ...state, nodes: upsert(state.nodes, action.node) };
     case 'task_updated':
@@ -127,12 +142,13 @@ export function reducer(state: State, action: Action): State {
         eventOrder: state.eventOrder.filter(id => id !== action.taskId),
         taskId: state.taskId === action.taskId ? undefined : state.taskId,
       };
-      return { ...next, taskId: selectedTask(next)?.id };
+      return reconcileSelection(state, next);
     }
     case 'approval_request': return { ...state, pending: upsert(state.pending, action.request) };
     case 'approval_decision':
       return { ...state, pending: state.pending.filter(r => r.id !== action.decision.requestId) };
     case 'history': {
+      if (!Object.hasOwn(state.events, action.id) && !state.tasks.some(t => t.id === action.id)) return state;
       const previous = Object.hasOwn(state.events, action.id) ? state.events[action.id]! : [];
       const rows = joinEvents(action.events, action.concurrent);
       return cacheEvents(state, action.id, joinEvents(previous.filter(e => e.seq !== undefined), rows));
@@ -181,35 +197,7 @@ export function groupTasks(tasks: Task[]) {
 export const tokens = (u?: TokenUsage) => u ? u.inputTokens + u.outputTokens
   + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0) : 0;
 
-// Preview the daemon's case-insensitive path-prefix comparison, excluding ordered writers.
-export function detectScopeConflicts(tasks: Pick<SubTaskSpec, 'id' | 'dependsOn' | 'writeScope'>[]): ScopeConflict[] {
-  const byId = new Map(tasks.map(t => [t.id, t]));
-  const dependencies = tasks.map(task => {
-    const visited = new Set<string>();
-    const stack = [...task.dependsOn];
-    while (stack.length) {
-      const id = stack.pop()!;
-      if (visited.has(id)) continue;
-      visited.add(id);
-      stack.push(...(byId.get(id)?.dependsOn ?? []));
-    }
-    return visited;
-  });
-  const normalize = (s: string) => s.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
-  const conflicts: ScopeConflict[] = [];
-  tasks.forEach((a, i) => tasks.forEach((b, j) => {
-    if (i >= j || dependencies[i]!.has(b.id) || dependencies[j]!.has(a.id)) return;
-    const paths = new Set<string>();
-    for (const left of a.writeScope) for (const right of b.writeScope) {
-      const x = normalize(left);
-      const y = normalize(right);
-      if (x === y || x.startsWith(y + '/')) paths.add(left);
-      else if (y.startsWith(x + '/')) paths.add(right);
-    }
-    for (const path of paths) conflicts.push({ path, subtaskIds: [a.id, b.id] });
-  }));
-  return conflicts;
-}
+export { detectScopeConflicts } from '@agentdesk/shared';
 
 export type DiffLine = { kind: 'add' | 'remove' | 'hunk' | 'meta' | 'context'; text: string; old?: number; next?: number };
 export function parseDiff(patch: string): DiffLine[] {

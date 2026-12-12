@@ -17,6 +17,11 @@ export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const locked = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   async function run(action: () => Promise<void>) {
     if (locked.current) return;
     locked.current = true;
@@ -29,7 +34,7 @@ export function useAction() {
       setBusy(false);
     }
   }
-  return { busy, error, run };
+  return { busy, error, run, mounted };
 }
 
 // Preserve the last good result on background refresh, never across changes of resource.
@@ -38,7 +43,11 @@ export function useResource<T>(key: string, load: () => Promise<T>, revision = 0
   const [count, reload] = useReducer((n: number) => n + 1, 0);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
-    if (!key) return;
+    if (!key) {
+      setResult(prev => prev.key ? { key } : prev);
+      setLoading(false);
+      return;
+    }
     let stale = false;
     let timer: ReturnType<typeof setTimeout>;
     async function fetchData() {
@@ -102,7 +111,7 @@ export function useDeskModel(token: string) {
   const [attempt, reconnect] = useReducer((n: number) => n + 1, 0);
   const [errors, setErrors] = useState<Partial<Record<Resource, string>>>({});
   const syncError = errors.health ?? '';
-  const degraded = Object.values(errors).some(Boolean);
+  const degraded = state.health?.ok === false || Object.values(errors).some(Boolean);
   const [wsError, setWsError] = useState('');
   const [eventError, setEventError] = useState('');
   const [revision, bump] = useReducer((n: number) => n + 1, 0);
@@ -119,6 +128,10 @@ export function useDeskModel(token: string) {
     if (frame.type === 'operation_updated') {
       if (frame.operation.status !== 'running') bump();
       return;
+    }
+    if (frame.type === 'task_deleted' && eventBuffer.current?.id === frame.taskId) {
+      eventBuffer.current = null;
+      cursor.current = null;
     }
     if (frame.type !== 'event_push') snapshotBuffer.current?.push(frame);
     else if (frame.seq === undefined && eventBuffer.current?.id === frame.event.taskId) {
