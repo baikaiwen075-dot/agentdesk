@@ -11,7 +11,7 @@
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "clean": "pnpm -r --if-present clean"
+    "clean": "pnpm -r --if-present run clean"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
