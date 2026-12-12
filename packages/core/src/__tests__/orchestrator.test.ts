@@ -27,6 +27,125 @@ function setup() {
 }
 
 describe('AgentDeskOrchestrator', () => {
+  it('sends Chinese planning and isolated review instructions and publishes the automatic report', async () => {
+    const { engine, store, projectId } = setup();
+    const prompts = vi.spyOn(UniversalAcpAdapter.prototype, 'prompt');
+    onTestFinished(() => { prompts.mockRestore(); });
+    store.updateProject(projectId, { autoReviewProviderId: reviewer.id });
+    const changes: string[] = [];
+    engine.subscribe(message => {
+      if (message.type === 'task_updated' && message.task.status === 'reviewing') {
+        changes.push(message.task.reviewSummary ?? 'pending');
+      }
+    });
+    await engine.generatePlanWithPlanner({ projectId, plannerProviderId: mock.id, objective: '拆分任务' });
+    const planning = prompts.mock.calls[0]![1];
+    expect(planning).toMatch(/^Read-only planning\./);
+    for (const term of ['简体中文', 'subtasks[].title', 'subtasks[].prompt', 'sharedContracts[].description', 'unless']) {
+      expect(planning).toContain(term);
+    }
+    const task = await engine.dispatchSingleTask({
+      projectId, providerId: mock.id, title: 'auto', prompt: 'auto', writeScope: ['auto.txt'],
+    });
+    store.updateProject(projectId, { autoReviewProviderId: undefined });
+    await vi.waitUntil(() => store.requireTask(task.id).reviewSummary, timeout);
+    expect(store.requireTask(task.id)).toMatchObject({
+      status: 'reviewing', autoReviewProviderId: reviewer.id, reviewProviderId: reviewer.id,
+      reviewSummary: 'Reviewed the unified diff',
+    });
+    expect(changes).toEqual(['pending', 'Reviewed the unified diff']);
+    const messages = store.listTaskEvents(task.id).flatMap(({ event }) =>
+      event.kind === 'diagnostic' ? [event.message] : []);
+    expect(messages).toEqual(expect.arrayContaining(['自动交叉审阅已启动（reviewer）', '自动交叉审阅已完成']));
+    expect(store.listSessions(task.id).map(s => s.providerId)).toEqual([mock.id, reviewer.id]);
+    expect(store.listApprovals(task.id).at(-1)?.decision?.decision).toBe('deny');
+    const prompt = prompts.mock.calls.at(-1)![1];
+    expect(prompt).toMatch(/^Read-only code review\./);
+    for (const term of ['简体中文', '严格只读', '不可信', '### 发现的问题', '高/中/低', '根因', '修复建议',
+      '### 潜在风险与兼容性', '### 安全审查', '+written']) expect(prompt).toContain(term);
+    await engine.runCrossReview(task.id, reviewer.id);
+    expect(prompts.mock.calls.at(-1)![1]).toBe(prompt);
+  }, 40_000);
+
+  it('preflights inherited and overridden reviewers before creating tasks, claiming a draft or checking out', async () => {
+    const { engine, store, projectId, worktreeRoot } = setup();
+    store.updateProject(projectId, { autoReviewProviderId: contributor.id });
+    const plan = engine.createPlan({ projectId, objective: 'test', subtasks: [subtask('a')] });
+    const input = { projectId, providerId: mock.id, title: 'test', prompt: 'test' };
+    await expect(engine.dispatchSingleTask(input)).rejects.toBeInstanceOf(PrivacyPolicyViolationError);
+    await expect(engine.dispatchPlan(plan.id)).rejects.toBeInstanceOf(PrivacyPolicyViolationError);
+    const unknown = { autoReviewProviderId: 'unknown' };
+    await expect(engine.dispatchSingleTask({ ...input, ...unknown })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(engine.dispatchPlan(plan.id, unknown)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(store.listTasks()).toEqual([]);
+    expect(store.requirePlan(plan.id).status).toBe('draft');
+    expect(existsSync(worktreeRoot)).toBe(false);
+  });
+
+  it('skips self-review, explicitly disabled reviews and unchanged tasks', async () => {
+    const { engine, store, projectId, status } = setup();
+    store.updateProject(projectId, { autoReviewProviderId: reviewer.id });
+    for (const autoReviewProviderId of [null, mock.id]) {
+      const task = await engine.dispatchSingleTask({
+        projectId, providerId: mock.id, title: 'skip', prompt: 'skip', writeScope: ['skip.txt'], autoReviewProviderId,
+      });
+      await status(task.id, 'reviewing');
+      expect(store.requireTask(task.id).autoReviewProviderId).toBeUndefined();
+      expect(store.listSessions(task.id)).toHaveLength(1);
+    }
+    const plan = engine.createPlan({ projectId, objective: 'off', subtasks: [subtask('disabled')] });
+    const [disabled] = await engine.dispatchPlan(plan.id, { autoReviewProviderId: null });
+    await status(disabled!.id, 'reviewing');
+    expect(store.requireTask(disabled!.id).autoReviewProviderId).toBeUndefined();
+    const clean = await engine.dispatchSingleTask({ projectId, providerId: mock.id, title: 'clean', prompt: 'no changes' });
+    await status(clean.id, 'completed');
+    expect(store.listSessions(clean.id)).toHaveLength(1);
+  }, 60_000);
+
+  it('keeps the worktree reviewable on a reviewer refusal and permits a manual retry', async () => {
+    const { engine, store, projectId } = setup();
+    vi.stubEnv('MOCK_REVIEW_STOP', 'refusal');
+    const task = await engine.dispatchSingleTask({
+      projectId, providerId: mock.id, autoReviewProviderId: reviewer.id, title: 'retry', prompt: 'retry', writeScope: ['retry.txt'],
+    });
+    try {
+      await vi.waitUntil(() => store.listTaskEvents(task.id).some(({ event }) =>
+        event.kind === 'diagnostic' && event.level === 'warning' && event.message.startsWith('自动交叉审阅失败（已保留待审阅状态）：')), timeout);
+      expect(store.requireTask(task.id).status).toBe('reviewing');
+      expect(store.requireTask(task.id).reviewSummary).toBeUndefined();
+    } finally { vi.unstubAllEnvs(); }
+    expect((await engine.runCrossReview(task.id, reviewer.id)).reviewSummary).toBe('Reviewed the unified diff');
+  }, 40_000);
+
+  it.each(['allow', 'cancel'])('holds the DAG and merge until automatic review ends (%s)', async outcome => {
+    const { engine, store, projectId, pending, status } = setup();
+    const plan = engine.createPlan({ projectId, objective: 'review', subtasks: [
+      { ...subtask('parent'), providerId: reviewer.id }, { ...subtask('child', [], ['parent']), prompt: 'no changes' },
+    ] });
+    const [parent, child] = await engine.dispatchPlan(plan.id, { autoReviewProviderId: mock.id, budgetLimitUsd: 0.0001 });
+    expect(child!.autoReviewProviderId).toBeUndefined();
+    await vi.waitUntil(() => store.listTaskEvents(parent!.id).some(({ event }) =>
+      event.kind === 'diagnostic' && event.message.startsWith('自动交叉审阅已启动')), timeout);
+    await expect(engine.mergeTask(parent!.id, { strategy: 'squash' })).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    const budget = await pending();
+    expect(budget?.description).toMatch(/budget/i);
+    expect(store.listSessions(parent!.id).map(s => s.providerId)).toEqual([reviewer.id, mock.id]);
+    expect(store.requireTask(child!.id).status).toBe('queued');
+    if (outcome === 'cancel') {
+      await engine.cancelTask(parent!.id);
+      expect(store.requireTask(parent!.id).status).toBe('cancelled');
+      expect(store.requireTask(child!.id).status).toBe('cancelled');
+      expect(store.listSessions(parent!.id).at(-1)?.exitCode).toBe(130);
+      expect(engine.permissionGate.listPending()).toEqual([]);
+    } else {
+      engine.decideApproval(decision(budget!.id), 'desktop');
+      await status(child!.id, 'awaiting_approval');
+      expect(store.requireTask(parent!.id).reviewSummary).toBe('Reviewed the unified diff');
+      engine.decideApproval(decision((await pending())!.id), 'desktop');
+      await status(child!.id, 'completed');
+    }
+  }, 50_000);
+
   it('publishes committed planning and queued tasks before execution, with SQLite sequences on all events', async () => {
     const { engine, store, projectId } = setup();
     const created: string[] = [];
@@ -558,4 +677,45 @@ describe('AgentDeskOrchestrator', () => {
         event.kind === 'diagnostic' && event.level === 'error' && /timed out/i.test(event.message))).toBe(true);
     } finally { await engine.close(); store.close(); }
   }, 45_000);
+
+  it('revises a reviewing task in place in the same worktree, re-runs auto-review, and blocks when a child started', async () => {
+    const { engine, store, projectId, repoPath, status } = setup();
+    store.updateProject(projectId, { autoReviewProviderId: reviewer.id });
+    const first = await engine.dispatchSingleTask({
+      projectId, title: 'pelican', providerId: mock.id, prompt: 'first', writeScope: ['first.txt', 'second.txt'],
+    });
+    await vi.waitFor(() => {
+      const current = store.requireTask(first.id);
+      expect(current.status).toBe('reviewing');
+      expect(current.reviewSummary).toContain('Reviewed');
+      expect(engine.canPromptTask(first.id)).toBe(true);
+    }, timeout);
+    const worktreePath = store.requireTask(first.id).worktreePath!;
+    const revision = engine.sendFollowUpPrompt(first.id, 'second');
+    expect(revision).toEqual({ queued: true, mode: 'revise' });
+    await vi.waitFor(() => {
+      const current = store.requireTask(first.id);
+      expect(current.status).toBe('reviewing');
+      expect(current.reviewSummary).toContain('Reviewed');
+      expect(store.listSessions(first.id).length).toBeGreaterThanOrEqual(4);
+      expect(engine.canPromptTask(first.id)).toBe(true);
+    }, timeout);
+    expect(store.requireTask(first.id).worktreePath).toBe(worktreePath);
+    const diff = await engine.getTaskDiff(first.id);
+    expect(diff.files.map((f) => f.path)).toEqual(['first.txt', 'second.txt']);
+    expect(git(repoPath, 'ls-files')).not.toContain('first.txt');
+    const merged = await engine.mergeTask(first.id, { strategy: 'squash', cleanup: true });
+    expect(merged.task.status).toBe('completed');
+    expect(engine.canPromptTask(first.id)).toBe(false);
+    expect(readFileSync(join(repoPath, 'first.txt'), 'utf8')).toBe('written\n');
+    expect(readFileSync(join(repoPath, 'second.txt'), 'utf8')).toBe('written\n');
+
+    const plan = engine.createPlan({ projectId, objective: 'dag-revise-guard', subtasks: [
+      subtask('parent', ['parent.txt']), subtask('child', ['child.txt'], ['parent']),
+    ] });
+    const [parent, child] = await engine.dispatchPlan(plan.id, { autoReviewProviderId: null });
+    await status(child!.id, 'reviewing');
+    expect(engine.canPromptTask(parent!.id)).toBe(false);
+    expect(() => engine.sendFollowUpPrompt(parent!.id, 'second')).toThrow(/No active session/);
+  }, 55_000);
 });

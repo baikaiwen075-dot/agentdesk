@@ -1,15 +1,20 @@
-import { createElement } from 'react';
+import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PROTOCOL_VERSION as version, type AgentEvent, type NodeDescriptor, type PermissionRequest, type Project, type ProviderManifest,
 } from '@agentdesk/shared';
 import { App } from '../App';
-import { executionOptions } from '../components/TaskFields';
+import { AutoReviewSelect, executionOptions } from '../components/TaskFields';
+import { ProjectModal, RepositoryHint } from '../components/ProjectModal';
+import { QuickTaskForm } from '../components/QuickTaskModal';
+import { PlanStudioView } from '../views/PlanStudioView';
+import { ReviewFixModal, ReviewMergeView } from '../views/ReviewMergeView';
 import { TaskInspector } from '../components/TaskInspector';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
+import { dispatchReviewFix, reviewFixDraft, reviewFixScope, reviseFromReview } from '../lib/reviewFix';
 import {
   blocked, detectScopeConflicts, groupTasks, initialState, joinEvents, parseDiff, pendingCount, projectTasks,
   reducer, selectedProject, selectedTask, type State,
@@ -36,6 +41,154 @@ const event: AgentEvent = { ...context, kind: 'message', text: '你好' };
 const push = (frame: Push) => parseFrame(JSON.stringify(frame));
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+describe('review and project workflows', () => {
+  function provider(id: string, dataPolicy: Project['dataPolicy'] = 'private'): ProviderManifest {
+    return {
+      id, displayName: 'CLI ' + id, tier: 'L1', headless: null,
+      acp: { command: id, transport: 'stdio', args: [] }, defaults: { billingMode: 'api', dataPolicy },
+      configTargets: { rulesFile: 'AGENTS.md', skillsDir: 'skills', mcpFormat: 'codex-toml' },
+    };
+  }
+  const providers = [provider('codex'), provider('review'), provider('other'), provider('training', 'training_allowed')];
+  const configured = { ...project, autoReviewProviderId: 'review' };
+  const reviewed: Task = {
+    ...task, status: 'reviewing', autoReviewProviderId: 'review', reviewProviderId: 'other',
+    reviewSummary: '### 发现的问题\n高 · src/a.ts 第 3 行\n修复空值处理。',
+  };
+  const done = () => undefined;
+  function render(child: ReactNode) {
+    function Workspace() {
+      const desk = useDeskModel('');
+      const value = {
+        ...desk, task: reviewed, tasks: [reviewed], project: configured,
+        state: { ...desk.state, projects: [configured], providers, projectId: configured.id },
+      };
+      return createElement(DeskContext.Provider, { value }, child);
+    }
+    return renderToStaticMarkup(createElement(Workspace));
+  }
+
+  it('filters review choices by policy and executor and distinguishes inheritance from off', () => {
+    const selector = render(createElement(AutoReviewSelect, { value: undefined, change: done, exclude: 'codex' }));
+    expect(selector).toContain('跟随项目默认（CLI review）');
+    expect(selector).toContain('关闭');
+    expect(selector).not.toMatch(/CLI codex|CLI training/);
+    const registration = render(createElement(AutoReviewSelect, { value: null, change: done, projectPolicy: 'training_allowed' }));
+    expect(registration).toContain('CLI training');
+    expect(registration).not.toContain('跟随项目默认');
+    expect(render(createElement(QuickTaskForm, { done }))).toContain('跟随项目默认（CLI review）');
+    expect(render(createElement(PlanStudioView, { done, register: done }))).toContain('跟随项目默认（CLI review）');
+    const modal = render(createElement(ProjectModal, { close: done }));
+    expect(modal.match(/默认自动交叉审阅/g)).toHaveLength(2);
+    for (const text of ['保存项目设置', '检测目录', '自动初始化并创建初始提交']) expect(modal).toContain(text);
+  });
+
+  it('explains missing paths, files, new folders, unborn branches and valid roots', () => {
+    const directory = { exists: true, isDirectory: true, isRepo: false, hasCommits: false };
+    const hint = (info: Parameters<typeof RepositoryHint>[0]['info']) => render(createElement(RepositoryHint, { info }));
+    expect(hint({ ...directory, exists: false, isDirectory: false })).toContain('目录不存在');
+    expect(hint({ ...directory, isDirectory: false })).toContain('指向文件');
+    expect(hint(directory)).toContain('尚未初始化 Git');
+    const unborn = { ...directory, isRepo: true, currentBranch: 'dev' };
+    expect(hint(unborn)).toContain('尚无初始提交');
+    expect(hint({ ...unborn, hasCommits: true })).toContain('已是有效 Git 仓库（分支 dev）');
+  });
+
+  it('retains the latest actual reviewer over WS, pre-fills an editable Chinese fix, and uses changed files only as fallback', async () => {
+    expect(push({ type: 'task_updated', version, task: reviewed })).toMatchObject({ task: reviewed });
+    const draft = reviewFixDraft(reviewed, configured, providers);
+    expect(draft).toMatchObject({ title: '按审阅意见修复：Test', providerId: 'codex', autoReviewProviderId: 'other' });
+    expect(draft.prompt).toContain('请逐项核对');
+    expect(draft.prompt).toContain(reviewed.reviewSummary);
+    for (const reviewProviderId of ['codex', 'training', 'missing']) {
+      expect(reviewFixDraft({ ...reviewed, reviewProviderId }, configured, providers).autoReviewProviderId).toBeUndefined();
+    }
+    const diff = vi.fn(async () => ({
+      patch: '', isClean: false, files: ['a.ts', 'src/中文.ts', 'a.ts'].map(path => ({ path, status: 'M', additions: 1, deletions: 0 })),
+    }));
+    expect(await reviewFixScope({ diff }, reviewed)).toEqual(['src']);
+    expect(diff).not.toHaveBeenCalled();
+    expect(await reviewFixScope({ diff }, { ...reviewed, writeScope: [] })).toEqual(['a.ts', 'src/中文.ts']);
+    expect(render(createElement(ReviewMergeView, { done }))).toContain('按审阅意见一键派发修复');
+    const html = render(createElement(ReviewFixModal, { task: reviewed, project, done, close: done }));
+    expect(html).toMatch(/type="checkbox"[^>]*checked/);
+    for (const text of ['Squash 合并到', 'main', draft.title, '执行 Provider', '自动交叉审阅', '写入范围', '任务指令', '修复空值处理']) {
+      expect(html).toContain(text);
+    }
+  });
+
+  it('validates before merging, stops on merge failure and supports retry without another squash', async () => {
+    const api = createApi();
+    const merge = vi.spyOn(api, 'merge').mockRejectedValueOnce(new Error('conflict'))
+      .mockResolvedValue({ task: { ...reviewed, status: 'completed' }, commit: 'tip' });
+    const dispatch = vi.spyOn(api, 'dispatchTask').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(task);
+    const input = { ...reviewFixDraft(reviewed, project, providers), title: 'edited', writeScope: ['src'], autoReviewProviderId: null };
+    const first = { taskId: reviewed.id, onMerged: vi.fn() };
+    await expect(dispatchReviewFix(api, { ...input, writeScope: ['../unsafe'] }, first)).rejects.toThrow('写入范围');
+    expect(merge).not.toHaveBeenCalled();
+    await expect(dispatchReviewFix(api, input, first)).rejects.toThrow('conflict');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(first.onMerged).not.toHaveBeenCalled();
+    await expect(dispatchReviewFix(api, input, first)).rejects.toThrow('offline');
+    expect(merge).toHaveBeenCalledWith(task.id, { strategy: 'squash', cleanup: true });
+    expect(first.onMerged).toHaveBeenCalledOnce();
+    expect(first.onMerged.mock.invocationCallOrder[0]).toBeLessThan(dispatch.mock.invocationCallOrder[0]!);
+    expect(await dispatchReviewFix(api, input)).toBe(task);
+    expect(merge).toHaveBeenCalledTimes(2);
+    expect(dispatch).toHaveBeenLastCalledWith(input);
+  });
+
+  it('maps project inspection, initialization, PATCH and all three reviewer choices to JSON', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({}));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = createApi();
+    const { repoPath } = project;
+    await api.inspectRepository(repoPath);
+    await api.createProject({ name: 'new', repoPath, initGit: true, autoReviewProviderId: 'review' });
+    await api.updateProject('p/q', { autoReviewProviderId: null });
+    await api.dispatchPlan('p', { autoReviewProviderId: undefined });
+    await api.dispatchPlan('p', { autoReviewProviderId: 'review' });
+    const data = { projectId: 'p', title: 't', prompt: 'fix', providerId: 'codex', autoReviewProviderId: null };
+    await api.dispatchTask(data);
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method, JSON.parse(String(init?.body))])).toEqual([
+      ['/api/v1/projects/inspect-repo', 'POST', { repoPath }],
+      ['/api/v1/projects', 'POST', { name: 'new', repoPath, initGit: true, autoReviewProviderId: 'review' }],
+      ['/api/v1/projects/p%2Fq', 'PATCH', { autoReviewProviderId: null }],
+      ['/api/v1/plans/p/dispatch', 'POST', {}],
+      ['/api/v1/plans/p/dispatch', 'POST', { autoReviewProviderId: 'review' }],
+      ['/api/v1/tasks', 'POST', data],
+    ]);
+  });
+
+  it('defaults ReviewFixModal to in-place revision when reviewing task canPrompt is true', async () => {
+    const revisable: Task = { ...reviewed, canPrompt: true, canOpenTerminal: true };
+    function renderRevisable(child: ReactNode) {
+      function Workspace() {
+        const desk = useDeskModel('');
+        const value = {
+          ...desk, task: revisable, tasks: [revisable], project: configured,
+          state: { ...desk.state, projects: [configured], providers, projectId: configured.id },
+        };
+        return createElement(DeskContext.Provider, { value }, child);
+      }
+      return renderToStaticMarkup(createElement(Workspace));
+    }
+    expect(renderRevisable(createElement(ReviewMergeView, { done }))).toContain('一键发回原任务原地修复');
+    const modal = renderRevisable(createElement(ReviewFixModal, { task: revisable, project: configured, done, close: done }));
+    expect(modal).toContain('在原任务 / 当前 Worktree 原地修复（推荐）');
+    expect(modal).toContain('确认原地修复');
+    expect(renderRevisable(createElement(TaskInspector, { task: revisable, review: done }))).toContain('原地继续修改');
+    const promptSpy = vi.fn(async () => ({ queued: true as const, mode: 'revise' as const }));
+    await expect(reviseFromReview({ prompt: promptSpy }, revisable.id, { prompt: '  ', providerId: 'codex' })).rejects.toThrow();
+    await reviseFromReview({ prompt: promptSpy }, revisable.id, {
+      prompt: '修复海鸥翅膀延迟', providerId: 'codex', autoReviewProviderId: 'other',
+    });
+    expect(promptSpy).toHaveBeenCalledWith(revisable.id, '修复海鸥翅膀延迟', {
+      providerId: 'codex', autoReviewProviderId: 'other',
+    });
+  });
+});
 
 describe('real-time workspace', () => {
   it('inserts queued and planning tasks once and updates capabilities over WS', () => {

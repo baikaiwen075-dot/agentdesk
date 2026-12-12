@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fastify';
 import { z } from 'zod';
 import {
-  AgentDeskError, PermissionDecisionSchema, PROTOCOL_VERSION,
+  AgentDeskError, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
@@ -37,6 +37,9 @@ const text = z.string().regex(/\S/);
 const idSchema = z.object({ id: text }).strict();
 const pathId = (req: { params: unknown }) => idSchema.parse(req.params).id;
 const projectFilter = z.object({ projectId: text.optional() });
+const registerProject = NewProjectSchema.extend({ initGit: z.boolean().optional() });
+const projectPatch = ProjectSchema.pick({ name: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true })
+  .partial().extend({ autoReviewProviderId: ProjectSchema.shape.autoReviewProviderId.nullable() });
 const taskFilter = z.object({ taskId: text.optional() });
 const usageFilter = projectFilter.merge(taskFilter).extend({ providerId: text.optional() }).strict();
 const decisionBody = PermissionDecisionSchema.extend({
@@ -99,7 +102,15 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
 
   app.get('/projects', async () => store.listProjects());
-  action('/projects', 201, req => store.createProject(NewProjectSchema.parse(req.body)));
+  app.post('/projects/inspect-repo', async req => {
+    const { repoPath } = z.object({ repoPath: text }).strict().parse(req.body);
+    return orchestrator.inspectRepository(repoPath);
+  });
+  action('/projects', 201, req => {
+    const { initGit, ...project } = registerProject.parse(req.body);
+    return orchestrator.registerProject(project, initGit);
+  });
+  app.patch('/projects/:id', async req => orchestrator.updateProject(pathId(req), projectPatch.parse(req.body)));
   app.delete('/projects/:id', async (req, reply) => {
     empty.parse(req.body);
     orchestrator.deleteProject(pathId(req));
@@ -135,9 +146,10 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
   app.get('/tasks/:id/diff', async (req) => orchestrator.getTaskDiff(pathId(req)));
   action('/tasks/:id/prompt', 202, req => {
-    const { prompt } = z.object({ prompt: text }).strict().parse(req.body);
-    orchestrator.sendFollowUpPrompt(pathId(req), prompt);
-    return { queued: true };
+    const { prompt, providerId, autoReviewProviderId } = z.object({
+      prompt: text, providerId: text.optional(), autoReviewProviderId: text.nullable().optional(),
+    }).strict().parse(req.body);
+    return orchestrator.sendFollowUpPrompt(pathId(req), prompt, { providerId, autoReviewProviderId });
   });
   action('/tasks/:id/cancel', 200, async req => {
     empty.parse(req.body);

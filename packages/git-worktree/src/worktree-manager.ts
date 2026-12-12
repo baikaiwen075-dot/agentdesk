@@ -10,6 +10,7 @@ import { checkTaskFiles, getDiff, hasUnmergedBase, mergeTree } from './diff.js';
 import { registerPrivateExcludes, unregisterPrivateExcludes, validateMarker } from './excludes.js';
 import { commonGitDir, git, gitPath, nulFields, withFileLock } from './git.js';
 import { runHooks, type HookOptions } from './hooks.js';
+import { initializeRepository, inspectRepository } from './repository.js';
 
 interface WorktreePathOptions {
   repoPath: string;
@@ -124,6 +125,8 @@ async function withMutationLock<T>(tree: WorktreeInfo, action: () => Promise<T>)
 }
 
 export class WorktreeManager {
+  readonly inspectRepository = inspectRepository;
+  readonly initializeRepository = initializeRepository;
   readonly registerPrivateExcludes = registerPrivateExcludes;
   readonly unregisterPrivateExcludes = unregisterPrivateExcludes;
   readonly getDiff = getDiff;

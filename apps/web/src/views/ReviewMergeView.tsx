@@ -1,14 +1,117 @@
 import { useState } from 'react';
-import { FileSearch, GitMerge, GitPullRequest, ScanEye } from 'lucide-react';
+import { FileSearch, GitMerge, GitPullRequest, ScanEye, Wrench } from 'lucide-react';
+import type { Project } from '@agentdesk/shared';
 import { DiffViewer } from '../components/DiffViewer';
 import { TaskQueue } from '../components/TaskQueue';
-import { PrivacyHint, ProviderSelect } from '../components/TaskFields';
-import { Empty, Field, Loading, Notice } from '../components/ui';
+import { AutoReviewSelect, paths, PrivacyHint, ProviderSelect } from '../components/TaskFields';
+import { Empty, Field, Loading, Modal, Notice } from '../components/ui';
 import type { MergeOptions, Task } from '../lib/api';
-import { useAction, useDesk } from '../lib/desk';
+import { useAction, useDesk, useResource } from '../lib/desk';
+import { dispatchReviewFix, reviewFixDraft, reviewFixScope, reviseFromReview } from '../lib/reviewFix';
 import { active, blocked } from '../lib/state';
 
-function ReviewPanel({ task }: { task: Task }) {
+export function ReviewFixModal({ task, project, close, done }: {
+  task: Task; project: Project; close: () => void; done: () => void;
+}) {
+  const { api, state, tasks, dispatch, refresh, notify } = useDesk();
+  const { busy, run, error } = useAction();
+  const [draft] = useState(() => reviewFixDraft(task, project, state.providers));
+  const [providerId, setProvider] = useState(draft.providerId);
+  const [autoReviewProviderId, setReviewer] = useState<string | null | undefined>(draft.autoReviewProviderId);
+  const [mode, setMode] = useState<'revise' | 'new_task'>(task.canPrompt ? 'revise' : 'new_task');
+  const [mergeFirst, setMergeFirst] = useState(true);
+  const [merged, setMerged] = useState(false);
+  const [scope, setScope] = useState<string>();
+  const fallback = useResource(mode === 'new_task' && !task.writeScope.length ? task.id : '', () => reviewFixScope(api, task));
+  const completed = merged || tasks.some(t => t.id === task.id && t.status === 'completed');
+  const inPlace = mode === 'revise' && !completed && !!task.canPrompt;
+  const shouldMerge = !inPlace && mergeFirst && !completed;
+  const waiting = !!task.planId && tasks.some(t => t.planId === task.planId && active(t));
+  const validProvider = (id: string) => state.providers.some(p => p.id === id && !blocked(project, p));
+  const reviewer = autoReviewProviderId === undefined ? project.autoReviewProviderId : autoReviewProviderId;
+  const invalid = !validProvider(providerId) || (!!reviewer && !validProvider(reviewer));
+
+  return <Modal title={inPlace ? '发回原任务原地修复' : '按审阅意见派发修复'} close={close} busy={busy}>
+    <form onSubmit={e => {
+      e.preventDefault();
+      const data = new FormData(e.currentTarget);
+      const field = (key: string) => String(data.get(key) ?? '').trim();
+      void run(async () => {
+        try {
+          if (inPlace) {
+            await reviseFromReview(api, task.id, { prompt: field('prompt'), providerId, autoReviewProviderId });
+            await refresh();
+            dispatch({ type: 'task', id: task.id });
+            notify('已发回原任务原地修复 · ' + task.title);
+            done();
+            return;
+          }
+          const created = await dispatchReviewFix(api, {
+            projectId: draft.projectId, title: field('title'), prompt: field('prompt'), providerId,
+            autoReviewProviderId, writeScope: paths(field('scope')),
+          }, shouldMerge ? { taskId: task.id, onMerged: () => setMerged(true) } : undefined);
+          await refresh();
+          dispatch({ type: 'task', id: created.id });
+          notify('已派发修复任务 · ' + created.title);
+          done();
+        } catch (cause) {
+          await refresh();
+          throw cause;
+        }
+      });
+    }}>
+      <fieldset className="stack" disabled={busy}>
+        <div className="box stack">
+          {!completed && task.canPrompt && <div className="stack">
+            <label className="row">
+              <input className="shrink-0" type="radio" name="fixMode" checked={mode === 'revise'}
+                onChange={() => setMode('revise')}/>
+              <span><b>在原任务 / 当前 Worktree 原地修复（推荐）</b></span>
+            </label>
+            <small className="emerald">不提前合并半成品到 <code>{project.defaultBranch}</code>，直接复用当前分支与 Worktree 修改，改完自动更新 Diff 并可自动复审。</small>
+            <label className="row mt-1">
+              <input className="shrink-0" type="radio" name="fixMode" checked={mode === 'new_task'}
+                onChange={() => setMode('new_task')}/>
+              <span>合并初版后另起新任务修复</span>
+            </label>
+          </div>}
+          {!inPlace && (completed ? <p className="emerald">初版已合并，可直接派发修复任务。</p> : <>
+            <label className="row">
+              <input className="shrink-0" type="checkbox" checked={mergeFirst} onChange={e => setMergeFirst(e.target.checked)}/>
+              <span>先将当前初版 Squash 合并到 <code>{project.defaultBranch}</code>，再基于最新主分支派发修复</span>
+            </label>
+            <small className="amber">{!mergeFirst ? '直接从当前 ' + project.defaultBranch + ' 派发，不包含尚未合并的初版变更。'
+              : waiting ? '同一计划仍有任务执行中，请稍后合并。' : '合并后会清理初版 Worktree 和任务分支。派发失败时可在此重试。'}</small>
+          </>)}
+        </div>
+        {!inPlace && <Field label="任务标题"><input name="title" required defaultValue={draft.title}/></Field>}
+        <div className="pair">
+          <ProviderSelect value={providerId} change={id => {
+            setProvider(id);
+            if (autoReviewProviderId === id) setReviewer(undefined);
+          }}/>
+          <AutoReviewSelect value={autoReviewProviderId} change={setReviewer} exclude={providerId}/>
+        </div>
+        {invalid && <small className="amber">请选择符合项目数据策略的可用 Provider。</small>}
+        {!inPlace && <>
+          <Field label="写入范围 · 每行一个相对路径">
+            <textarea name="scope" className="mono" rows={3} value={scope ?? (fallback.data ?? task.writeScope).join('\n')}
+              readOnly={fallback.loading} placeholder={fallback.loading ? '正在读取变更文件…' : 'src/auth'}
+              onChange={e => setScope(e.target.value)}/>
+          </Field>
+          <Notice error={fallback.error} retry={fallback.reload}/>
+        </>}
+        <Field label={inPlace ? '发回原任务的修改指令' : '任务指令'}><textarea name="prompt" required rows={8} defaultValue={draft.prompt}/></Field>
+        <Notice error={error}/>
+        <button className="primary" disabled={busy || invalid || (!inPlace && (fallback.loading || (!!fallback.error && !scope?.trim()) || (shouldMerge && waiting)))}>
+          {busy ? <Loading text="处理中…"/> : <><Wrench/>{inPlace ? '确认原地修复' : shouldMerge ? '确认合并并派发修复' : '确认派发修复'}</>}
+        </button>
+      </fieldset>
+    </form>
+  </Modal>;
+}
+
+function ReviewPanel({ task, fix }: { task: Task; fix: () => void }) {
   const { api, project, state, tasks, refresh, notify } = useDesk();
   const { busy, run, error } = useAction();
   const [providerId, select] = useState(state.providers.find(p => p.id !== task.providerId && !blocked(project, p))?.id ?? '');
@@ -28,7 +131,10 @@ function ReviewPanel({ task }: { task: Task }) {
           await refresh();
           notify('交叉审阅已完成');
         })}><ScanEye/>{task.reviewSummary ? '重新审阅' : '开始交叉审阅'}</button>
-        {task.reviewSummary && <pre className="code-box">{task.reviewSummary}</pre>}
+        {task.reviewSummary && <>
+          <pre className="code-box">{task.reviewSummary}</pre>
+          <button disabled={busy} onClick={fix}><Wrench/>{task.canPrompt ? '一键发回原任务原地修复' : '按审阅意见一键派发修复'}</button>
+        </>}
       </div>
     </section>
     <section className="panel">
@@ -62,8 +168,10 @@ function ReviewPanel({ task }: { task: Task }) {
   </aside>;
 }
 
-export function ReviewMergeView() {
-  const { task, tasks } = useDesk();
+export function ReviewMergeView({ done }: { done?: () => void }) {
+  const { task, tasks, project } = useDesk();
+  // The selected review disappears as soon as the merge is broadcast. Keep the form alive for dispatch and retry.
+  const [fixing, setFixing] = useState<Task>();
   const selected = task?.status === 'reviewing' ? task : tasks.find(t => t.status === 'reviewing');
   return <div className="workbench review">
     <TaskQueue review/>
@@ -73,9 +181,11 @@ export function ReviewMergeView() {
           <code>{selected.providerId}</code></div>
         <DiffViewer key={selected.id} task={selected}/>
       </section>
-      <ReviewPanel key={selected.id} task={selected}/>
+      <ReviewPanel key={selected.id} task={selected} fix={() => setFixing(selected)}/>
     </> : <section className="panel col-span-2">
       <Empty icon={GitPullRequest} title="没有等待合并的改动">执行结束且包含变更的任务会出现在这里。</Empty>
     </section>}
+    {fixing && project && <ReviewFixModal task={fixing} project={project} close={() => setFixing(undefined)}
+      done={() => { setFixing(undefined); done?.(); }}/>}
   </div>;
 }

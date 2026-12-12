@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FolderPlus, GitFork, Play, Plus, Save, Sparkles, Trash2, Workflow } from 'lucide-react';
 import { PlanSpecSchema, type SubTaskSpec } from '@agentdesk/shared';
 import {
-  emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint, ProfileSelect, ProviderSelect,
+  AutoReviewSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint, ProfileSelect, ProviderSelect,
 } from '../components/TaskFields';
 import { Empty, Field, Loading, Notice } from '../components/ui';
 import type { Plan } from '../lib/api';
@@ -53,6 +53,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
   const [saved, setSaved] = useState<Plan>();
   const [dirty, setDirty] = useState(false);
   const [execution, setExecution] = useState(emptyExecution);
+  const [autoReviewProviderId, setReviewer] = useState<string | null>();
   const plans = useResource(project?.id ?? '', () => api.plans(project?.id), revision);
   const { run, busy, error } = useAction();
   if (!project) return <section className="panel h-full"><Empty icon={Workflow} title="请先注册项目">
@@ -112,6 +113,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
               setDirty(false);
             }
             setExecution(emptyExecution);
+            setReviewer(undefined);
           }}>
             <option value="">新计划</option>
             {plans.data?.filter(p => p.status === 'draft').reverse().map(p =>
@@ -147,6 +149,8 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
         <h2>执行设置</h2>
         <small>所有子任务共用下列设置，仅在开工时下发，不随草稿保存。</small>
         <ExecutionSettings value={execution} change={setExecution}/>
+        <AutoReviewSelect value={autoReviewProviderId} change={setReviewer}/>
+        <small>执行方与审阅方相同的子任务会跳过自动审阅。</small>
         {input.sharedContracts.map(c => <div className="box" key={c.id}>
           <strong>共享契约 · {c.id}</strong><p>{c.description}</p><code>{c.paths.join(', ')}</code>
         </div>)}
@@ -166,7 +170,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
         <button className="primary" disabled={!complete || !!conflicts.length || !state.health} onClick={() => run(async () => {
           const options = executionOptions(execution);
           const plan = await save();
-          const { tasks } = await api.dispatchPlan(plan.id, { ...options, defaultProviderId: planner || undefined });
+          const { tasks } = await api.dispatchPlan(plan.id, { ...options, defaultProviderId: planner || undefined, autoReviewProviderId });
           if (tasks[0]) dispatch({ type: 'task', id: tasks[0].id });
           await refresh();
           notify('已派发 ' + tasks.length + ' 个子任务');

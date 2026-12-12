@@ -108,14 +108,15 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     const validOrigin = !origin || origin === 'http://' + authority || origin === 'https://' + authority
       || options.allowedOrigins?.includes(origin);
     if (!validHost || !validOrigin) return reply.code(403).send({ code: 'FORBIDDEN', message: 'Host or origin rejected' });
-    if (digest && (request.routeOptions.url?.startsWith('/api/v1/') || request.url.startsWith('/api/v1/'))) {
+    const preflight = request.method === 'OPTIONS' && origin && request.headers['access-control-request-method'];
+    if (digest && !preflight && (request.routeOptions.url?.startsWith('/api/v1/') || request.url.startsWith('/api/v1/'))) {
       const token = bearer(request.headers.authorization);
       if (!token || !(verifyTokenHash(token, digest) || (bridgeDigest && verifyTokenHash(token, bridgeDigest)))) {
         return reply.header('WWW-Authenticate', 'Bearer').code(401).send({ code: 'UNAUTHORIZED', message: 'Unauthorized' });
       }
     }
   });
-  await app.register(cors, { origin: [...(options.allowedOrigins ?? [])], methods: ['GET', 'POST', 'PUT', 'DELETE'] });
+  await app.register(cors, { origin: [...(options.allowedOrigins ?? [])], methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] });
   await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
 
   const authorized = new WeakSet<WebSocket>();

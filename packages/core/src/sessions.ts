@@ -70,6 +70,7 @@ export class AgentSessions {
   constructor(
     private readonly store: AgentDeskStore, private readonly options: SessionOptions,
     private readonly onPlanChange?: (planId: string) => void,
+    private readonly canRevise?: (task: StoredTask) => boolean,
   ) {
     this.gate = new PermissionGate({
       timeoutMs: options.approvalTimeoutMs,
@@ -96,7 +97,11 @@ export class AgentSessions {
   canPrompt(taskId: string) { return this.sessions.get(taskId)?.queue !== undefined; }
 
   taskView(task: StoredTask) {
-    return { ...task, canPrompt: this.canPrompt(task.id), canOpenTerminal: !!task.worktreePath && existsSync(task.worktreePath) };
+    return {
+      ...task,
+      canPrompt: this.canPrompt(task.id) || (this.canRevise?.(task) ?? false),
+      canOpenTerminal: !!task.worktreePath && existsSync(task.worktreePath),
+    };
   }
 
   publishTask(task: StoredTask) {

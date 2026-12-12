@@ -1,14 +1,40 @@
-import { useState } from 'react';
-import { FolderGit2, LockKeyhole, Trash2 } from 'lucide-react';
-import type { DataPolicy } from '@agentdesk/shared';
-import { useAction, useDesk } from '../lib/desk';
+import { useEffect, useState } from 'react';
+import { FolderGit2, LockKeyhole, Save, Trash2 } from 'lucide-react';
+import type { DataPolicy, RepositoryInspection } from '@agentdesk/shared';
+import { useAction, useDesk, useResource } from '../lib/desk';
+import { AutoReviewSelect } from './TaskFields';
 import { Field, Loading, Modal, Notice } from './ui';
+
+export function RepositoryHint({ info }: { info: RepositoryInspection }) {
+  if (!info.exists) return <span className="amber">⚠ 目录不存在，勾选自动初始化后将创建目录</span>;
+  if (!info.isDirectory) return <span className="rose">✗ 路径指向文件，请选择目录</span>;
+  if (!info.isRepo) return <span className="amber">⚠ 目录尚未初始化 Git，请选择独立目录或仓库根目录</span>;
+  if (!info.hasCommits) return <span className="amber">⚠ Git 仓库尚无初始提交（分支 {info.currentBranch}）</span>;
+  return <span className="emerald">✓ 已是有效 Git 仓库（{info.currentBranch ? '分支 ' + info.currentBranch : 'HEAD 已分离'}）</span>;
+}
 
 export function ProjectModal({ close }: { close: () => void }) {
   const { api, refresh, dispatch, notify, project } = useDesk();
   const { run, busy, error } = useAction();
   const [policy, setPolicy] = useState<DataPolicy>('private');
   const [deleting, setDeleting] = useState(false);
+  const [reviewer, setReviewer] = useState<string | null>(project?.autoReviewProviderId ?? null);
+  const [newReviewer, setNewReviewer] = useState<string | null>();
+  const [repo, setRepo] = useState('');
+  const [checkedPath, setCheckedPath] = useState('');
+  const [branch, setBranch] = useState<string>();
+  const [initGit, setInitGit] = useState(false);
+  const path = repo.trim();
+  useEffect(() => {
+    if (!path || path === checkedPath) return;
+    const timer = setTimeout(() => setCheckedPath(path), 500);
+    return () => clearTimeout(timer);
+  }, [path, checkedPath]);
+  const inspection = useResource(checkedPath, () => api.inspectRepository(checkedPath));
+  const info = checkedPath === path && !inspection.error ? inspection.data : undefined;
+  const needsInit = info && !info.hasCommits && (!info.exists || info.isDirectory);
+  const unbornBranch = info?.isRepo && !info.hasCommits ? info.currentBranch : undefined;
+  const canRegister = info && !inspection.loading && (info.hasCommits || (needsInit && initGit));
 
   return <Modal title="项目管理" close={close} busy={busy}>
     {project && <div className="box mb-5">
@@ -17,6 +43,17 @@ export function ProjectModal({ close }: { close: () => void }) {
         <button className="icon rose" aria-label="删除项目记录" onClick={() => setDeleting(!deleting)} disabled={busy}><Trash2/></button>
       </div>
       <code className="muted">{project.repoPath}</code>
+      {!deleting && <div className="row mt-3 items-end flex-wrap">
+        <div className="grow min-w-0">
+          <AutoReviewSelect projectPolicy={project.dataPolicy} value={reviewer} change={id => setReviewer(id ?? null)}/>
+        </div>
+        <button disabled={busy || reviewer === (project.autoReviewProviderId ?? null)} onClick={() => run(async () => {
+          await api.updateProject(project.id, { autoReviewProviderId: reviewer });
+          await refresh();
+          notify('已保存项目设置');
+          close();
+        })}><Save/>保存项目设置</button>
+      </div>}
       {deleting && <div className="stack mt-3">
         <p className="rose">将永久删除这个项目及其计划、任务、审批和用量记录。仓库和 Worktree 文件会保留。</p>
         <div className="row justify-end">
@@ -32,31 +69,63 @@ export function ProjectModal({ close }: { close: () => void }) {
     </div>}
     {!deleting && <form className="stack" onSubmit={e => {
       e.preventDefault();
+      if (!canRegister) return;
       const data = new FormData(e.currentTarget);
       const field = (key: string) => String(data.get(key) ?? '').trim();
       void run(async () => {
         const created = await api.createProject({
-          name: field('name'), repoPath: field('repo'), dataPolicy: policy,
+          name: field('name'), repoPath: path, dataPolicy: policy, autoReviewProviderId: newReviewer ?? undefined,
+          initGit: needsInit && initGit,
           defaultBranch: field('branch'), worktreeRoot: field('root') || undefined,
         });
-        dispatch({ type: 'project', id: created.id });
         await refresh();
+        dispatch({ type: 'project', id: created.id });
         notify('已注册 ' + created.name);
         close();
       });
     }}>
       <h3>注册本地 Git 仓库</h3>
       <Field label="项目名称"><input name="name" placeholder="我的项目" required/></Field>
-      <Field label="仓库绝对路径 · daemon 所在主机"><input className="mono" name="repo" placeholder="D:\Code\my-project" required/></Field>
+      <div className="flex items-end gap-2">
+        <div className="grow min-w-0">
+          <Field label="仓库绝对路径 · daemon 所在主机">
+            <input className="mono" name="repo" placeholder="D:\Code\my-project" required value={repo} onChange={e => {
+              setRepo(e.target.value);
+              setCheckedPath('');
+              setInitGit(false);
+              setBranch(undefined);
+            }}/>
+          </Field>
+        </div>
+        <button type="button" disabled={!path || busy || inspection.loading}
+          onClick={() => checkedPath === path ? inspection.reload() : setCheckedPath(path)}>检测目录</button>
+      </div>
+      <div className="text-sm" role="status">
+        {inspection.loading ? <Loading text="正在检测目录"/> : info ? <RepositoryHint info={info}/> :
+          inspection.error ? <Notice error={inspection.error} retry={inspection.reload}/> :
+          <small>输入路径后自动检测，不会修改目录。</small>}
+      </div>
+      <label className="row"><input type="checkbox" className="shrink-0" disabled={!needsInit || busy}
+        checked={!!needsInit && initGit} onChange={e => setInitGit(e.target.checked)}/>
+        若目录尚未初始化 Git 或尚无初始提交，自动初始化并创建初始提交</label>
+      {needsInit && initGit && <small className="amber">将提交目录中未被 Git 忽略的文件。请先排除密钥等敏感内容。</small>}
       <div className="pair">
-        <Field label="默认分支"><input name="branch" className="mono" defaultValue="main" required/></Field>
+        <Field label="默认分支"><input name="branch" className="mono" required
+          value={unbornBranch ?? branch ?? info?.currentBranch ?? 'main'}
+          readOnly={!!unbornBranch} onChange={e => setBranch(e.target.value)}/></Field>
         <Field label="Worktree 根目录（可选）"><input name="root" className="mono" placeholder="D:\ad-wt"/></Field>
       </div>
-      <Field label="数据策略"><select value={policy} onChange={e => setPolicy(e.target.value as DataPolicy)}>
-        <option value="private">私有 · private</option><option value="training_allowed">允许训练 · training_allowed</option>
-      </select></Field>
+      <div className="pair">
+        <Field label="数据策略"><select value={policy} onChange={e => {
+          setPolicy(e.target.value as DataPolicy);
+          setNewReviewer(undefined);
+        }}>
+          <option value="private">私有 · private</option><option value="training_allowed">允许训练 · training_allowed</option>
+        </select></Field>
+        <AutoReviewSelect projectPolicy={policy} value={newReviewer} change={setNewReviewer}/>
+      </div>
       <p className="row muted"><LockKeyhole/>{policy === 'private' ? '只允许派发给私有 Provider 与账号' : '允许使用可能将数据用于训练的服务'}</p>
-      <button className="primary" disabled={busy}>{busy ? <Loading text="注册中"/> : '注册项目'}</button>
+      <button className="primary" disabled={busy || !canRegister}>{busy ? <Loading text="提交中"/> : '注册项目'}</button>
     </form>}
     <Notice error={error}/>
   </Modal>;

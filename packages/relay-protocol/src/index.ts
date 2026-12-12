@@ -46,13 +46,14 @@ export function prefersAsync(value?: string | string[]): boolean {
 }
 
 export const HttpProxyRequestSchema = z.object({
-  method: z.enum(['GET', 'POST', 'PUT', 'DELETE']),
+  method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
   path: z.string().refine(isApiPath, 'Invalid API path'),
   query: z.string().regex(/^[^\x00-\x20\x7f#]*$/).optional(),
   body: JsonValueSchema.optional(),
   idempotencyKey: IdempotencyKeySchema.optional(),
   respondAsync: z.boolean().optional(),
-}).strict();
+}).strict().refine(({ method, path }) => method !== 'PATCH' || /^\/api\/v1\/projects\/[^/]+$/.test(path),
+  'PATCH is only supported for project settings');
 export type HttpProxyRequest = z.infer<typeof HttpProxyRequestSchema>;
 
 export const HttpProxyResponseSchema = z.object({

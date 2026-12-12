@@ -289,6 +289,13 @@ describe('AgentDesk mobile relay', () => {
       expect(mirror[0]).toMatchObject({ type: 'node_heartbeat', node: { status: 'online' } });
       expect((await api('/projects', 'POST', { extra: true })).status).toBe(400);
       expect((await api('/projects', 'POST', { id: 'p', name: '手机项目', repoPath, worktreeRoot })).status).toBe(201);
+      const patched = await api('/projects/p', 'PATCH', { name: '远程设置', autoReviewProviderId: mock.id });
+      expect(patched.status).toBe(200);
+      expect(await patched.json()).toMatchObject({ id: 'p', name: '远程设置', autoReviewProviderId: mock.id });
+      expect(daemon.store.requireProject('p').autoReviewProviderId).toBe(mock.id);
+      expect((await api('/projects/p', 'PATCH', { autoReviewProviderId: contributor.id })).status).toBe(403);
+      expect((await api('/projects/p', 'PATCH', { autoReviewProviderId: null })).status).toBe(200);
+      expect(daemon.store.requireProject('p').autoReviewProviderId).toBeUndefined();
       const task = { projectId: 'p', title: 'Remote', prompt: 'mobile', providerId: mock.id };
       expect((await api('/tasks', 'POST', { ...task, providerId: contributor.id })).status).toBe(403);
       const created = await api('/tasks', 'POST', task);

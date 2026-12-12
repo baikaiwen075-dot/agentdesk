@@ -50,13 +50,26 @@ describe('SQLite repository and cost accounting', () => {
     store.close();
     const db = new DatabaseSync(path);
     try {
-      db.exec(`ALTER TABLE tasks DROP COLUMN depends_on_task_ids_json;
+      db.exec(`ALTER TABLE projects DROP COLUMN auto_review_provider_id;
+        ALTER TABLE tasks DROP COLUMN auto_review_provider_id;
+        ALTER TABLE tasks DROP COLUMN review_provider_id;
+        ALTER TABLE tasks DROP COLUMN depends_on_task_ids_json;
         ALTER TABLE tasks DROP COLUMN merged_source_commit;
         ALTER TABLE tasks DROP COLUMN merged_target_commit;`);
     } finally { db.close(); }
     for (let open = 0; open < 2; open++) {
       const upgraded = new AgentDeskStore(path);
       try {
+        if (!open) {
+          expect(upgraded.requireProject(projectId).autoReviewProviderId).toBeUndefined();
+          upgraded.updateProject(projectId, { autoReviewProviderId: 'reviewer' });
+          upgraded.createTask({ projectId, id: 'auto', title: 'auto', prompt: 'test', autoReviewProviderId: 'reviewer' });
+          upgraded.updateTask('auto', { reviewProviderId: 'manual', reviewSummary: '审阅报告' });
+        }
+        expect(upgraded.requireProject(projectId).autoReviewProviderId).toBe('reviewer');
+        expect(upgraded.requireTask('auto')).toMatchObject({
+          autoReviewProviderId: 'reviewer', reviewProviderId: 'manual', reviewSummary: '审阅报告',
+        });
         expect(upgraded.listTasks({ planId: plan.id }).map((t) => t.dependsOnTaskIds)).toEqual([['task-b', 'task-a'], [], ['task-a']]);
         expect(upgraded.createTask({ projectId, title: 'new', prompt: 'new' }).dependsOnTaskIds).toEqual([]);
       } finally { upgraded.close(); }

@@ -9,6 +9,14 @@ export interface ProbeResult {
   diagnostic?: string;
 }
 
+export interface RepositoryInspection {
+  exists: boolean;
+  isDirectory: boolean;
+  isRepo: boolean;
+  hasCommits: boolean;
+  currentBranch?: string;
+}
+
 export interface WorktreeInfo {
   repoPath: string;
   path: string;

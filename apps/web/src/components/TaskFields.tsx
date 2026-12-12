@@ -1,6 +1,7 @@
 import { useId } from 'react';
+import type { DataPolicy } from '@agentdesk/shared';
 import { useDesk } from '../lib/desk';
-import type { Execution } from '../lib/api';
+import type { Execution, ReviewOptions } from '../lib/api';
 import { blocked } from '../lib/state';
 import { Field } from './ui';
 
@@ -17,6 +18,29 @@ export function ProviderSelect({ value, change, exclude, label = '执行 Provide
     </option>)}
   </select></Field>;
 }
+type Reviewer = ReviewOptions['autoReviewProviderId'];
+export function AutoReviewSelect({ value, change, exclude, projectPolicy }: {
+  value: Reviewer; change: (id: Reviewer) => void; exclude?: string; projectPolicy?: DataPolicy;
+}) {
+  const { state, project } = useDesk();
+  const policy = projectPolicy ? { dataPolicy: projectPolicy } : project;
+  const providers = state.providers.filter(p => p.id !== exclude && !blocked(policy, p));
+  const defaultId = project?.autoReviewProviderId;
+  const defaultName = state.providers.find(p => p.id === defaultId)?.displayName ?? defaultId ?? '关闭';
+  // Neither sentinel can be a provider slug.
+  return <Field label={projectPolicy ? '默认自动交叉审阅' : '自动交叉审阅'}>
+    <select value={value === null || (projectPolicy && !value) ? '@off' : value ?? ''}
+      onChange={e => change(e.target.value === '@off' ? null : e.target.value || undefined)}>
+      {!projectPolicy && <option value="">跟随项目默认（{defaultName}）</option>}
+      <option value="@off">关闭</option>
+      {value && !providers.some(p => p.id === value) && <option value={value} disabled>{value} · 不可用</option>}
+      {providers.map(p => <option key={p.id} value={p.id}>{p.displayName} · {p.id}</option>)}
+    </select>
+    {!projectPolicy && value === undefined && defaultId && defaultId === exclude &&
+      <small>默认审阅方与执行方相同，本次会跳过自动审阅。</small>}
+  </Field>;
+}
+
 export function ProfileSelect({ value, change }: { value?: string; change: (id: string) => void }) {
   const { assets } = useDesk();
   return <Field label="角色包"><select value={value ?? ''} onChange={e => change(e.target.value)}>

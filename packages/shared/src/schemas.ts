@@ -258,6 +258,7 @@ export const ProjectSchema = z.object({
   defaultBranch: text,
   dataPolicy: DataPolicySchema,
   worktreeRoot: text.optional(),
+  autoReviewProviderId: providerId.optional(),
   hooks: WorktreeHookConfigSchema.optional(),
   createdAt: timestamp,
 }).strict();
@@ -286,6 +287,8 @@ export const StoredTaskSchema = TaskRecordSchema.extend({
   mergedSourceCommit: text.optional(), mergedTargetCommit: text.optional(),
   branchName: text.optional(), worktreePath: text.optional(), writeScope: SubTaskSpecSchema.shape.writeScope,
   verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().nonnegative().finite().optional(),
+  autoReviewProviderId: providerId.optional(),
+  reviewProviderId: providerId.optional(),
   reviewSummary: z.string().optional(),
 });
 

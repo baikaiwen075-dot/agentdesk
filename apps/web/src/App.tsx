@@ -64,12 +64,12 @@ function Workspace({ mobile, token, save }: { mobile: boolean; token: string; sa
         <main className="desktop-main" key={project?.id}>
           {view === 0 && <MissionControlView {...{ register, dispatchTask }} plan={() => setView(1)} review={() => setView(2)}/>}
           {view === 1 && <PlanStudioView register={register} done={done}/>}
-          {view === 2 && <ReviewMergeView/>}
+          {view === 2 && <ReviewMergeView done={done}/>}
           {view === 3 && <AssetHubView/>}
           {view === 4 && <TelemetryNodesView/>}
         </main>
       </>}
-      {modal === 'project' && <ProjectModal close={close}/>}
+      {modal === 'project' && <ProjectModal key={project?.id} close={close}/>}
       {modal === 'quick' && <QuickTaskModal close={close} done={done}/>}
       {modal === 'settings' && <SettingsModal {...{ token, save, close }}/>}
       {toast && <div className="toast row" role="status"><CheckCheck/>{toast}</div>}

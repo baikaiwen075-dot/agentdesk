@@ -14,6 +14,7 @@ export const GeneratePlanSchema = z.object({
   projectId: text, objective: text, plannerProviderId: provider,
 }).strict();
 const execution = {
+  autoReviewProviderId: provider.nullable().optional(),
   verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().finite().nonnegative().optional(),
 };
 export const DispatchPlanSchema = z.object({
@@ -73,6 +74,7 @@ export function plannerPrompt(objective: string, providers: string[]) {
     '{"subtasks":[{"id":"a","title":"...","prompt":"...","providerId":"...","dependsOn":[],"writeScope":["src/path"]}],',
     '"sharedContracts":[{"id":"contract","description":"...","paths":["src/path"]}]}',
     'Select providers from ' + providers.join(', ') + '. Use repository-relative paths and order overlapping writes.',
+    'Use Simplified Chinese (简体中文) for subtasks[].title, subtasks[].prompt and sharedContracts[].description unless the objective explicitly requests another language.',
     'Objective: ' + objective,
   ].join('\n');
 }

@@ -1,12 +1,14 @@
 import type {
   AgentEvent, ApprovalRecord, CostSummary, McpServerConfig, NodeDescriptor, PermissionDecision,
   OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
-  SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
+  RepositoryInspection, SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
 } from '@agentdesk/shared';
 
 export type NodeId = NodeDescriptor['id'];
 export type Health = { ok: true; version: typeof PROTOCOL_VERSION; nodeId: NodeId };
-export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project>;
+export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project> & { initGit?: boolean };
+export type ReviewOptions = { autoReviewProviderId?: string | null };
+export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot'>> & ReviewOptions;
 export interface Execution { verifyCommand?: string[]; budgetLimitUsd?: number }
 export interface Task extends TaskRecord, Execution {
   canPrompt?: boolean;
@@ -16,10 +18,12 @@ export interface Task extends TaskRecord, Execution {
   branchName?: string;
   worktreePath?: string;
   writeScope: string[];
+  autoReviewProviderId?: string;
+  reviewProviderId?: string;
   reviewSummary?: string;
 }
 export type NewTask = Pick<Task, 'projectId' | 'title' | 'prompt' | 'roleProfileId'>
-  & Execution & { providerId: string; writeScope?: string[] };
+  & Execution & ReviewOptions & { providerId: string; writeScope?: string[] };
 export interface Plan {
   id: string;
   projectId: string;
@@ -34,7 +38,7 @@ export type NewPlan = Pick<Plan, 'projectId' | 'objective' | 'plannerProviderId'
   Partial<Pick<PlanSpec, 'id' | 'sharedContracts' | 'scopeConflicts'>> & {
     subtasks: (Omit<SubTaskSpec, 'dependsOn'> & { dependsOn?: string[] })[];
   };
-export type PlanOptions = Execution & { defaultProviderId?: string; roleProfileId?: string };
+export type PlanOptions = Execution & ReviewOptions & { defaultProviderId?: string; roleProfileId?: string };
 export type TaskEvent = { seq: number; event: AgentEvent };
 export interface Diff {
   files: { path: string; status: string; additions: number; deletions: number }[];
@@ -100,7 +104,8 @@ export function createApi(token = '') {
     if (body !== undefined) headers.set('Content-Type', 'application/json');
     if (background) headers.set('Prefer', 'respond-async');
     const payload = JSON.stringify(body);
-    const signature = method === 'POST' && path !== '/providers/probe' ? path + '\n' + payload : '';
+    const signature = method === 'POST' && path !== '/providers/probe' && path !== '/projects/inspect-repo'
+      ? path + '\n' + payload : '';
     if (signature) {
       const previous = retries.get(signature);
       const key = previous && previous.expires > Date.now() ? previous.key : crypto.getRandomValues(new Uint32Array(4)).join('-');
@@ -145,7 +150,9 @@ export function createApi(token = '') {
     providers: () => request<ProviderManifest[]>('/providers'),
     probe: (providerId?: string) => request<Record<string, ProbeResult>>('/providers/probe', 'POST', { providerId }),
     projects: () => request<Project[]>('/projects'),
+    inspectRepository: (repoPath: string) => request<RepositoryInspection>('/projects/inspect-repo', 'POST', { repoPath }),
     createProject: (data: NewProject) => request<Project>('/projects', 'POST', data),
+    updateProject: (id: string, patch: ProjectPatch) => request<Project>('/projects/' + segment(id), 'PATCH', patch),
     deleteProject: (id: string) => request<void>('/projects/' + segment(id), 'DELETE'),
     plans: (projectId?: string) => request<Plan[]>('/plans' + query({ projectId })),
     createPlan: (data: NewPlan) => request<Plan>('/plans', 'POST', data),
@@ -159,7 +166,8 @@ export function createApi(token = '') {
     events: (id: string, filter: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
       request<TaskEvent[]>(taskPath(id) + '/events' + query({ ...filter, limit: filter.limit ?? 200 })),
     diff: (id: string) => request<Diff>(taskPath(id) + '/diff'),
-    prompt: (id: string, prompt: string) => request<{ queued: true }>(taskPath(id) + '/prompt', 'POST', { prompt }),
+    prompt: (id: string, prompt: string, options?: { providerId?: string; autoReviewProviderId?: string | null }) =>
+      request<{ queued: true; mode?: 'queued' | 'revise' }>(taskPath(id) + '/prompt', 'POST', { prompt, ...options }),
     cancel: (id: string) => request<Task>(taskPath(id) + '/cancel', 'POST', {}),
     review: (id: string, reviewerProviderId: string) =>
       request<Task>(taskPath(id) + '/review', 'POST', { reviewerProviderId }, true),

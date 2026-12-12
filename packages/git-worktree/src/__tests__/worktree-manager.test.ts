@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { WorktreeError } from '@agentdesk/shared';
@@ -14,6 +14,99 @@ const manager = new WorktreeManager();
 const read = (path: string) => readFileSync(path, 'utf8');
 const head = (path: string) => git(path, 'rev-parse', 'HEAD').trimEnd();
 const status = (path: string) => git(path, 'status', '--porcelain');
+
+describe('project repository registration', () => {
+  it('inspects missing paths, plain files, empty folders, unborn branches and existing roots without writing', async () => {
+    const root = temporaryDirectory();
+    const path = join(root, '项目 & test');
+    const missing = { exists: false, isDirectory: false, isRepo: false, hasCommits: false };
+    expect(await manager.inspectRepository(path)).toEqual(missing);
+    expect(readdirSync(root)).toEqual([]);
+    write(join(root, 'file'), 'plain');
+    expect(await manager.inspectRepository(join(root, 'file'))).toEqual({ ...missing, exists: true });
+    mkdirSync(path);
+    expect(await manager.inspectRepository(path)).toEqual({ ...missing, exists: true, isDirectory: true });
+    expect(readdirSync(path)).toEqual([]);
+    git(path, 'init', '--template=', '-b', 'trunk');
+    expect(await manager.inspectRepository(path)).toEqual({
+      exists: true, isDirectory: true, isRepo: true, hasCommits: false, currentBranch: 'trunk',
+    });
+    expect(readdirSync(path)).toEqual(['.git']);
+    expect(existsSync(join(path, '.git', 'index'))).toBe(false);
+    git(path, 'config', 'user.name', 'Original');
+    git(path, 'config', 'user.email', 'original@example.invalid');
+    write(join(path, 'README.md'), '自己写的说明\n');
+    write(join(path, 'src', 'file.txt'), 'data');
+    await manager.initializeRepository(path);
+    expect(await manager.inspectRepository(path)).toEqual({
+      exists: true, isDirectory: true, isRepo: true, hasCommits: true, currentBranch: 'trunk',
+    });
+    expect(git(path, 'show', 'HEAD:README.md')).toBe('自己写的说明\n');
+    expect(git(path, 'show', 'HEAD:src/file.txt')).toBe('data');
+    expect(git(path, 'config', '--local', 'user.name').trim()).toBe('Original');
+    expect(git(path, 'config', '--local', 'user.email').trim()).toBe('original@example.invalid');
+  }, 20_000);
+
+  it('initializes a missing folder with local identity, branch, README and one commit only', async () => {
+    const root = temporaryDirectory();
+    const path = join(root, '目录', '新项目');
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1').stubEnv('GIT_CONFIG_GLOBAL', join(root, 'no-global-config'));
+    try {
+      await manager.initializeRepository(path);
+      expect(git(path, 'branch', '--show-current').trim()).toBe('main');
+      expect(git(path, 'log', '--format=%s').trim()).toBe('chore: initial commit');
+      expect(git(path, 'config', '--local', 'user.name').trim()).toBeTruthy();
+      expect(git(path, 'config', '--local', 'user.email')).toContain('@');
+      expect(read(join(path, 'README.md'))).toBe('# 新项目\n');
+      expect(status(path)).toBe('');
+      const before = head(path);
+      write(join(path, 'README.md'), 'edited');
+      await expect(manager.initializeRepository(path, 'other')).rejects.toBeInstanceOf(WorktreeError);
+      expect(head(path)).toBe(before);
+      expect(read(join(path, 'README.md'))).toBe('edited');
+      expect(git(path, 'diff', '--cached')).toBe('');
+    } finally { vi.unstubAllEnvs(); }
+  }, 20_000);
+
+  it('rejects nested paths, bad input and orphan branches without touching the parent repository', async () => {
+    const { root, repoPath } = gitFixture();
+    const child = join(repoPath, 'nested');
+    for (const path of ['relative', root + '\0', root + '\n', child, join(repoPath, '.git')]) {
+      await expect(manager.initializeRepository(path)).rejects.toBeInstanceOf(WorktreeError);
+    }
+    expect(existsSync(child)).toBe(false);
+    mkdirSync(child);
+    await expect(manager.initializeRepository(child)).rejects.toBeInstanceOf(WorktreeError);
+    expect(readdirSync(child)).toEqual([]);
+    expect(status(repoPath)).toBe('');
+    git(child, 'init', '--template=', '-b', 'nested');
+    await expect(manager.initializeRepository(child)).rejects.toBeInstanceOf(WorktreeError);
+    expect(readdirSync(child)).toEqual(['.git']);
+    expect(git(repoPath, 'diff', '--cached')).toBe('');
+    const fresh = join(root, 'other');
+    await expect(manager.initializeRepository(fresh, 'bad..branch')).rejects.toBeInstanceOf(WorktreeError);
+    expect(existsSync(fresh)).toBe(false);
+    git(repoPath, 'switch', '--orphan', 'other');
+    await expect(manager.initializeRepository(repoPath)).rejects.toBeInstanceOf(WorktreeError);
+    expect(existsSync(join(repoPath, 'README.md'))).toBe(false);
+  }, 20_000);
+
+  it('does not stage private files, respects gitignore and preserves existing content', async () => {
+    const path = temporaryDirectory();
+    write(join(path, '.env'), 'fixture');
+    write(join(path, 'local.sqlite'), 'fixture');
+    write(join(path, 'README.md'), 'existing');
+    await expect(manager.initializeRepository(path, 'dev')).rejects.toThrow(/private/);
+    expect(git(path, 'ls-files')).toBe('');
+    write(join(path, 'private.key'), 'fixture');
+    await expect(manager.initializeRepository(path, 'dev')).rejects.toThrow('密钥');
+    expect(git(path, 'ls-files')).toBe('');
+    write(join(path, '.gitignore'), '.env\n*.sqlite\n*.key\n');
+    await manager.initializeRepository(path, 'dev');
+    expect(git(path, 'ls-files').trim().split(/\r?\n/)).toEqual(['.gitignore', 'README.md']);
+    expect(read(join(path, 'README.md'))).toBe('existing');
+  }, 20_000);
+});
 
 describe('worktree paths and ports', () => {
   it('bounds both components and distinguishes long, unsafe, and case-folding identifiers', () => {

@@ -57,7 +57,7 @@ function Contract({ task }: { task: Task }) {
     (await api.plans(task.projectId)).find(p => p.id === task.planId));
   const fields = [
     ['任务 ID', task.id], ['计划 ID', task.planId], ['执行节点', task.nodeId], ['Provider', task.providerId],
-    ['计划目标', plan.data?.objective],
+    ['自动审阅', task.autoReviewProviderId], ['计划目标', plan.data?.objective],
     ...(plan.data?.spec.sharedContracts.map(c => ['共享契约 · ' + c.id, c.description + '\n' + c.paths.join('\n')]) ?? []),
     ['角色包', task.roleProfileId ?? '默认权限策略'], ['Worktree', task.worktreePath], ['分支', task.branchName],
     ['写入范围', task.writeScope.join('\n') || '未指定'], ['验证命令', JSON.stringify(task.verifyCommand)],
@@ -100,13 +100,16 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
   const [terminal, setTerminal] = useState<Terminal>();
   const [prompt, setPrompt] = useState('');
   const { canPrompt, canOpenTerminal } = task;
-  const promptHint = canPrompt ? '追加指令…  Ctrl + Enter 发送' : '当前没有可追加指令的执行会话';
+  const promptHint = !canPrompt ? '当前没有可追加指令的执行会话'
+    : task.status === 'reviewing' ? '输入修改意见，直接在当前 Worktree 原地继续修改…  Ctrl + Enter 发送'
+    : '追加指令…  Ctrl + Enter 发送';
   function send() {
     if (!canPrompt || !prompt.trim()) return;
     void run(async () => {
-      await api.prompt(task.id, prompt.trim());
+      const res = await api.prompt(task.id, prompt.trim());
       setPrompt('');
-      notify('已将追加指令放入队列');
+      await refresh();
+      notify(res.mode === 'revise' ? '已启动原地修改（复用当前 Worktree）' : '已将追加指令放入队列');
     });
   }
   return <section className="panel inspector">

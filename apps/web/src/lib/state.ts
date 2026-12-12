@@ -142,7 +142,7 @@ export function selectedTask(state: State, tasks = projectTasks(state)) {
   return tasks.find(t => t.id === state.taskId) ?? groupTasks(tasks).find(g => g.tasks.length)?.tasks[0];
 }
 export const pendingCount = (state: State) => state.pending.length;
-export const blocked = (project?: Project, provider?: ProviderManifest) =>
+export const blocked = (project?: Pick<Project, 'dataPolicy'>, provider?: ProviderManifest) =>
   project?.dataPolicy === 'private' && provider?.defaults.dataPolicy === 'training_allowed';
 export const statusText: Record<TaskStatus, string> = {
   queued: '排队中', planning: '规划中', running: '进行中', awaiting_approval: '等待审批',

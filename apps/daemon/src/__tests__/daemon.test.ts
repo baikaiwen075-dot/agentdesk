@@ -59,6 +59,77 @@ describe('Cloudflare Access relay configuration', () => {
 });
 
 describe('AgentDesk local daemon', () => {
+  it('patches only project settings, enforcing the effective provider and account policies before persisting', async () => {
+    const app = await createDaemonServer({
+      dataDir: temporaryDirectory(), providers, accountPolicies: { [mock.id]: 'training_allowed' },
+    });
+    const url = '/api/v1/projects/p';
+    const patch = (payload: object) => app.inject({ method: 'PATCH', url, payload });
+    try {
+      expect((await patch({ name: 'missing' })).statusCode).toBe(404);
+      const project = app.store.createProject({ id: 'p', name: 'before', repoPath: process.cwd() });
+      const settings = { name: '新项目', defaultBranch: 'trunk', worktreeRoot: 'D:\\wt', autoReviewProviderId: reviewer.id };
+      const saved = await patch(settings);
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toEqual({ ...project, ...settings });
+      expect((await patch({ name: 'after' })).json().autoReviewProviderId).toBe(reviewer.id);
+      expect((await patch({ repoPath: '/other' })).statusCode).toBe(400);
+      expect((await patch({ autoReviewProviderId: 'unknown' })).statusCode).toBe(503);
+      for (const id of [mock.id, contributor.id]) {
+        expect((await patch({ autoReviewProviderId: id })).statusCode).toBe(403);
+      }
+      expect(app.store.requireProject('p').autoReviewProviderId).toBe(reviewer.id);
+      expect((await patch({ dataPolicy: 'training_allowed', autoReviewProviderId: contributor.id })).statusCode).toBe(200);
+      expect((await patch({ dataPolicy: 'private' })).statusCode).toBe(403);
+      const cleared = await patch({ dataPolicy: 'private', autoReviewProviderId: null });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json()).not.toHaveProperty('autoReviewProviderId');
+      expect(app.store.requireProject('p').autoReviewProviderId).toBeUndefined();
+    } finally { await app.close(); }
+  });
+
+  it('allows authenticated PATCH from configured origins after a credential-free CORS preflight', async () => {
+    const origin = 'https://desk.example.test';
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers, authToken: 'test', allowedOrigins: [origin] });
+    try {
+      const url = '/api/v1/projects/p';
+      const preflight = await app.inject({ method: 'OPTIONS', url, headers: {
+        origin, 'access-control-request-method': 'PATCH', 'access-control-request-headers': 'authorization,content-type',
+      } });
+      expect(preflight.statusCode).toBe(204);
+      expect(preflight.headers['access-control-allow-methods']).toContain('PATCH');
+      const request = { method: 'PATCH', url, payload: { name: 'new' } } as const;
+      expect((await app.inject({ ...request, headers: { origin } })).statusCode).toBe(401);
+      app.store.createProject({ id: 'p', name: 'old', repoPath: process.cwd() });
+      expect((await app.inject({ ...request, headers: { origin, authorization: 'Bearer test' } })).statusCode).toBe(200);
+    } finally { await app.close(); }
+  });
+
+  it('inspects repositories without writing and only initializes on explicit, validated registration', async () => {
+    const dataDir = temporaryDirectory();
+    const app = await createDaemonServer({ dataDir, providers });
+    const repoPath = join(dataDir, '新项目');
+    const post = (payload: object, route = '') => app.inject({ method: 'POST', url: '/api/v1/projects' + route, payload });
+    const inspect = () => post({ repoPath }, '/inspect-repo');
+    try {
+      expect((await inspect()).json()).toEqual({ exists: false, isDirectory: false, isRepo: false, hasCommits: false });
+      const input = { name: 'test', repoPath, defaultBranch: 'trunk' };
+      expect((await post({ ...input, initGit: false })).statusCode).toBe(201);
+      expect((await post({ ...input, initGit: true, autoReviewProviderId: contributor.id })).statusCode).toBe(403);
+      expect(existsSync(repoPath)).toBe(false);
+      const response = await post({ ...input, autoReviewProviderId: reviewer.id, initGit: true });
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toMatchObject({ ...input, autoReviewProviderId: reviewer.id });
+      expect(response.json()).not.toHaveProperty('initGit');
+      expect((await inspect()).json()).toEqual({
+        exists: true, isDirectory: true, isRepo: true, hasCommits: true, currentBranch: 'trunk',
+      });
+      expect(git(repoPath, 'log', '-1', '--format=%s').trim()).toBe('chore: initial commit');
+      expect((await post({ ...input, initGit: true })).statusCode).toBe(409);
+      expect(app.store.listProjects()).toHaveLength(2);
+    } finally { await app.close(); }
+  }, 20_000);
+
   it('bounds the idempotency cache by recency and expiry without changing deliberate repeat submissions', async () => {
     const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
     const { id: projectId } = app.store.createProject({ name: 'test', repoPath: process.cwd() });
@@ -496,7 +567,7 @@ describe('AgentDesk local daemon', () => {
         const path = '/tasks/' + request.taskId;
         const task = (await get(path)).json();
         expect(task.status).toBe('reviewing');
-        expect(task).toMatchObject({ canPrompt: false, canOpenTerminal: true });
+        expect(task).toMatchObject({ canPrompt: true, canOpenTerminal: true });
         for (const row of app.store.listTaskEvents(request.taskId)) {
           expect(messages).toContainEqual(expect.objectContaining({ type: 'event_push', seq: row.seq, event: row.event }));
         }

@@ -97,8 +97,8 @@ export type StoredUsageRecord = z.infer<typeof usageSchema>;
 export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
 export interface StoredTaskEvent { seq: number; event: AgentEvent }
 export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
-type TaskPatch = Partial<Pick<StoredTask, 'status' | 'branchName' | 'worktreePath' | 'reviewSummary'
-  | 'mergedSourceCommit' | 'mergedTargetCommit'>>;
+type TaskPatch = Partial<Pick<StoredTask, 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
+  | 'reviewSummary' | 'reviewProviderId' | 'mergedSourceCommit' | 'mergedTargetCommit'>>;
 type Generated<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 type Row = Record<string, SQLOutputValue>;
 const now = () => new Date().toISOString();
@@ -127,6 +127,9 @@ export class AgentDeskStore {
     this.db = new DatabaseSync(path);
     this.db.exec(schema);
     this.transaction(() => {
+      if (!this.db.prepare('PRAGMA table_info(projects)').all().some(row => row.name === 'auto_review_provider_id')) {
+        this.db.exec('ALTER TABLE projects ADD COLUMN auto_review_provider_id TEXT');
+      }
       this.migrateTasks();
       const columns = new Set(this.db.prepare('PRAGMA table_info(usage_records)').all().map((row) => row.name));
       if (!columns.has('context_used')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_used INTEGER');
@@ -137,6 +140,8 @@ export class AgentDeskStore {
 
   private migrateTasks() {
     const columns = new Set(this.db.prepare('PRAGMA table_info(tasks)').all().map((row) => row.name));
+    if (!columns.has('auto_review_provider_id')) this.db.exec('ALTER TABLE tasks ADD COLUMN auto_review_provider_id TEXT');
+    if (!columns.has('review_provider_id')) this.db.exec('ALTER TABLE tasks ADD COLUMN review_provider_id TEXT');
     if (!columns.has('merged_source_commit')) this.db.exec('ALTER TABLE tasks ADD COLUMN merged_source_commit TEXT');
     if (!columns.has('merged_target_commit')) this.db.exec('ALTER TABLE tasks ADD COLUMN merged_target_commit TEXT');
     if (columns.has('depends_on_task_ids_json')) return;
@@ -203,15 +208,18 @@ export class AgentDeskStore {
   createProject(input: z.input<typeof NewProjectSchema>): Project {
     const data = NewProjectSchema.parse(input);
     const p = ProjectSchema.parse({ ...data, id: data.id ?? randomUUID(), createdAt: data.createdAt ?? now() });
-    this.run('INSERT INTO projects VALUES (?,?,?,?,?,?,?,?)', p.id, p.name, p.repoPath, p.defaultBranch,
-      p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks), p.createdAt);
+    this.run(`INSERT INTO projects (id, name, repo_path, default_branch, data_policy, worktree_root,
+      hooks_json, created_at, auto_review_provider_id) VALUES (?,?,?,?,?,?,?,?,?)`,
+      p.id, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
+      p.createdAt, p.autoReviewProviderId);
     return p;
   }
 
   updateProject(id: string, patch: Partial<Omit<Project, 'id' | 'createdAt'>>): Project {
     const p = ProjectSchema.parse({ ...this.requireProject(id), ...patch });
     this.run(`UPDATE projects SET name=?, repo_path=?, default_branch=?, data_policy=?, worktree_root=?,
-      hooks_json=? WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks), id);
+      hooks_json=?, auto_review_provider_id=? WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy,
+      p.worktreeRoot, JSON.stringify(p.hooks), p.autoReviewProviderId, id);
     return p;
   }
 
@@ -263,12 +271,12 @@ export class AgentDeskStore {
     });
     this.run(`INSERT INTO tasks (id, project_id, plan_id, parent_task_id, title, prompt, status, provider_id,
       role_profile_id, node_id, branch_name, worktree_path, write_scope_json, verify_command, budget_limit_usd,
-      review_summary, created_at, updated_at, depends_on_task_ids_json, merged_source_commit, merged_target_commit)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      review_summary, created_at, updated_at, depends_on_task_ids_json, merged_source_commit, merged_target_commit,
+      auto_review_provider_id, review_provider_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       t.id, t.projectId, t.planId, t.parentTaskId, t.title, t.prompt, t.status, t.providerId, t.roleProfileId, t.nodeId,
       t.branchName, t.worktreePath, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand),
       t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt, JSON.stringify(t.dependsOnTaskIds),
-      t.mergedSourceCommit, t.mergedTargetCommit);
+      t.mergedSourceCommit, t.mergedTargetCommit, t.autoReviewProviderId, t.reviewProviderId);
     return t;
   }
 
@@ -282,9 +290,10 @@ export class AgentDeskStore {
 
   updateTask(id: string, patch: TaskPatch): StoredTask {
     const t = taskSchema.parse({ ...this.requireTask(id), ...patch, updatedAt: now() });
-    this.run(`UPDATE tasks SET status=?, branch_name=?, worktree_path=?, review_summary=?, updated_at=?,
-      merged_source_commit=?, merged_target_commit=? WHERE id=?`,
-      t.status, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt, t.mergedSourceCommit, t.mergedTargetCommit, id);
+    this.run(`UPDATE tasks SET status=?, provider_id=?, auto_review_provider_id=?, branch_name=?, worktree_path=?,
+      review_summary=?, updated_at=?, merged_source_commit=?, merged_target_commit=?, review_provider_id=? WHERE id=?`,
+      t.status, t.providerId, t.autoReviewProviderId, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt,
+      t.mergedSourceCommit, t.mergedTargetCommit, t.reviewProviderId, id);
     return t;
   }
 
