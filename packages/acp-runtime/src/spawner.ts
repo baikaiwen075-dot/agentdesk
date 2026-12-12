@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
-import { basename, delimiter, dirname, extname, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { UTF8_PROCESS_ENV } from '@agentdesk/shared';
 import { killWindowsTree } from './windows-tree.js';
@@ -38,10 +38,40 @@ function shimEntry(file: string): string {
   throw new Error('Unsupported or broken Node shim: ' + file);
 }
 
+function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const key = Object.keys(env).findLast((k) => (windows ? k.toUpperCase() === name.toUpperCase() : k === name));
+  return key ? env[key] : undefined;
+}
+
+function fallbackBinDirs(env: NodeJS.ProcessEnv): string[] {
+  const dirs: string[] = [];
+  if (windows) {
+    const localAppData = envValue(env, 'LOCALAPPDATA');
+    const userProfile = envValue(env, 'USERPROFILE');
+    const appData = envValue(env, 'APPDATA');
+    if (localAppData) dirs.push(join(localAppData, 'agy', 'bin'));
+    if (userProfile) dirs.push(join(userProfile, '.local', 'bin'));
+    if (appData) dirs.push(join(appData, 'npm'));
+  } else {
+    const home = envValue(env, 'HOME');
+    if (home) dirs.push(join(home, '.local', 'bin'), join(home, '.agy', 'bin'), join(home, '.npm-global', 'bin'));
+  }
+  return dirs;
+}
+
 export function resolveExecutable(command: string, env: NodeJS.ProcessEnv = process.env): ResolvedExecutable {
   if (!command.trim() || /[\0\r\n]/.test(command)) throw new Error('Invalid executable name');
-  const pathKey = Object.keys(env).findLast((key) => windows ? key.toUpperCase() === 'PATH' : key === 'PATH');
-  const dirs = /[\\/]/.test(command) ? ['.'] : (env[pathKey ?? 'PATH'] ?? '').split(delimiter).filter(Boolean);
+  const rawDirs = /[\\/]/.test(command)
+    ? ['.']
+    : [...(envValue(env, 'PATH') ?? '').split(delimiter).filter(Boolean), ...fallbackBinDirs(env)];
+  const seen = new Set<string>();
+  const dirs = rawDirs.filter((dir) => {
+    const cleaned = dir.replace(/^"|"$/g, '');
+    const key = windows ? cleaned.toLowerCase() : cleaned;
+    if (!cleaned || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   const suffixes = windows && !extname(command) ? ['.exe', '.cmd', '.bat', '.ps1'] : [''];
   for (const dir of dirs) {
     for (const suffix of suffixes) {

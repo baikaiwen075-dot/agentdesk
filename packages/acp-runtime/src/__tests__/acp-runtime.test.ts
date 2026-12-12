@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -95,6 +95,26 @@ describe('safe executable and terminal resolution', () => {
     await writeFile(resolvedPath, body);
     const result = resolveExecutable(process.platform === 'win32' ? 'test' : 'test.' + ext, { PATH: dir });
     expect(result).toEqual({ executable: process.execPath, prefixArgs: [script], resolvedPath });
+  }));
+
+  it('discovers executables in standard user-local bin directories when omitted from PATH', () => temporaryDir(async (dir) => {
+    if (process.platform === 'win32') {
+      const agyBin = join(dir, 'agy', 'bin');
+      await mkdir(agyBin, { recursive: true });
+      const script = join(agyBin, 'agy-entry.js');
+      const shim = join(agyBin, 'agy.cmd');
+      await writeFile(script, 'process.exit(0)');
+      await writeFile(shim, '@node "%~dp0\\agy-entry.js" %*');
+      const result = resolveExecutable('agy', { PATH: '', LOCALAPPDATA: dir });
+      expect(result).toEqual({ executable: process.execPath, prefixArgs: [script], resolvedPath: shim });
+    } else {
+      const localBin = join(dir, '.local', 'bin');
+      await mkdir(localBin, { recursive: true });
+      const bin = join(localBin, 'agy');
+      await writeFile(bin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const result = resolveExecutable('agy', { PATH: '', HOME: dir });
+      expect(result).toEqual({ executable: bin, prefixArgs: [], resolvedPath: bin });
+    }
   }));
 
   it('rejects arbitrary wrapper commands and resolves native executables', () => temporaryDir(async (dir) => {
