@@ -1,0 +1,331 @@
+import { z } from 'zod';
+import {
+  BILLING_MODES, DATA_POLICIES, INTEGRATION_TIERS, PROTOCOL_VERSION, RISK_LEVELS, TASK_STATUSES,
+} from './constants.js';
+
+const text = z.string().regex(/\S/, 'Expected non-blank text');
+const providerId = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Expected a provider slug');
+const timestamp = z.string().datetime({ offset: true });
+const count = z.number().int().safe().nonnegative();
+const usd = z.number().finite().nonnegative();
+const unique = (values: string[]) => new Set(values).size === values.length;
+const ids = z.array(text).refine(unique, 'Duplicate identifier');
+
+// Use the same repository-relative spelling on Windows and POSIX.
+const relativePath = text.refine(
+  (path) => !/[:\\\x00-\x1f]/.test(path) && path.split('/').every(
+    (part) => part.length > 0 && !/[. ]$/.test(part) && part.toLowerCase() !== '.git',
+  ),
+  'Expected a repository-relative path with portable components',
+);
+const configPath = relativePath.refine((path) => !/[<>"|?*]/.test(path), 'Expected a literal config target');
+const command = z.object({
+  command: text.refine((value) => !/[\r\n\x00]/.test(value), 'Invalid executable name'),
+  args: z.array(z.string().refine((arg) => !arg.includes('\0'), 'Invalid argument')).default([]),
+}).strict();
+
+export const IntegrationTierSchema = z.enum(INTEGRATION_TIERS);
+export type IntegrationTier = z.infer<typeof IntegrationTierSchema>;
+export const BillingModeSchema = z.enum(BILLING_MODES);
+export type BillingMode = z.infer<typeof BillingModeSchema>;
+export const DataPolicySchema = z.enum(DATA_POLICIES);
+export type DataPolicy = z.infer<typeof DataPolicySchema>;
+export const TaskStatusSchema = z.enum(TASK_STATUSES);
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+export const RiskLevelSchema = z.enum(RISK_LEVELS);
+export type RiskLevel = z.infer<typeof RiskLevelSchema>;
+
+export const ProviderManifestSchema = z.object({
+  id: providerId,
+  displayName: text,
+  tier: IntegrationTierSchema,
+  acp: command.extend({
+    transport: z.literal('stdio'),
+    npmPackage: text.optional(),
+  }),
+  // A headless invocation appends the prompt as one additional argv element.
+  headless: command.nullable(),
+  configTargets: z.object({
+    rulesFile: configPath,
+    skillsDir: configPath,
+    mcpFormat: z.enum(['claude-json', 'codex-toml', 'gemini-json', 'dsh-cordis-yaml', 'muse-json']),
+  }).strict(),
+  defaults: z.object({
+    billingMode: BillingModeSchema,
+    dataPolicy: DataPolicySchema,
+    pricingPer1MTokens: z.object({
+      inputUsd: usd,
+      outputUsd: usd,
+      cacheReadUsd: usd.optional(),
+      cacheWriteUsd: usd.optional(),
+    }).strict().optional(),
+  }).strict(),
+  probe: command.optional(),
+}).strict();
+export type ProviderManifest = z.infer<typeof ProviderManifestSchema>;
+
+export const TokenUsageSchema = z.object({
+  inputTokens: count,
+  outputTokens: count,
+  cacheReadTokens: count.optional(),
+  cacheWriteTokens: count.optional(),
+}).strict();
+export type TokenUsage = z.infer<typeof TokenUsageSchema>;
+
+export const PermissionActionTypeSchema = z.enum([
+  'read_file', 'write_file', 'delete_file', 'run_command', 'network', 'mcp_call', 'git_commit', 'git_push',
+]);
+export type PermissionActionType = z.infer<typeof PermissionActionTypeSchema>;
+
+const eventContext = { taskId: text, sessionId: text, timestamp };
+export const PermissionRequestSchema = z.object({
+  ...eventContext,
+  id: text,
+  action: PermissionActionTypeSchema,
+  risk: RiskLevelSchema,
+  description: text,
+}).strict();
+export type PermissionRequest = z.infer<typeof PermissionRequestSchema>;
+
+export const PermissionDecisionSchema = z.object({
+  requestId: text,
+  decision: z.enum(['allow', 'deny']),
+  decidedBy: text,
+  decidedAt: timestamp,
+  reason: text.optional(),
+}).strict();
+export type PermissionDecision = z.infer<typeof PermissionDecisionSchema>;
+
+// JSON travels over the relay. Even inside an open-ended RPC result, undefined is not a value.
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+const jsonValue: z.ZodType<JsonValue> = z.lazy(() => z.union([
+  z.null(), z.boolean(), z.number().finite(), z.string(), z.array(jsonValue), z.record(jsonValue),
+]));
+
+export const AgentEventKindSchema = z.enum([
+  'status', 'message', 'tool_call', 'tool_result', 'usage', 'permission_request', 'diagnostic',
+]);
+export type AgentEventKind = z.infer<typeof AgentEventKindSchema>;
+
+export const AgentEventSchema = z.discriminatedUnion('kind', [
+  z.object({ ...eventContext, kind: z.literal('status'), status: TaskStatusSchema }).strict(),
+  z.object({ ...eventContext, kind: z.literal('message'), text: z.string() }).strict(),
+  z.object({
+    ...eventContext, kind: z.literal('tool_call'), callId: text, name: text, input: jsonValue,
+  }).strict(),
+  z.object({
+    ...eventContext, kind: z.literal('tool_result'), callId: text, output: jsonValue, isError: z.boolean(),
+  }).strict(),
+  z.object({ ...eventContext, kind: z.literal('usage'), usage: TokenUsageSchema }).strict(),
+  PermissionRequestSchema.extend({ kind: z.literal('permission_request') }),
+  z.object({
+    ...eventContext, kind: z.literal('diagnostic'), level: z.enum(['info', 'warning', 'error']), message: text,
+  }).strict(),
+]);
+export type AgentEvent = z.infer<typeof AgentEventSchema>;
+
+export const SubTaskSpecSchema = z.object({
+  id: text,
+  title: text,
+  prompt: text,
+  providerId: providerId.optional(),
+  roleProfileId: text.optional(),
+  dependsOn: ids.default([]),
+  writeScope: z.array(relativePath),
+}).strict();
+export type SubTaskSpec = z.infer<typeof SubTaskSpecSchema>;
+
+export const SharedContractSchema = z.object({
+  id: text,
+  description: text,
+  paths: z.array(relativePath).min(1),
+}).strict();
+export type SharedContract = z.infer<typeof SharedContractSchema>;
+
+export const ScopeConflictSchema = z.object({
+  path: relativePath,
+  subtaskIds: z.array(text).min(2).refine(unique, 'A conflict needs distinct subtasks'),
+}).strict();
+export type ScopeConflict = z.infer<typeof ScopeConflictSchema>;
+
+export const PlanSpecSchema = z.object({
+  id: text,
+  projectId: text,
+  objective: text,
+  subtasks: z.array(SubTaskSpecSchema).min(1),
+  sharedContracts: z.array(SharedContractSchema).default([]),
+  scopeConflicts: z.array(ScopeConflictSchema).default([]),
+}).strict().superRefine((plan, ctx) => {
+  const subtaskIds = plan.subtasks.map((task) => task.id);
+  const knownIds = new Set(subtaskIds);
+  if (knownIds.size !== subtaskIds.length) {
+    ctx.addIssue({ code: 'custom', path: ['subtasks'], message: 'Duplicate subtask ID' });
+    return;
+  }
+  if (!unique(plan.sharedContracts.map((contract) => contract.id))) {
+    ctx.addIssue({ code: 'custom', path: ['sharedContracts'], message: 'Duplicate shared contract ID' });
+  }
+  for (const [i, conflict] of plan.scopeConflicts.entries()) {
+    if (conflict.subtaskIds.some((id) => !knownIds.has(id))) {
+      ctx.addIssue({ code: 'custom', path: ['scopeConflicts', i, 'subtaskIds'], message: 'Unknown subtask' });
+    }
+  }
+
+  // Walk the dependency graph from its roots. Blocked vertices at the end form or depend on a cycle.
+  const graph = new Map(plan.subtasks.map((task) => [
+    task.id, { remaining: task.dependsOn.length, dependents: new Array<string>() },
+  ]));
+  for (const [i, task] of plan.subtasks.entries()) {
+    for (const id of task.dependsOn) {
+      const dependency = graph.get(id);
+      if (!dependency) {
+        ctx.addIssue({ code: 'custom', path: ['subtasks', i, 'dependsOn'], message: 'Unknown dependency' });
+        return;
+      }
+      dependency.dependents.push(task.id);
+    }
+  }
+  const ready = plan.subtasks.filter((task) => task.dependsOn.length === 0).map((task) => task.id);
+  for (const id of ready) {
+    for (const next of graph.get(id)!.dependents) {
+      const dependent = graph.get(next)!;
+      dependent.remaining -= 1;
+      if (dependent.remaining === 0) ready.push(next);
+    }
+  }
+  if (ready.length !== graph.size) {
+    ctx.addIssue({ code: 'custom', path: ['subtasks'], message: 'Cyclic subtask dependencies' });
+  }
+});
+export type PlanSpec = z.infer<typeof PlanSpecSchema>;
+
+const template = z.string().refine(
+  (value) => !value.includes('\0') && !value.replace(/\$\{secret:[A-Za-z_][A-Za-z0-9_]*\}/g, '').includes('${'),
+  'Invalid template. Use a named secret reference such as ${secret:API_KEY}',
+);
+const envMap = z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), template);
+export const McpServerConfigSchema = z.discriminatedUnion('transport', [
+  command.extend({ id: text, transport: z.literal('stdio'), env: envMap }),
+  z.object({
+    id: text,
+    transport: z.literal('streamable_http'),
+    url: z.string().url().regex(/^https?:\/\//i, 'Expected an HTTP(S) endpoint'),
+    headers: z.record(text, template).optional(),
+  }).strict(),
+]);
+export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+
+export const RuleAssetSchema = z.object({ id: text, name: text, content: text }).strict();
+export type RuleAsset = z.infer<typeof RuleAssetSchema>;
+export const SkillAssetSchema = z.object({ id: text, name: text, sourceDir: text }).strict();
+export type SkillAsset = z.infer<typeof SkillAssetSchema>;
+
+const policyAction = z.enum(['allow', 'ask', 'deny']);
+export const RoleProfileSchema = z.object({
+  id: text,
+  name: text,
+  ruleIds: ids.default([]),
+  skillIds: ids.default([]),
+  mcpServerIds: ids.default([]),
+  permissionPolicy: z.object({ low: policyAction, medium: policyAction, high: policyAction }).strict(),
+}).strict();
+export type RoleProfile = z.infer<typeof RoleProfileSchema>;
+
+export const WorktreeHookConfigSchema = z.object({
+  setup: z.array(command).default([]),
+  cleanup: z.array(command).default([]),
+}).strict();
+export type WorktreeHookConfig = z.infer<typeof WorktreeHookConfigSchema>;
+
+export const ProjectSchema = z.object({
+  id: text,
+  name: text,
+  repoPath: text,
+  defaultBranch: text,
+  dataPolicy: DataPolicySchema,
+  worktreeRoot: text.optional(),
+  hooks: WorktreeHookConfigSchema.optional(),
+  createdAt: timestamp,
+}).strict();
+export type Project = z.infer<typeof ProjectSchema>;
+
+export const TaskRecordSchema = z.object({
+  id: text,
+  projectId: text,
+  title: text,
+  prompt: text,
+  status: TaskStatusSchema,
+  providerId: providerId.optional(),
+  roleProfileId: text.optional(),
+  parentTaskId: text.optional(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+}).strict();
+export type TaskRecord = z.infer<typeof TaskRecordSchema>;
+
+const nodeId = z.enum(['local-win', 'oci-phoenix']);
+export const SessionRecordSchema = z.object({
+  id: text,
+  taskId: text,
+  providerId,
+  providerSessionId: text.optional(),
+  nodeId,
+  worktreePath: text,
+  startedAt: timestamp,
+  endedAt: timestamp.optional(),
+}).strict();
+export type SessionRecord = z.infer<typeof SessionRecordSchema>;
+
+export const ApprovalRecordSchema = z.object({
+  request: PermissionRequestSchema,
+  decision: PermissionDecisionSchema.optional(),
+}).strict().refine(
+  ({ request, decision }) => !decision || request.id === decision.requestId,
+  { path: ['decision', 'requestId'], message: 'Decision belongs to a different request' },
+);
+export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
+
+export const UsageRecordSchema = z.object({
+  id: text,
+  taskId: text,
+  sessionId: text,
+  providerId,
+  model: text.optional(),
+  billingMode: BillingModeSchema,
+  usage: TokenUsageSchema,
+  estimatedCostUsd: usd.optional(),
+  recordedAt: timestamp,
+}).strict();
+export type UsageRecord = z.infer<typeof UsageRecordSchema>;
+
+const nodeDetails = {
+  arch: z.enum(['x64', 'arm64']),
+  capabilities: ids,
+  status: z.enum(['online', 'offline', 'degraded']),
+  lastHeartbeatAt: timestamp,
+};
+export const NodeDescriptorSchema = z.discriminatedUnion('id', [
+  z.object({ ...nodeDetails, id: z.literal('local-win'), os: z.literal('win32') }).strict(),
+  z.object({ ...nodeDetails, id: z.literal('oci-phoenix'), os: z.literal('linux') }).strict(),
+]);
+export type NodeDescriptor = z.infer<typeof NodeDescriptorSchema>;
+
+const version = z.literal(PROTOCOL_VERSION);
+const rpcResponse = z.union([
+  z.object({ result: jsonValue }).strict(),
+  z.object({ error: z.object({ code: z.number().int(), message: text }).strict() }).strict(),
+]);
+export const RelayMessageSchema = z.discriminatedUnion('type', [
+  // A PWA authenticates with a token. A daemon or worker also identifies its node.
+  z.object({ type: z.literal('auth'), version, token: text, nodeId: nodeId.optional() }).strict(),
+  z.object({ type: z.literal('heartbeat'), version, node: NodeDescriptorSchema }).strict(),
+  z.object({
+    type: z.literal('rpc_request'), version, requestId: text, method: text,
+    params: z.union([z.array(jsonValue), z.record(jsonValue)]).optional(),
+  }).strict(),
+  z.object({ type: z.literal('rpc_response'), version, requestId: text, response: rpcResponse }).strict(),
+  z.object({ type: z.literal('event_push'), version, event: AgentEventSchema }).strict(),
+  z.object({ type: z.literal('approval_request'), version, request: PermissionRequestSchema }).strict(),
+  z.object({ type: z.literal('approval_decision'), version, decision: PermissionDecisionSchema }).strict(),
+]);
+export type RelayMessage = z.infer<typeof RelayMessageSchema>;

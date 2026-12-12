@@ -1,0 +1,22 @@
+id: muse-code
+displayName: Muse Code
+tier: L1
+acp:
+  transport: stdio
+  npmPackage: '@bex-co/muse-code-acp'
+  command: muse-code-acp
+  args: []
+headless:
+  command: muse
+  args: [exec, --json]
+configTargets:
+  rulesFile: AGENTS.md
+  skillsDir: .agents/skills
+  mcpFormat: muse-json
+defaults:
+  billingMode: subscription
+  # Override dataPolicy to training_allowed for a Contributor-tier account.
+  dataPolicy: private
+probe:
+  command: muse-code-acp
+  args: ['--version']

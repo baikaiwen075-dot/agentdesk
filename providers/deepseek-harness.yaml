@@ -1,0 +1,20 @@
+id: deepseek-harness
+displayName: DeepSeek Harness
+tier: L1
+acp:
+  transport: stdio
+  command: dsh
+  args: ['--profile', acp]
+headless:
+  command: dsh
+  args: ['--profile', headless]
+configTargets:
+  rulesFile: AGENTS.md
+  skillsDir: .agents/skills
+  mcpFormat: dsh-cordis-yaml
+defaults:
+  billingMode: api
+  dataPolicy: private
+probe:
+  command: dsh
+  args: ['--profile', acp, '--help']

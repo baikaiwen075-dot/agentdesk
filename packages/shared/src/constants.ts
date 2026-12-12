@@ -1,0 +1,14 @@
+export const DEFAULT_DAEMON_PORT = 4789;
+export const DEFAULT_RELAY_PORT = 4790;
+/** The worktree manager resolves this directory name against the host drive or base path. */
+export const DEFAULT_WORKTREE_ROOT_NAME = 'ad-wt';
+export const PROTOCOL_VERSION = '0.1.0';
+
+export const RISK_LEVELS = ['low', 'medium', 'high'] as const;
+export const TASK_STATUSES = [
+  'queued', 'planning', 'running', 'awaiting_approval', 'reviewing',
+  'completed', 'failed', 'cancelled',
+] as const;
+export const INTEGRATION_TIERS = ['L1', 'L2', 'L3'] as const;
+export const BILLING_MODES = ['subscription', 'api'] as const;
+export const DATA_POLICIES = ['private', 'training_allowed'] as const;

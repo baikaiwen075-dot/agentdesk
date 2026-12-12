@@ -1,0 +1,21 @@
+id: claude-code
+displayName: Claude Code
+tier: L1
+acp:
+  transport: stdio
+  npmPackage: '@agentclientprotocol/claude-agent-acp'
+  command: claude-agent-acp
+  args: []
+headless:
+  command: claude
+  args: ['--print']
+configTargets:
+  rulesFile: CLAUDE.md
+  skillsDir: .claude/skills
+  mcpFormat: claude-json
+defaults:
+  billingMode: subscription
+  dataPolicy: private
+probe:
+  command: claude-agent-acp
+  args: ['--version']

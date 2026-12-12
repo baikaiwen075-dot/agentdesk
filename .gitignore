@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Local runtime & database files
+.agentdesk-data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+secrets.enc
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+coverage/
+.tmp/

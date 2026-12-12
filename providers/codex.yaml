@@ -1,0 +1,21 @@
+id: codex
+displayName: Codex
+tier: L1
+acp:
+  transport: stdio
+  npmPackage: '@agentclientprotocol/codex-acp'
+  command: codex-acp
+  args: []
+headless:
+  command: codex
+  args: [exec, --json]
+configTargets:
+  rulesFile: AGENTS.md
+  skillsDir: .agents/skills
+  mcpFormat: codex-toml
+defaults:
+  billingMode: subscription
+  dataPolicy: private
+probe:
+  command: codex-acp
+  args: ['--version']
