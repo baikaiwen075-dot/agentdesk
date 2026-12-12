@@ -309,6 +309,7 @@ describe('shipped YAML manifests', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
   it.each([
+    ['antigravity-cli', 'agy', ['acp'], undefined, 'AGENTS.md', '.agents/skills', 'antigravity-json'],
     ['claude-code', 'claude-agent-acp', [], '@agentclientprotocol/claude-agent-acp', 'CLAUDE.md', '.claude/skills', 'claude-json'],
     ['codex', 'codex-acp', [], '@agentclientprotocol/codex-acp', 'AGENTS.md', '.agents/skills', 'codex-toml'],
     ['gemini-cli', 'gemini', ['--acp'], undefined, 'GEMINI.md', '.agents/skills', 'gemini-json'],

@@ -11,7 +11,7 @@ import {
   assertProviderDataPolicy, compileWorkspaceConfig, loadAssetLibrary, resolveSecretTemplates, SecretStore, serializeCodexToml,
 } from '../index.js';
 
-const providerIds = ['claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'muse-code'];
+const providerIds = ['claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'muse-code', 'antigravity-cli'];
 const manifests = providerIds.map((id) => ProviderManifestSchema.parse(parseYaml(
   readFileSync(new URL(`../../../../providers/${id}.yaml`, import.meta.url), 'utf8'),
 )));
@@ -162,6 +162,13 @@ describe('provider configuration', () => {
     const remote = { url: http.url, headers: { Authorization: 'Bearer ' + token } };
     const { envOverrides } = result;
     switch (mcpFormat) {
+      case 'antigravity-json':
+        expect(result.generatedFiles).toEqual([rulesFile, '.agents/mcp_config.json']);
+        expect(JSON.parse(read(join(opts.worktreePath, '.agents', 'mcp_config.json')))).toEqual({
+          mcpServers: { github: local, docs: remote },
+        });
+        expect(envOverrides).toEqual({});
+        break;
       case 'claude-json':
         expect(result.generatedFiles).toEqual([rulesFile, '.mcp.json']);
         expect(JSON.parse(read(join(opts.worktreePath, '.mcp.json')))).toEqual({
@@ -278,7 +285,7 @@ describe('provider configuration', () => {
   });
 });
 
-it('keeps all five real worktrees completely clean throughout provisioning and teardown', async () => {
+it('keeps all six real worktrees completely clean throughout provisioning and teardown', async () => {
   const { root, repoPath, worktreeRoot } = gitFixture();
   const { library, roleProfile, projectDir } = assetFixture(root);
   const exclude = resolve(repoPath, git(repoPath, 'rev-parse', '--git-path', 'info/exclude').trimEnd());

@@ -1,10 +1,10 @@
 # AgentDesk Architecture Blueprint (V0.1)
 
 ## Vision
-AgentDesk is a local-first, hybrid-cloud AI coding control center. It manages heterogeneous AI coding CLIs (`claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`, plus future ACP-compliant providers) through a unified **Daemon**, isolating parallel work via **Git Worktrees**, projecting unified **Skills / MCP / AGENTS.md** assets with zero Git pollution, enforcing **three-tier permission gates**, tracking **token usage & costs** (subscription vs. API), and enabling **remote mobile PWA approvals** through an Ubuntu 24.04 Oracle Cloud Relay (domain + Caddy auto-HTTPS).
+AgentDesk is a local-first, hybrid-cloud AI coding control center. It manages heterogeneous AI coding CLIs (`antigravity-cli`, `claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`, plus future ACP-compliant providers) through a unified **Daemon**, isolating parallel work via **Git Worktrees**, projecting unified **Skills / MCP / AGENTS.md** assets with zero Git pollution, enforcing **three-tier permission gates**, tracking **token usage & costs** (subscription vs. API), and enabling **remote mobile PWA approvals** through an Ubuntu 24.04 Oracle Cloud Relay (domain + Caddy auto-HTTPS).
 
 ## Monorepo Layout
-- `providers/*.yaml` — Declarative L1 ACP provider manifests (`claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`).
+- `providers/*.yaml` — Declarative L1 ACP provider manifests (`antigravity-cli`, `claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`).
 - `packages/shared` — Pure TypeScript types, Zod schemas, constants, and protocol envelopes (zero IO).
 - `packages/git-worktree` — Short-path Git Worktree manager, setup hooks, `.git/info/exclude` zero-pollution registration, unified diff & merge/cleanup.
 - `packages/config-compiler` — Single-source-of-truth asset library (`rules`, `skills`, `mcps`, `profiles`) and per-provider compiler (Windows Junctions + format translation).

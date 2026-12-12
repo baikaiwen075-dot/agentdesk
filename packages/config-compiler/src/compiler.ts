@@ -72,6 +72,11 @@ export function compileWorkspaceConfig(opts: CompileOptions): CompiledWorkspaceR
   }
   const servers = roleProfile.mcpServerIds.map((id) => resolveServer(asset(library.mcpServers, id, 'MCP'), opts.resolveSecret));
   switch (mcpFormat) {
+    case 'antigravity-json': {
+      const mcpServers = Object.fromEntries(servers.map(({ id, transport: _transport, ...config }) => [id, config]));
+      file('worktree', '.agents/mcp_config.json', json({ mcpServers }));
+      break;
+    }
     case 'claude-json':
     case 'gemini-json': {
       const claude = mcpFormat === 'claude-json';

@@ -167,7 +167,7 @@ describe('AgentDesk local daemon', () => {
     const store = new AgentDeskStore();
     try {
       const app = await createDaemonServer({ store, dataDir: root, nodeId: 'local-win' });
-      expect((await app.inject('/api/v1/providers')).json()).toHaveLength(5);
+      expect((await app.inject('/api/v1/providers')).json()).toHaveLength(6);
       await app.close();
       expect(store.getNode('local-win')?.status).toBe('offline');
     } finally { store.close(); }

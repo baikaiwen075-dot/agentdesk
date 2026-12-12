@@ -48,7 +48,9 @@ export const ProviderManifestSchema = z.object({
   configTargets: z.object({
     rulesFile: configPath,
     skillsDir: configPath,
-    mcpFormat: z.enum(['claude-json', 'codex-toml', 'gemini-json', 'dsh-cordis-yaml', 'muse-json']),
+    mcpFormat: z.enum([
+      'antigravity-json', 'claude-json', 'codex-toml', 'gemini-json', 'dsh-cordis-yaml', 'muse-json',
+    ]),
   }).strict(),
   defaults: z.object({
     billingMode: BillingModeSchema,

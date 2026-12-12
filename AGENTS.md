@@ -1,6 +1,6 @@
 # AGENTS.md — AgentDesk Engineering Contract
 
-This repository implements **AgentDesk**, a local-first + hybrid-cloud AI coding control center for orchestrating multiple CLI agents (`claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`, and future ACP providers) on **Windows (primary)** and **Ubuntu 24.04 LTS (cloud relay & optional worker)**.
+This repository implements **AgentDesk**, a local-first + hybrid-cloud AI coding control center for orchestrating multiple CLI agents (`antigravity-cli`, `claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`, and future ACP providers) on **Windows (primary)** and **Ubuntu 24.04 LTS (cloud relay & optional worker)**.
 
 Read `docs/ARCHITECTURE.md` before designing or editing any module.
 

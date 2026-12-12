@@ -46,6 +46,7 @@ Mobile PWA ── HTTPS / WSS ──► desk.example.com ──► Caddy ──�
 
 | Provider ID | L1 ACP executable | Rules file | MCP format |
 | --- | --- | --- | --- |
+| `antigravity-cli` | `agy acp` | `AGENTS.md` | `antigravity-json` |
 | `claude-code` | `claude-agent-acp` | `CLAUDE.md` | `claude-json` |
 | `codex` | `codex-acp` | `AGENTS.md` | `codex-toml` |
 | `gemini-cli` | `gemini --acp` | `GEMINI.md` | `gemini-json` |

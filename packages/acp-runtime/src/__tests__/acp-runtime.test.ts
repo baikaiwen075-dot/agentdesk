@@ -45,13 +45,15 @@ async function temporaryDir(run: (dir: string) => Promise<void>) {
 }
 
 describe('provider manifests and discovery', () => {
-  it('probes all five real provider commands even when CLIs are missing', async () => {
+  it('probes all six real provider commands even when CLIs are missing', async () => {
     const providers = await loadProviderManifests(providersDir);
-    for (const provider of providers.filter((p) => ['claude-code', 'gemini-cli'].includes(p.id))) {
+    for (const provider of providers.filter((p) => ['antigravity-cli', 'claude-code', 'gemini-cli'].includes(p.id))) {
       expect(provider.headless?.args).toEqual(expect.arrayContaining(['--output-format', 'stream-json']));
     }
     const results = await probeAllProviders(providers);
-    expect(Object.keys(results)).toEqual(['claude-code', 'codex', 'deepseek-harness', 'gemini-cli', 'muse-code']);
+    expect(Object.keys(results)).toEqual([
+      'antigravity-cli', 'claude-code', 'codex', 'deepseek-harness', 'gemini-cli', 'muse-code',
+    ]);
     for (const result of Object.values(results)) {
       expect(typeof result.available).toBe('boolean');
       if (result.available) expect(result.executablePath).toBeTruthy();

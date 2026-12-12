@@ -1,0 +1,20 @@
+id: antigravity-cli
+displayName: Antigravity CLI
+tier: L1
+acp:
+  transport: stdio
+  command: agy
+  args: [acp]
+headless:
+  command: agy
+  args: ['--output-format', stream-json, '-p']
+configTargets:
+  rulesFile: AGENTS.md
+  skillsDir: .agents/skills
+  mcpFormat: antigravity-json
+defaults:
+  billingMode: subscription
+  dataPolicy: private
+probe:
+  command: agy
+  args: ['--version']
