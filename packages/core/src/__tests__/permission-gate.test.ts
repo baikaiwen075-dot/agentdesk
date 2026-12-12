@@ -31,6 +31,23 @@ function decide(requestId: string, decision: 'allow' | 'deny'): PermissionDecisi
 }
 
 describe('PermissionGate', () => {
+  it('retains active approvals while evicting the oldest of 500 resolved decisions', async () => {
+    const gate = new PermissionGate();
+    const waiting = gate.requestPermission(request({ id: 'waiting' }), context);
+    for (let i = 0; i < 505; i++) {
+      await gate.requestPermission(request({ id: String(i), risk: 'high' }), context);
+    }
+    expect(gate.listPending()).toMatchObject([{ id: 'waiting' }]);
+    expect(gate.listHistory()).toHaveLength(501);
+    expect(gate.getRequest('4')).toBeUndefined();
+    expect(gate.getRequest('5')).toBeDefined();
+    expect(gate.resolveDecision(decide('waiting', 'allow'))).toBe(true);
+    await expect(waiting).resolves.toMatchObject({ decision: 'allow' });
+    expect(gate.listHistory()).toHaveLength(500);
+    expect(gate.getRequest('5')).toBeUndefined();
+    expect(gate.getRequest('waiting')).toBeDefined();
+  });
+
   it('auto-allows low-risk reads and scoped relative or absolute writes and audits the original request', async () => {
     const onApprovalRequested = vi.fn();
     const gate = new PermissionGate({ onApprovalRequested });

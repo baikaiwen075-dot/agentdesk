@@ -39,16 +39,25 @@ function isApiPath(path: string): boolean {
   } catch { return false; }
 }
 
+export const IdempotencyKeySchema = z.string().regex(/^[\x21-\x2b\x2d-\x7e]{1,200}$/);
+export function prefersAsync(value?: string | string[]): boolean {
+  const header = Array.isArray(value) ? value.join(',') : value;
+  return !!header?.split(',').some(item => item.trim().toLowerCase() === 'respond-async');
+}
+
 export const HttpProxyRequestSchema = z.object({
   method: z.enum(['GET', 'POST', 'PUT', 'DELETE']),
   path: z.string().refine(isApiPath, 'Invalid API path'),
   query: z.string().regex(/^[^\x00-\x20\x7f#]*$/).optional(),
   body: JsonValueSchema.optional(),
+  idempotencyKey: IdempotencyKeySchema.optional(),
+  respondAsync: z.boolean().optional(),
 }).strict();
 export type HttpProxyRequest = z.infer<typeof HttpProxyRequestSchema>;
 
 export const HttpProxyResponseSchema = z.object({
   status: z.number().int().min(200).max(599),
+  hasMore: z.boolean().optional(),
   body: JsonValueSchema.optional(),
   contentType: z.string().min(1).max(256).regex(/^[\x20-\x7e]+$/).optional(),
 }).strict();

@@ -39,8 +39,14 @@ export function extractUsage(value: unknown, cursor?: UsageCursor): TokenUsage |
     ...(contextSize !== undefined && { contextSize }),
     ...(usd !== undefined && { directCostUsd: Math.max(0, usd - previous) }),
   });
-  if (result.success && cursor && usd !== undefined) cursor.cumulativeUsd = Math.max(previous, usd);
-  return result.success ? result.data : undefined;
+  if (!result.success) return;
+  // Both live and JSONL consumers charge uncached input separately. Only Codex's
+  // cached_input_tokens is included in input_tokens. Claude's cache fields are additive.
+  if (u.cached_input_tokens !== undefined && u.input_tokens !== undefined) {
+    result.data.inputTokens = Math.max(0, result.data.inputTokens - (result.data.cacheReadTokens ?? 0));
+  }
+  if (cursor && usd !== undefined) cursor.cumulativeUsd = Math.max(previous, usd);
+  return result.data;
 }
 
 function contentText(value: unknown): string {

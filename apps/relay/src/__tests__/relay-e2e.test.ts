@@ -19,6 +19,7 @@ import { createRelayServer } from '../index.js';
 const wait = { timeout: 20_000, interval: 40 };
 const web = fileURLToPath(new URL('../../../web/', import.meta.url));
 const webDistDir = join(web, 'dist');
+const bash = process.platform === 'win32' ? join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git/bin/bash.exe') : '/bin/bash';
 const auth = (token: string) => ({ authorization: 'Bearer ' + token });
 const frame = (token: string, nodeId?: string) => JSON.stringify({ type: 'auth', version, token, nodeId });
 const cloudflare = {
@@ -37,6 +38,102 @@ async function rejected(url: string, first?: string) {
 }
 
 describe('AgentDesk mobile relay', () => {
+  it.runIf(existsSync(bash))('uses the retained relay.env listener for installer health checks without evaluating it', () => {
+    const installer = readFileSync(join(web, '../../deploy/ubuntu24/install-relay.sh'), 'utf8');
+    const parser = installer.match(/^relay_origin\(\) \{[\s\S]*?^\}/m)?.[0];
+    expect(parser).toBeDefined();
+    const run = (args: string[], input: string) => execFileSync(bash, args, {
+      input, encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, ...UTF8_PROCESS_ENV },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+    run(['-n'], installer);
+    // Run only the parser, substituting stdin for the privileged configuration file.
+    const origin = (input: string) => run(['-c', 'sudo() { "$@"; }\n' + parser + '\nrelay_origin -'], input);
+    expect(origin('RELAY_DAEMON_TOKEN_HASH=hidden\n')).toBe('http://127.0.0.1:4790');
+    expect(origin('RELAY_HOST=0.0.0.0\nRELAY_PORT=5500\n')).toBe('http://127.0.0.1:5500');
+    expect(origin('RELAY_HOST=::\n')).toBe('http://[::1]:4790');
+    expect(origin('RELAY_PORT=4790\nRELAY_HOST="192.168.2.1"\r\n RELAY_PORT = \'5151\'\n')).toBe('http://192.168.2.1:5151');
+    expect(origin('RELAY_HOST=fd00::2\n')).toBe('http://[fd00::2]:4790');
+    expect(() => origin('RELAY_PORT=$(echo 4999)\n')).toThrow();
+  });
+
+  it('keeps one tunnel through oversized UTF-8 events, HTTP 413 and concurrent asynchronous retries', async () => {
+    const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'], rpcTimeoutMs: 1500 });
+    const url = (await relay.start()).replace('http:', 'ws:');
+    let upgrades = 0;
+    relay.server.on('upgrade', req => { if (req.url === '/ws/daemon') upgrades++; });
+    let resume!: () => void;
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    const huge = '测'.repeat(1_500_000);
+    const daemon = await createDaemonServer({
+      dataDir: temporaryDirectory(), providers: [mock], relay: { url, token: 'daemon', reconnectMinMs: 30_000 },
+      adapterFactory: manifest => {
+        let taskId: string;
+        return {
+          manifest, probe: async () => ({ available: true }),
+          startSession: async input => { taskId = input.taskId; return 'large-session'; },
+          async *prompt(sessionId) {
+            const identity = { taskId, sessionId, timestamp: new Date().toISOString() };
+            yield { ...identity, kind: 'message', channel: 'thought', text: huge };
+            await paused;
+            yield { ...identity, kind: 'message', text: JSON.stringify({
+              subtasks: [{ id: 'one', title: 'one', prompt: 'hello', writeScope: [] }],
+            }) };
+          },
+          decidePermission: async () => undefined, cancel: async () => resume(), closeSession: async () => undefined,
+        };
+      },
+    });
+    const headers = auth('mobile');
+    const get = (path: string) => relay.inject({ url: '/api/v1' + path, headers });
+    const socket = new WebSocket(url + '/ws', { headers });
+    const messages: Push[] = [];
+    socket.on('message', raw => messages.push(parseFrame(raw.toString('utf8'))));
+    try {
+      await vi.waitUntil(() => messages.some(m => m.type === 'node_heartbeat'), wait);
+      const project = daemon.store.createProject({ name: 'test', repoPath: process.cwd() });
+      const post = (objective = 'plan') => relay.inject({
+        method: 'POST', url: '/api/v1/plans/generate',
+        headers: { ...headers, prefer: 'respond-async', 'x-idempotency-key': 'same-plan' },
+        payload: { projectId: project.id, plannerProviderId: mock.id, objective },
+      });
+      const [first, second] = await Promise.all([post(), post()]);
+      expect(first.statusCode).toBe(202);
+      expect(first.json()).toMatchObject({ status: 'running' });
+      expect(second.json()).toEqual(first.json());
+      expect((await post('different')).statusCode).toBe(409);
+      const poll = () => get('/operations/' + first.json().operationId);
+      expect((await poll()).json().status).toBe('running');
+      const event = await vi.waitUntil(() => messages.find(m => m.type === 'event_push'), wait);
+      const task = daemon.store.listTasks()[0]!;
+      const stored = daemon.store.listTaskEvents(task.id)[0]!;
+      expect(event).toMatchObject({ seq: stored.seq, truncated: true, event: {
+        taskId: task.id, sessionId: 'large-session', kind: 'diagnostic', message: expect.stringMatching(/truncated/i),
+      } });
+      expect(stored.event).toMatchObject({ text: huge });
+      const events = '/tasks/' + task.id + '/events';
+      const oversized = await get(events);
+      expect(oversized.statusCode).toBe(413);
+      expect(oversized.json()).toMatchObject({ error: 'PAYLOAD_TOO_LARGE', message: expect.stringContaining('pagination') });
+      expect((await get('/health')).statusCode).toBe(200);
+      resume();
+      await vi.waitUntil(() => messages.some(m => m.type === 'operation_updated' && m.operation.status === 'completed'), wait);
+      expect((await poll()).json()).toMatchObject({ status: 'completed', result: { objective: 'plan' } });
+      expect((await post()).json()).toEqual(first.json());
+      const recent = await get(events + '?limit=1');
+      expect(recent.statusCode).toBe(200);
+      expect(recent.headers['x-has-more']).toBe('true');
+      expect(daemon.store.listPlans()).toHaveLength(1);
+      expect(daemon.store.listTasks()).toHaveLength(1);
+      expect(upgrades).toBe(1);
+    } finally {
+      resume();
+      socket.terminate();
+      await daemon.close();
+      await relay.close();
+    }
+  }, 30_000);
+
   it.each([true, false])('sends Access headers only when configured, including on reconnect (enabled=%s)', async enabled => {
     const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'] });
     const url = (await relay.start()).replace('http:', 'ws:');

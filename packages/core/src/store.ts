@@ -64,6 +64,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS tasks_by_plan ON tasks(plan_id);
   CREATE INDEX IF NOT EXISTS sessions_by_task ON sessions(task_id);
   CREATE INDEX IF NOT EXISTS approvals_by_task ON approvals(task_id);
+  CREATE INDEX IF NOT EXISTS pending_approvals ON approvals(task_id) WHERE decision_json IS NULL;
   CREATE INDEX IF NOT EXISTS usage_by_task ON usage_records(task_id);
   CREATE INDEX IF NOT EXISTS usage_by_project ON usage_records(project_id);
 `;
@@ -313,9 +314,10 @@ export class AgentDeskStore {
   getApproval(id: string) {
     return this.one(approvalSchema, 'SELECT request_json,decision_json,decided_via,created_at,decided_at FROM approvals WHERE id=?', id);
   }
-  listApprovals(taskId?: string) {
+  listApprovals(taskId?: string, status?: 'pending') {
     return this.many(approvalSchema, `SELECT request_json,decision_json,decided_via,created_at,decided_at
-      FROM approvals WHERE (? IS NULL OR task_id=?) ORDER BY rowid`, taskId ?? null, taskId ?? null);
+      FROM approvals WHERE ${status === 'pending' ? 'decision_json IS NULL AND' : ''}
+      (? IS NULL OR task_id=?) ORDER BY rowid`, taskId ?? null, taskId ?? null);
   }
 
   denyPendingApprovals(taskId: string | undefined, decidedBy: string, reason: string, time = now()) {
@@ -398,8 +400,12 @@ export class AgentDeskStore {
     event.kind, event.timestamp, JSON.stringify(event));
     return { seq: Number(lastInsertRowid), event };
   }
-  listTaskEvents(taskId: string, afterSeq = 0, limit = -1): StoredTaskEvent[] {
-    return this.many(z.object({ seq: z.number(), event: AgentEventSchema }),
-      'SELECT seq,event_json FROM task_events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?', taskId, afterSeq, limit);
+  listTaskEvents(taskId: string, afterSeq?: number, limit = 200, beforeSeq?: number): StoredTaskEvent[] {
+    // Start at the newest page unless advancing a cursor. Both bounds are exclusive.
+    const latest = afterSeq === undefined;
+    const rows = this.many(z.object({ seq: z.number(), event: AgentEventSchema }),
+      `SELECT seq,event_json FROM task_events WHERE task_id=? AND seq>? AND seq<?
+        ORDER BY seq ${latest ? 'DESC' : 'ASC'} LIMIT ?`, taskId, afterSeq ?? 0, beforeSeq ?? Number.MAX_SAFE_INTEGER, limit);
+    return latest ? rows.reverse() : rows;
   }
 }

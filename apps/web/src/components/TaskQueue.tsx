@@ -3,10 +3,11 @@ import { ChevronRight, Inbox, Layers3, ListFilter, Search } from 'lucide-react';
 import type { Task } from '../lib/api';
 import { useDesk } from '../lib/desk';
 import { groupTasks } from '../lib/state';
-import { Empty, Status } from './ui';
+import { Empty, Notice, Status } from './ui';
 
 export function TaskQueue({ review = false, open }: { review?: boolean; open?: () => void }) {
-  const { tasks, task, dispatch, state, loading, syncError } = useDesk();
+  const { tasks, task, dispatch, state, loading, errors, refresh } = useDesk();
+  const syncError = errors.tasks;
   const [query, search] = useState('');
   const [filtering, filter] = useState(false);
   const items = review ? tasks.filter(t => t.status === 'reviewing') : tasks;
@@ -33,6 +34,7 @@ export function TaskQueue({ review = false, open }: { review?: boolean; open?: (
     {filtering && <div className="row px-3 pt-3"><Search/><input autoFocus placeholder="标题、Provider 或 ID" value={query}
       onChange={e => search(e.target.value)}/></div>}
     <div className="scroll grow">
+      <Notice error={syncError} retry={refresh}/>
       {!filtered.length ? <Empty icon={Inbox} title={loading ? '同步任务中…' : syncError ? '无法同步任务' :
         query ? '没有匹配的任务' : review ? '暂无待审阅任务' : '队列为空'}>
         <span>{query ? '请更换关键词' : review ? '有改动的任务会在此等待审阅' :

@@ -46,6 +46,7 @@ function Workspace({ mobile, token, save }: { mobile: boolean; token: string; sa
     <div className="app">
       {!mobile && <Header {...{ register, settings, preview }} toggle={() => setPreview(!preview)}/>}
       <Notice error={syncError || wsError} retry={reconnect}/>
+      <Notice error={[desk.errors.projects, desk.errors.providers, desk.errors.nodes].filter(Boolean).join(' · ')} retry={desk.refresh}/>
       {mobile || preview ? <div className={!mobile ? 'preview' : 'mobile-frame'}>
         <MobileShell {...{ register, settings }}/>
       </div> : <>

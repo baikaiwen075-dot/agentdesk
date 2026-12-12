@@ -27,6 +27,44 @@ function setup() {
 }
 
 describe('AgentDeskOrchestrator', () => {
+  it('publishes committed planning and queued tasks before execution, with SQLite sequences on all events', async () => {
+    const { engine, store, projectId } = setup();
+    const created: string[] = [];
+    const seqs: number[] = [];
+    engine.subscribe(frame => {
+      if (frame.type === 'task_updated' && ['planning', 'queued'].includes(frame.task.status)) {
+        created.push(store.requireTask(frame.task.id).status + '/' + frame.task.title);
+      }
+      if (frame.type === 'event_push') seqs.push(frame.seq!);
+    });
+    await engine.generatePlanWithPlanner({ projectId, objective: 'test', plannerProviderId: mock.id });
+    const planner = store.listTasks()[0]!;
+    const history = store.listTaskEvents(planner.id);
+    expect(history.some(row => row.event.kind === 'usage')).toBe(true);
+    expect(seqs).toEqual(history.map(row => row.seq));
+    const plan = engine.createPlan({ projectId, objective: 'batch', subtasks: [subtask('a'), subtask('b', [], ['a'])] });
+    await engine.dispatchPlan(plan.id);
+    await engine.dispatchSingleTask({ projectId, providerId: mock.id, title: 'single', prompt: 'no changes' });
+    expect(created).toEqual(['planning/Plan: test', 'queued/a', 'queued/b', 'queued/single']);
+  }, 30_000);
+
+  it('retains an actionable startup cause without logging provider secrets', async () => {
+    const store = new AgentDeskStore();
+    const { id: projectId } = store.createProject({ name: 'test', repoPath: process.cwd() });
+    const engine = new AgentDeskOrchestrator({ store, providers: [mock], adapterFactory: (_, options) => {
+      const adapter = new UniversalAcpAdapter(options);
+      vi.spyOn(adapter, 'startSession').mockRejectedValue(new Error('spawn ENOENT token=secret-value Bearer hidden'));
+      return adapter;
+    } });
+    try {
+      await expect(engine.generatePlanWithPlanner({ projectId, objective: 'test', plannerProviderId: mock.id }))
+        .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: expect.stringMatching(/Executable not found/) });
+      const logs = JSON.stringify(store.listTaskEvents(store.listTasks()[0]!.id));
+      expect(logs).toContain('ENOENT');
+      expect(logs).not.toMatch(/secret-value|hidden/);
+    } finally { await engine.close(); store.close(); }
+  });
+
   it('claims a draft once across two connections even if both dispatchers read the draft', async () => {
     const { root, repoPath, worktreeRoot } = gitFixture();
     const db = join(root, 'dispatch.db');

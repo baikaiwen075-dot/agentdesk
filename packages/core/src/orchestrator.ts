@@ -73,6 +73,8 @@ export class AgentDeskOrchestrator {
 
   subscribe(listener: Parameters<AgentSessions['subscribe']>[0]) { return this.sessions.subscribe(listener); }
   get permissionGate() { return this.sessions.gate; }
+  canPromptTask(taskId: string) { return this.sessions.canPrompt(taskId); }
+  taskView(task: StoredTask) { return this.sessions.taskView(task); }
 
   private provider(project: Project, id: string) {
     const provider = this.options.providers.find((item) => item.id === id);
@@ -143,6 +145,7 @@ export class AgentDeskOrchestrator {
     const task = this.store.createTask({
       projectId, title: 'Plan: ' + objective, prompt: objective, providerId: provider.id, status: 'planning', nodeId: this.nodeId,
     });
+    this.sessions.publishTask(task);
     return this.start(task, async (signal) => {
       try {
         const prompt = plannerPrompt(objective, this.options.providers.map((item) => item.id));
@@ -164,6 +167,7 @@ export class AgentDeskOrchestrator {
     const project = this.store.requireProject(data.projectId);
     const assignment = this.assignment(project, data.providerId, data.roleProfileId);
     const task = this.store.createTask({ ...data, nodeId: this.nodeId });
+    this.sessions.publishTask(task);
     this.launch(task, project, assignment, []);
     return task;
   }
@@ -195,6 +199,7 @@ export class AgentDeskOrchestrator {
     });
 
     tasks.forEach((task, i) => this.assignments.set(task.id, assignments[i]!));
+    for (const task of tasks) this.sessions.publishTask(task);
     this.schedulePlan(planId);
     return tasks;
   }
@@ -428,6 +433,8 @@ export class AgentDeskOrchestrator {
         } catch (error) {
           this.sessions.diagnostic(taskId, 'Merge succeeded but cleanup failed: ' + errorMessage(error), 'error');
           throw error;
+        } finally {
+          this.sessions.publishTask(updated);
         }
       }
       return { task: updated, commit };

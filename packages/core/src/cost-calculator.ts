@@ -95,42 +95,53 @@ function delta(current: TokenUsage, last: TokenUsage): TokenUsage {
   };
 }
 
-function codexUsage(input: unknown) {
-  const usage = extractUsage(input);
-  // Codex reports cached_input_tokens as a subset of input_tokens.
-  if (usage && fields(input).cached_input_tokens !== undefined) {
-    usage.inputTokens = Math.max(0, usage.inputTokens - (usage.cacheReadTokens ?? 0));
-  }
-  return usage;
+interface ScanState {
+  records: LocalUsageRecord[];
+  messages: Map<string, number>;
+  totals: Map<string, TokenUsage>;
+  models: Map<string, string>;
 }
 
-async function scanFile(path: string, providerId: LocalUsageRecord['providerId'], records: LocalUsageRecord[]) {
+async function scanFile(path: string, providerId: LocalUsageRecord['providerId'], state: ScanState) {
+  const { records, messages, totals, models } = state;
   let sessionId = basename(path, '.jsonl');
-  let model: string | undefined;
-  let cumulative: TokenUsage | undefined;
-  const messages = new Map<string, number>();
   for await (const line of lines(path)) {
     let row: Record<string, unknown>;
     try { row = fields(JSON.parse(line)); } catch { continue; }
     const payload = fields(row.payload);
     const message = fields(row.message);
-    sessionId = text(row.sessionId ?? row.session_id) ?? (row.type === 'session_meta' ? text(payload.id) : undefined) ?? sessionId;
-    model = text(message.model ?? row.model ?? payload.model) ?? model;
+    sessionId = text(row.sessionId ?? row.session_id ?? payload.sessionId ?? payload.session_id)
+      ?? (row.type === 'session_meta' ? text(payload.id) : undefined) ?? sessionId;
+    const session = JSON.stringify([providerId, sessionId]);
+    const model = text(message.model ?? row.model ?? payload.model) ?? models.get(session);
+    if (model) models.set(session, model);
     const recordedAt = text(row.timestamp);
     let usage: TokenUsage | undefined;
     let key: string | undefined;
     if (providerId === 'claude-code') {
       usage = extractUsage(message.usage ?? row.usage);
-      key = text(message.id);
+      const id = text(message.id ?? row.messageId ?? row.message_id)
+        ?? text(row.requestId ?? row.request_id ?? message.requestId ?? message.request_id);
+      if (id) key = JSON.stringify([providerId, sessionId, id]);
     } else {
       const info = fields(payload.info ?? row.info);
-      const total = codexUsage(info.total_token_usage);
+      const total = extractUsage(info.total_token_usage);
       if (total) {
-        usage = cumulative ? delta(total, cumulative) : total;
-        cumulative = total;
+        // Rotated files can replay older counters. Never move a watermark backwards.
+        const previous = totals.get(sessionId);
+        const last = previous ?? zero();
+        usage = previous ? delta(total, previous) : total;
+        totals.set(sessionId, {
+          inputTokens: Math.max(last.inputTokens, total.inputTokens),
+          outputTokens: Math.max(last.outputTokens, total.outputTokens),
+          cacheReadTokens: Math.max(last.cacheReadTokens ?? 0, total.cacheReadTokens ?? 0),
+          cacheWriteTokens: Math.max(last.cacheWriteTokens ?? 0, total.cacheWriteTokens ?? 0),
+        });
         if (!Object.values(usage).some(Boolean)) continue;
       } else {
-        usage = codexUsage(info.last_token_usage ?? payload.usage ?? row.usage);
+        usage = extractUsage(info.last_token_usage ?? payload.usage ?? row.usage);
+        const id = text(row.requestId ?? row.request_id ?? payload.request_id) ?? recordedAt;
+        if (id) key = JSON.stringify([providerId, sessionId, id]);
       }
     }
     if (!usage) continue;
@@ -144,6 +155,7 @@ async function scanFile(path: string, providerId: LocalUsageRecord['providerId']
 
 export async function scanLocalUsageLogs(opts: { claudeDir?: string; codexDir?: string }): Promise<LocalUsageRecord[]> {
   const records: LocalUsageRecord[] = [];
+  const state: ScanState = { records, messages: new Map(), totals: new Map(), models: new Map() };
   async function visit(dir: string, provider: LocalUsageRecord['providerId']) {
     try {
       if (!(await lstat(dir)).isDirectory()) return;
@@ -153,7 +165,7 @@ export async function scanLocalUsageLogs(opts: { claudeDir?: string; codexDir?: 
         if (entry.isDirectory()) await visit(path, provider);
         if (entry.isFile() && /\.jsonl$/i.test(entry.name)) {
           // Session logs may be rotated or become inaccessible while being read.
-          await scanFile(path, provider, records).catch(() => undefined);
+          await scanFile(path, provider, state).catch(() => undefined);
         }
       }
     } catch { /* Missing or inaccessible log directory. Never follow directory links. */ }

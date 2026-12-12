@@ -99,7 +99,8 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
   const { run, busy, error } = useAction();
   const [terminal, setTerminal] = useState<Terminal>();
   const [prompt, setPrompt] = useState('');
-  const canPrompt = task.status === 'running' || task.status === 'awaiting_approval';
+  const { canPrompt, canOpenTerminal } = task;
+  const promptHint = canPrompt ? '追加指令…  Ctrl + Enter 发送' : '当前没有可追加指令的执行会话';
   function send() {
     if (!canPrompt || !prompt.trim()) return;
     void run(async () => {
@@ -115,7 +116,8 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
         {task.branchName && <><GitBranch/><code className="truncate">{task.branchName}</code></>}
       </div>
       {review && <div className="row flex-wrap actions">
-        <button disabled={!task.worktreePath || busy} onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
+        <button disabled={!canOpenTerminal || busy} title={canOpenTerminal ? '查看终端命令' : '工作树尚未创建或已清理'}
+          onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
           <TerminalSquare/>终端命令</button>
         <button disabled={task.status !== 'reviewing' || busy} onClick={review}><FileSearch/>交叉审阅</button>
         {active(task) && <button className="danger ml-auto" disabled={busy} onClick={() => {
@@ -133,10 +135,10 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
     {tab === '进度流' ? <Timeline task={task}/> : tab === '实时 Diff' ? <DiffViewer task={task}/> : <Contract task={task}/>}
     {review && <div className="composer">
       <textarea rows={2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
-        placeholder={canPrompt ? '追加指令…  Ctrl + Enter 发送' : '运行中的任务可追加指令'} onKeyDown={e => {
+        title={promptHint} placeholder={promptHint} onKeyDown={e => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
         }}/>
-      <button aria-label="发送追加指令" disabled={!canPrompt || busy || !prompt.trim()} className="primary" onClick={send}>
+      <button aria-label="发送追加指令" title={promptHint} disabled={!canPrompt || busy || !prompt.trim()} className="primary" onClick={send}>
         {busy ? <Braces/> : <ArrowUp/>}
       </button>
     </div>}

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { HeadlessJsonAdapter, UniversalAcpAdapter, type AdapterOptions } from '@agentdesk/acp-runtime';
 import {
@@ -13,7 +14,7 @@ import type { AgentDeskStore, DecisionChannel, StoredTask } from './store.js';
 export type AdapterFactory = (provider: ProviderManifest, options: AdapterOptions) => AgentAdapter;
 export type OrchestrationMessage =
   | { type: 'task_updated'; task: StoredTask }
-  | { type: 'event_push'; event: AgentEvent }
+  | { type: 'event_push'; event: AgentEvent; seq?: number }
   | { type: 'approval_request'; request: PermissionRequest }
   | { type: 'approval_decision'; decision: PermissionDecision };
 
@@ -43,6 +44,23 @@ interface Turn {
 
 type Listener = (message: OrchestrationMessage & { version: typeof PROTOCOL_VERSION }) => void;
 const now = () => new Date().toISOString();
+
+// Provider errors may include argv, credentials or entire JSON payloads. Only
+// expose recognized causes, never an arbitrary line from a child process.
+function startupReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  const code = error instanceof Error && 'code' in error ? error.code : undefined;
+  if (code === 'ENOENT' || /ENOENT|executable not found/i.test(message)) return 'Executable not found (ENOENT). Check PATH';
+  if (code === 'EACCES' || code === 'EPERM' || /EACCES|EPERM|permission denied/i.test(message)) return 'Permission denied. Check executable access';
+  if (/protocolVersion|protocol (?:version|mismatch)/i.test(message)) return 'Missing or incompatible ACP protocolVersion. Expected v1';
+  if (/shim|executable name|native agent executable/i.test(message)) return 'Invalid executable or unsupported Node shim';
+  if (/timed out|timeout/i.test(message)) return 'ACP handshake timed out';
+  if (error instanceof SyntaxError || /JSON|invalid ACP response|missing ACP sessionId/i.test(message)) return 'Invalid JSON or ACP handshake response';
+  if (/exited/i.test(message)) return 'Provider exited during the ACP handshake';
+  if (/unauthorized|authentication|api key|login/i.test(message)) return 'Check provider authentication';
+  if (/headless command/i.test(message)) return 'No headless command configured';
+  return 'Check provider command and ACP configuration';
+}
 
 export class AgentSessions {
   private readonly listeners = new Set<Listener>();
@@ -75,16 +93,26 @@ export class AgentSessions {
     }
   }
 
+  canPrompt(taskId: string) { return this.sessions.get(taskId)?.queue !== undefined; }
+
+  taskView(task: StoredTask) {
+    return { ...task, canPrompt: this.canPrompt(task.id), canOpenTerminal: !!task.worktreePath && existsSync(task.worktreePath) };
+  }
+
+  publishTask(task: StoredTask) {
+    this.emit({ type: 'task_updated', task: this.taskView(task) });
+  }
+
   update(id: string, patch: Parameters<AgentDeskStore['updateTask']>[1]) {
     const task = this.store.updateTask(id, patch);
-    this.emit({ type: 'task_updated', task });
+    this.publishTask(task);
     if (patch.status && task.planId) this.onPlanChange?.(task.planId);
     return task;
   }
 
   private push(event: AgentEvent) {
     const stored = this.store.appendEvent(event);
-    this.emit({ type: 'event_push', event: stored.event });
+    this.emit({ type: 'event_push', ...stored });
   }
 
   private recordUsage(turn: Turn, event: Extract<AgentEvent, { kind: 'usage' }>, adapter: AgentAdapter, direct: boolean) {
@@ -101,7 +129,7 @@ export class AgentSessions {
       });
       return stored;
     });
-    this.emit({ type: 'event_push', event: stored.event });
+    this.emit({ type: 'event_push', ...stored });
     return estimatedCostUsd;
   }
 
@@ -206,15 +234,16 @@ export class AgentSessions {
       timeoutMs: this.options.timeoutMs, idleTimeoutMs: this.options.idleTimeoutMs, extraArgs: config.extraArgs,
       onProviderSessionId: (value) => { providerSessionId = value; },
     };
-    const adapter = this.options.adapterFactory?.(provider, options)
-      ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
+    let adapter: AgentAdapter;
     try {
+      adapter = this.options.adapterFactory?.(provider, options)
+        ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
       id = await adapter.startSession({
         taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],
       });
     } catch (error) {
-      if (error instanceof AgentDeskError) throw error;
-      throw new ProviderUnavailableError(provider.id, 'Could not start provider ' + provider.id);
+      if (error instanceof AgentDeskError && error.code === 'PRIVACY_POLICY_VIOLATION') throw error;
+      throw new ProviderUnavailableError(provider.id, 'Could not start provider ' + provider.id + '. ' + startupReason(error));
     }
 
     const queue = [config.promptPrefix ? config.promptPrefix + '\n' + turn.prompt : turn.prompt];
@@ -225,6 +254,7 @@ export class AgentSessions {
     try {
       this.store.createSession({ id, taskId, providerId: provider.id, providerSessionId, nodeId: task.nodeId, worktreePath: worktree.path });
       saved = true;
+      if (session.queue) this.publishTask(this.store.requireTask(taskId));
       let response = '';
       let cost = this.store.listUsageRecords({ taskId }).reduce((sum, r) =>
         sum + (r.billingMode === 'api' ? r.estimatedCostUsd ?? 0 : 0), 0);
@@ -270,6 +300,7 @@ export class AgentSessions {
       return response.trim();
     } finally {
       this.sessions.delete(taskId);
+      if (session.queue && saved) this.publishTask(this.store.requireTask(taskId));
       this.gate.cancelTaskPending(taskId);
       try {
         if (signal.aborted || exitCode !== 0) await adapter.cancel(id);

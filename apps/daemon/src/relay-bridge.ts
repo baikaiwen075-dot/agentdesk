@@ -65,6 +65,38 @@ export function relayConfig(options: RelayBridgeOptions) {
 
 type Rpc = Extract<RelayMessage, { type: 'rpc_request' }>;
 
+// Keep outbound messages compatible with 4 MiB peers even when the local
+// transport accepts larger frames. Measure the entire UTF-8 envelope.
+const frameBudget = Math.min(MAX_RELAY_FRAME_BYTES, 4 * 1024 * 1024) - 1024;
+const tooLarge = {
+  status: 413, contentType: 'application/json',
+  body: { error: 'PAYLOAD_TOO_LARGE', message: 'Relay response too large. Use pagination, a smaller limit or a narrower diff.' },
+};
+
+function compact(frame: RelayMessage): RelayMessage | undefined {
+  switch (frame.type) {
+    case 'rpc_response': return { ...frame, response: { result: tooLarge } };
+    case 'task_updated': {
+      const { id, projectId, status, createdAt, updatedAt, nodeId, title, canPrompt, canOpenTerminal } = frame.task;
+      return { ...frame, task: {
+        id, projectId, status, createdAt, updatedAt, nodeId, canPrompt, canOpenTerminal,
+        title: title.trim().slice(0, 256), prompt: '[Truncated by relay]', dependsOnTaskIds: [], writeScope: [],
+      } };
+    }
+    case 'approval_decision': return { ...frame, decision: { ...frame.decision, reason: 'Truncated by relay' } };
+    case 'approval_request':
+    case 'event_push': {
+      // Never offer approval of a partially visible command.
+      const { taskId, sessionId, timestamp } = frame.type === 'event_push' ? frame.event : frame.request;
+      return {
+        type: 'event_push', version, truncated: true, seq: frame.type === 'event_push' ? frame.seq : undefined,
+        event: { kind: 'diagnostic', taskId, sessionId, timestamp, level: 'warning',
+          message: 'Truncated by relay. Inspect the full event on the local daemon.' },
+      };
+    }
+  }
+}
+
 export class RelayBridge {
   private socket?: WebSocket;
   private reconnect?: NodeJS.Timeout;
@@ -137,11 +169,17 @@ export class RelayBridge {
     });
   }
 
-  private send(frame: RelayMessage) {
+  send(frame: RelayMessage) {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    const data = encodeRelayMessage(frame);
-    if (socket.bufferedAmount > MAX_RELAY_FRAME_BYTES || Buffer.byteLength(data) > MAX_RELAY_FRAME_BYTES) {
+    let data = encodeRelayMessage(frame);
+    if (Buffer.byteLength(data, 'utf8') > frameBudget) {
+      const fallback = compact(frame);
+      if (!fallback) return;
+      data = encodeRelayMessage(fallback);
+      if (Buffer.byteLength(data, 'utf8') > frameBudget) return;
+    }
+    if (socket.bufferedAmount > MAX_RELAY_FRAME_BYTES) {
       socket.terminate();
       return;
     }
@@ -158,21 +196,22 @@ export class RelayBridge {
       if (method !== 'http_proxy' || !parsed.success) {
         return respond({ error: { code: -32602, message: 'Invalid HTTP proxy request' } });
       }
-      const { method: verb, path, query, body } = parsed.data;
+      const { method: verb, path, query, body, idempotencyKey, respondAsync } = parsed.data;
       const result = await this.app.inject({
         method: verb, url: path + (query ? '?' + query.replace(/^\?/, '') : ''),
         headers: {
           host: '127.0.0.1', ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(idempotencyKey && { 'idempotency-key': idempotencyKey }),
+          ...(respondAsync && { prefer: 'respond-async' }),
           ...(this.localToken && { authorization: 'Bearer ' + this.localToken }),
         },
         ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
       });
-      if (result.rawPayload.length > MAX_RELAY_FRAME_BYTES - 1024) {
-        return respond({ error: { code: -32001, message: 'Response too large' } });
-      }
+      if (result.rawPayload.length > frameBudget) return respond({ result: tooLarge });
       const contentType = result.headers['content-type'];
       const response = HttpProxyResponseSchema.parse({
         status: result.statusCode,
+        ...(result.headers['x-has-more'] !== undefined && { hasMore: result.headers['x-has-more'] === 'true' }),
         ...(typeof contentType === 'string' ? { contentType } : {}),
         ...(result.body ? { body: JSON.parse(result.body) } : {}),
       });

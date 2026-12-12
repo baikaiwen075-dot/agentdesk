@@ -59,6 +59,122 @@ describe('Cloudflare Access relay configuration', () => {
 });
 
 describe('AgentDesk local daemon', () => {
+  it('bounds the idempotency cache by recency and expiry without changing deliberate repeat submissions', async () => {
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
+    const { id: projectId } = app.store.createProject({ name: 'test', repoPath: process.cwd() });
+    const create = async (key: string) => {
+      const res = await app.inject({ method: 'POST', url: '/api/v1/plans', headers: { 'idempotency-key': key },
+        payload: { projectId, objective: 'test', subtasks: [subtask('a')] } });
+      expect(res.statusCode).toBe(201);
+      return res.json<{ id: string }>().id;
+    };
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const first = await create('first');
+      const oldest = await create('oldest');
+      for (let i = 0; i < 254; i++) await create('key-' + i);
+      expect(await create('first')).toBe(first);
+      await create('new');
+      expect(await create('first')).toBe(first);
+      expect(await create('oldest')).not.toBe(oldest);
+      clock.mockReturnValue(Date.now() + 31 * 60_000);
+      expect(await create('first')).not.toBe(first);
+    } finally { clock.mockRestore(); await app.close(); }
+  }, 15_000);
+
+  it('drains an accepted merge before closing its SQLite database', async () => {
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
+    const { id: projectId } = app.store.createProject({ name: 'test', repoPath: process.cwd() });
+    const task = app.store.createTask({ projectId, title: 'ready', prompt: 'test', status: 'reviewing' });
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const committed = vi.fn();
+    vi.spyOn(app.orchestrator, 'mergeTask').mockImplementation(async id => {
+      await pause;
+      const updated = app.store.updateTask(id, { status: 'completed' });
+      committed();
+      return { task: updated, commit: 'commit' };
+    });
+    const accepted = await app.inject({ method: 'POST', url: '/api/v1/tasks/' + task.id + '/merge?async=1',
+      payload: { strategy: 'merge' } });
+    const closing = app.close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    await closing;
+    expect(accepted.statusCode).toBe(202);
+    expect(committed).toHaveBeenCalledOnce();
+  });
+
+  it('shares in-flight and completed results, rejects conflicts and polls async successes and failures', async () => {
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
+    const project = app.store.createProject({ name: 'test', repoPath: process.cwd() });
+    const input = { projectId: project.id, objective: 'plan', plannerProviderId: mock.id };
+    const post = (url: string, payload: object, key: string, alias = false) => app.inject({
+      method: 'POST', url: '/api/v1' + url, payload, headers: { [alias ? 'x-idempotency-key' : 'idempotency-key']: key },
+    });
+    try {
+      const generate = vi.spyOn(app.orchestrator, 'generatePlanWithPlanner');
+      const path = '/plans/generate';
+      const [a, b] = await Promise.all([post(path, input, 'one'), post(path, input, 'one', true)]);
+      expect(a.statusCode).toBe(201);
+      expect(b.json()).toEqual(a.json());
+      expect((await post(path, { plannerProviderId: mock.id, projectId: project.id, objective: 'plan' }, 'one')).json()).toEqual(a.json());
+      expect((await post(path, { ...input, objective: 'different' }, 'one')).statusCode).toBe(409);
+      expect(generate).toHaveBeenCalledTimes(1);
+      const accepted = await post(path + '?async=1', input, 'two');
+      expect(accepted.statusCode).toBe(202);
+      expect(accepted.json()).toMatchObject({ status: 'running' });
+      const poll = async (id: string, status: string) => vi.waitFor(async () => {
+        const result = await app.inject('/api/v1/operations/' + id);
+        expect(result.statusCode).toBe(200);
+        expect(result.json().status).toBe(status);
+        return result.json();
+      }, timeout);
+      const completed = await poll(accepted.json().operationId, 'completed');
+      expect(completed.result).toMatchObject({ objective: 'plan' });
+      expect((await post(path + '?async=1', input, 'two')).json()).toEqual(accepted.json());
+      expect(app.store.listPlans()).toHaveLength(2);
+      for (const [route, payload] of [['cross-review', { reviewerProviderId: reviewer.id }], ['merge', { strategy: 'merge' }]] as const) {
+        const url = '/tasks/missing/' + route + '?async=1';
+        const response = await post(url, payload, route);
+        expect(response.statusCode).toBe(202);
+        const result = await poll(response.json().operationId, 'failed');
+        expect(result).toMatchObject({ taskId: 'missing', error: { code: 'NOT_FOUND' } });
+        expect((await post(url, payload, route)).json()).toEqual(response.json());
+      }
+      expect((await app.inject('/api/v1/operations/missing')).statusCode).toBe(404);
+    } finally { await app.close(); }
+  }, 30_000);
+
+  it('paginates recent history in ascending order and computes live flags independently of task status', async () => {
+    const dataDir = temporaryDirectory();
+    const app = await createDaemonServer({ dataDir, providers });
+    try {
+      const { store } = app;
+      const { id: projectId } = store.createProject({ name: 'test', repoPath: dataDir });
+      const task = store.createTask({ projectId, title: 'setup', prompt: 'p', status: 'running', worktreePath: dataDir });
+      const path = '/api/v1/tasks/' + task.id;
+      expect((await app.inject(path)).json()).toMatchObject({ canPrompt: false, canOpenTerminal: true });
+      store.updateTask(task.id, { worktreePath: join(dataDir, 'removed') });
+      expect((await app.inject('/api/v1/tasks')).json()).toMatchObject([{ canPrompt: false, canOpenTerminal: false }]);
+      const event = { taskId: task.id, sessionId: 'orchestrator', kind: 'message' as const, text: 'x', timestamp: new Date().toISOString() };
+      store.transaction(() => { for (let i = 0; i < 205; i++) store.appendEvent(event); });
+      const page = (query = '') => app.inject(path + '/events' + query);
+      const recent = await page();
+      expect(recent.json()).toHaveLength(200);
+      expect(recent.json()[0].seq).toBe(6);
+      expect(recent.headers['x-has-more']).toBe('true');
+      expect((await page('?beforeSeq=6&limit=2')).json()).toMatchObject([{ seq: 4 }, { seq: 5 }]);
+      expect((await page('?afterSeq=1&limit=2')).json()).toMatchObject([{ seq: 2 }, { seq: 3 }]);
+      const middle = await page('?afterSeq=3&beforeSeq=6&limit=2');
+      expect(middle.json()).toMatchObject([{ seq: 4 }, { seq: 5 }]);
+      expect(middle.headers['x-has-more']).toBe('false');
+      for (const query of ['?limit=1001', '?limit=0', '?afterSeq=-1', '?beforeSeq=1.2']) {
+        expect((await page(query)).statusCode).toBe(400);
+      }
+    } finally { await app.close(); }
+  });
+
   it('survives a busy heartbeat, stops dispatch after five consecutive failures and recovers on the next tick', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -124,6 +240,9 @@ describe('AgentDesk local daemon', () => {
       ghost(app.store, task.id);
       expect(app.orchestrator.permissionGate.listPending()).toEqual([]);
       expect((await approvals()).pending).toHaveLength(1);
+      expect((await app.inject('/api/v1/approvals?status=pending')).json()).toMatchObject({
+        pending: [{ id: task.id }], history: [{ request: { id: task.id } }],
+      });
       expect((await app.inject({ method: 'POST', url: '/api/v1/tasks/' + task.id + '/cancel' })).statusCode).toBe(200);
       expect((await approvals()).pending).toEqual([]);
       expect(app.store.getApproval(task.id)?.decision?.decision).toBe('deny');
@@ -339,9 +458,9 @@ describe('AgentDesk local daemon', () => {
     const socket = new WebSocket(address.replace('http:', 'ws:') + '/ws');
     const messages: { type: string; request?: PermissionRequest; version?: string }[] = [];
     socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
-    const post = async (path: string, data: object, code = 200) => {
+    const post = async (path: string, data: object, code = 200, key?: string) => {
       const response = await fetch(url + path, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data),
+        method: 'POST', headers: { 'content-type': 'application/json', ...(key && { 'idempotency-key': key }) }, body: JSON.stringify(data),
       });
       const body = await response.text();
       expect(response.status, body).toBe(code);
@@ -354,13 +473,16 @@ describe('AgentDesk local daemon', () => {
       await post('/projects', { id: 'p', name: 'p', repoPath, worktreeRoot }, 201);
       const plan = await post('/plans', { projectId: 'p', objective: 'parallel',
         subtasks: [subtask('left', []), subtask('right', [])] }, 201);
-      const { tasks } = await post('/plans/' + plan.id + '/dispatch', {}, 202);
+      const dispatch = () => post('/plans/' + plan.id + '/dispatch', {}, 202, 'batch');
+      const { tasks } = await dispatch();
+      expect((await dispatch()).tasks).toEqual(tasks);
       expect(tasks).toHaveLength(2);
       await vi.waitUntil(() => messages.filter((m) => m.type === 'approval_request').length === 2, timeout);
       const requests = messages.filter((m) => m.type === 'approval_request').map((m) => m.request!);
       const [first, second] = requests;
       const get = (path: string) => app.inject('/api/v1' + path);
       expect((await get('/approvals')).json().pending).toHaveLength(2);
+      expect((await get('/tasks/' + first!.taskId)).json()).toMatchObject({ canPrompt: true, canOpenTerminal: true });
       expect((await get('/tasks/' + first!.taskId + '/terminal')).json()).toMatchObject({ shell: false });
       expect((await app.inject({ method: 'DELETE', url: '/api/v1/projects/p' })).statusCode).toBe(409);
       await post('/approvals/' + first!.id + '/decide', { decision: 'allow', decidedVia: 'desktop' });
@@ -374,18 +496,38 @@ describe('AgentDesk local daemon', () => {
         const path = '/tasks/' + request.taskId;
         const task = (await get(path)).json();
         expect(task.status).toBe('reviewing');
+        expect(task).toMatchObject({ canPrompt: false, canOpenTerminal: true });
+        for (const row of app.store.listTaskEvents(request.taskId)) {
+          expect(messages).toContainEqual(expect.objectContaining({ type: 'event_push', seq: row.seq, event: row.event }));
+        }
         expect((await get(path + '/events?afterSeq=0&limit=1')).json()).toHaveLength(1);
         expect((await get(path + '/diff')).json().patch).toContain('+written');
         if (request === first) {
           expect((await post(path + '/review', { reviewerProviderId: reviewer.id })).reviewSummary).toContain('Reviewed');
+          await post(path + '/merge', { strategy: 'squash', cleanup: true });
+        } else {
+          for (const [route, body] of [
+            ['cross-review', { reviewerProviderId: reviewer.id }], ['merge', { strategy: 'squash', cleanup: true }],
+          ] as const) {
+            const start = () => post(path + '/' + route + '?async=1', body, 202, route);
+            const accepted = await start();
+            expect(accepted).toMatchObject({ taskId: request.taskId, status: 'running' });
+            await vi.waitFor(async () => {
+              const result = (await get('/operations/' + accepted.operationId)).json();
+              expect(result.status).toBe('completed');
+              expect(result.result).toMatchObject(route === 'merge'
+                ? { task: { canOpenTerminal: false } } : { reviewSummary: expect.stringContaining('Reviewed') });
+            }, timeout);
+            expect(await start()).toEqual(accepted);
+          }
         }
-        await post(path + '/merge', { strategy: 'squash', cleanup: true });
         expect(existsSync(task.worktreePath)).toBe(false);
+        expect((await get(path)).json()).toMatchObject({ canPrompt: false, canOpenTerminal: false });
       }
       expect(git(repoPath, 'status', '--porcelain')).toBe('');
       expect((await get('/telemetry/usage?providerId=mock')).json()).toHaveLength(2);
       expect((await get('/telemetry/summary?projectId=p')).json()).toMatchObject({
-        estimatedApiCostUsd: 0.00062, apiUsage: { inputTokens: 200 }, subscriptionUsage: { inputTokens: 100 },
+        estimatedApiCostUsd: 0.00062, apiUsage: { inputTokens: 200 }, subscriptionUsage: { inputTokens: 200 },
       });
       for (const m of messages.filter((m) => m.type.startsWith('approval_') || m.type === 'event_push')) {
         expect(RelayMessageSchema.safeParse(m).success).toBe(true);
@@ -403,8 +545,11 @@ describe('AgentDesk local daemon', () => {
     const app = await createDaemonServer({ dataDir: root, providers });
     try {
       app.store.createProject({ id: 'p', name: 'Test', repoPath, worktreeRoot });
-      const response = await app.inject({ method: 'POST', url: '/api/v1/tasks',
+      const submit = () => app.inject({ method: 'POST', url: '/api/v1/tasks', headers: { 'idempotency-key': 'shutdown' },
         payload: { projectId: 'p', title: 'shutdown', providerId: mock.id, prompt: 'pause' } });
+      const response = await submit();
+      expect((await submit()).json()).toEqual(response.json());
+      expect(app.store.listTasks()).toHaveLength(1);
       expect(response.statusCode).toBe(202);
       await vi.waitUntil(() => app.orchestrator.permissionGate.listPending()[0], timeout);
     } finally { await app.close(); }

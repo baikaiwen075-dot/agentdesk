@@ -16,18 +16,21 @@ export interface Snapshot {
 export interface State extends Snapshot {
   projectId?: string;
   taskId?: string;
-  events: Record<string, AgentEvent[]>;
+  events: Record<string, TimelineEvent[]>;
+  lastSeq: Record<string, number>;
+  eventOrder: string[];
   usageRevision: number;
 }
+export type TimelineEvent = AgentEvent & { seq?: number };
 export const initialState: State = {
-  projects: [], providers: [], nodes: [], tasks: [], pending: [], events: {}, usageRevision: 0,
+  projects: [], providers: [], nodes: [], tasks: [], pending: [], events: {}, lastSeq: {}, eventOrder: [], usageRevision: 0,
 };
 
 type Action = Push
   | { type: 'project'; id: string }
   | { type: 'task'; id: string }
-  | { type: 'snapshot'; snapshot: Snapshot; concurrent: Push[] }
-  | { type: 'history'; id: string; events: AgentEvent[]; concurrent: AgentEvent[] };
+  | { type: 'snapshot'; snapshot: Partial<Snapshot>; concurrent: Push[] }
+  | { type: 'history'; id: string; events: TimelineEvent[]; concurrent: TimelineEvent[] };
 
 function upsert<T extends { id: string }>(items: T[], item: T) {
   const index = items.findIndex(t => t.id === item.id);
@@ -35,26 +38,67 @@ function upsert<T extends { id: string }>(items: T[], item: T) {
 }
 
 const bufferSize = 600;
-// WS events have no sequence number. Only remove the contiguous overlap at the REST/WS boundary.
-// Identical successive stream chunks within either transport are significant.
-export function joinEvents(history: AgentEvent[], live: AgentEvent[]) {
+const taskLimit = 24;
+export function joinEvents(history: TimelineEvent[], live: TimelineEvent[]) {
   const left = history.slice(-bufferSize);
   const right = live.slice(-bufferSize);
-  const keys = left.map(e => JSON.stringify(e));
-  const incoming = right.map(e => JSON.stringify(e));
-  let overlap = Math.min(left.length, right.length);
-  while (overlap && !incoming.slice(0, overlap).every((s, i) => keys[keys.length - overlap + i] === s)) overlap--;
-  return left.concat(right.slice(overlap)).slice(-bufferSize);
+  // Legacy WS frames have no seq. Match only contiguous REST/WS overlap and
+  // never compare two sequenced events by content.
+  if (left.some(e => e.seq === undefined) || right.some(e => e.seq === undefined)) {
+    const key = ({ seq: _, ...event }: TimelineEvent) => JSON.stringify(event);
+    const keys = left.map(key), incoming = right.map(key);
+    let overlap = Math.min(left.length, right.length);
+    const matches = (event: TimelineEvent, i: number) => {
+      const j = left.length - overlap + i;
+      const seq = left[j]!.seq;
+      return seq !== undefined && event.seq !== undefined ? seq === event.seq : keys[j] === incoming[i];
+    };
+    while (overlap && !right.slice(0, overlap).every(matches)) overlap--;
+    for (const [i, row] of right.splice(0, overlap).entries()) {
+      if (row.seq !== undefined) left[left.length - overlap + i] = row;
+    }
+  }
+  // An older peer may have sent unsequenced rows among sequenced ones.
+  // Keep those positions, sorting and deduplicating only the known sequences.
+  const indexed = new Map<number, TimelineEvent>();
+  const positions: TimelineEvent[] = [];
+  for (const row of [...left, ...right]) {
+    if (row.seq === undefined || !indexed.has(row.seq)) positions.push(row);
+    if (row.seq !== undefined) indexed.set(row.seq, row);
+  }
+  const sorted = [...indexed.values()].sort((a, b) => a.seq! - b.seq!);
+  let index = 0;
+  return positions.map(row => row.seq === undefined ? row : sorted[index++]!).slice(-bufferSize);
+}
+
+function cacheEvents(state: State, id: string, rows: TimelineEvent[]): State {
+  const events = { ...state.events, [id]: rows };
+  const lastSeq = { ...state.lastSeq };
+  const latest = rows.findLast(row => row.seq !== undefined);
+  if (latest) lastSeq[id] = latest.seq!;
+  else delete lastSeq[id];
+  const eventOrder = [...state.eventOrder.filter(key => key !== id), id];
+  if (eventOrder.length > taskLimit) {
+    const index = eventOrder[0] === state.taskId ? 1 : 0;
+    const oldest = eventOrder.splice(index, 1)[0]!;
+    delete events[oldest];
+    delete lastSeq[oldest];
+  }
+  return { ...state, events, lastSeq, eventOrder };
 }
 
 export function reducer(state: State, action: Action): State {
   switch (action.type) {
     case 'snapshot': {
       const next = { ...state, ...action.snapshot };
-      const ids = new Set(next.tasks.map(t => t.id));
-      next.events = Object.fromEntries(Object.entries(state.events).filter(([id]) => ids.has(id)));
       if (!selectedProject(next)) next.projectId = next.projects[0]?.id;
       const merged = action.concurrent.reduce<State>(reducer, next);
+      if (action.snapshot.tasks) {
+        const ids = new Set(merged.tasks.map(t => t.id));
+        merged.eventOrder = merged.eventOrder.filter(id => ids.has(id));
+        merged.events = Object.fromEntries(Object.entries(merged.events).filter(([id]) => ids.has(id)));
+        merged.lastSeq = Object.fromEntries(Object.entries(merged.lastSeq).filter(([id]) => ids.has(id)));
+      }
       return { ...merged, taskId: selectedTask(merged)?.id };
     }
     case 'project': {
@@ -62,6 +106,7 @@ export function reducer(state: State, action: Action): State {
       return { ...next, taskId: selectedTask(next)?.id };
     }
     case 'task': return { ...state, taskId: action.id };
+    case 'operation_updated': return state;
     case 'node_heartbeat': return { ...state, nodes: upsert(state.nodes, action.node) };
     case 'task_updated':
       return {
@@ -71,16 +116,22 @@ export function reducer(state: State, action: Action): State {
     case 'approval_request': return { ...state, pending: upsert(state.pending, action.request) };
     case 'approval_decision':
       return { ...state, pending: state.pending.filter(r => r.id !== action.decision.requestId) };
-    case 'history':
-      return { ...state, events: { ...state.events, [action.id]: joinEvents(action.events, action.concurrent) } };
+    case 'history': {
+      const previous = Object.hasOwn(state.events, action.id) ? state.events[action.id]! : [];
+      const rows = joinEvents(action.events, action.concurrent);
+      return cacheEvents(state, action.id, joinEvents(previous.filter(e => e.seq !== undefined), rows));
+    }
     case 'event_push': {
-      const { event } = action;
+      const { event, seq } = action;
       const previous = Object.hasOwn(state.events, event.taskId) ? state.events[event.taskId]! : [];
-      return {
-        ...state,
-        usageRevision: state.usageRevision + Number(event.kind === 'usage'),
-        events: { ...state.events, [event.taskId]: [...previous.slice(1 - bufferSize), event] },
-      };
+      const row = seq === undefined ? event : { ...event, seq };
+      const last = state.lastSeq[event.taskId];
+      if (seq !== undefined && last !== undefined && seq <= last && previous.some(e => e.seq === seq)) return state;
+      const rows = seq === undefined || last === undefined || seq > last
+        ? [...previous.slice(1 - bufferSize), row] : joinEvents(previous, [row]);
+      const next = cacheEvents(state, event.taskId, rows);
+      if (event.kind === 'usage') next.usageRevision++;
+      return next;
     }
   }
 }

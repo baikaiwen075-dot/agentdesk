@@ -211,6 +211,11 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   await app.register(async (api) => registerApi(api, {
     orchestrator, providers, nodeId, assetsDir,
     currentNode: () => currentNode, canDispatch: () => failures < failureLimit,
+    onProgress: operation => {
+      const frame = { type: 'operation_updated', version: PROTOCOL_VERSION, operation } as const;
+      broadcast(frame);
+      bridge?.send(frame);
+    },
   }), { prefix: '/api/v1' });
   const web = options.webDistDir && resolve(options.webDistDir);
   if (web && statSync(web, { throwIfNoEntry: false })?.isDirectory()) {

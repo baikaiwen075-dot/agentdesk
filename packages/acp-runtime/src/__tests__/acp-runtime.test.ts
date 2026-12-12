@@ -1,4 +1,7 @@
 import { once } from 'node:events';
+import { ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { PassThrough } from 'node:stream';
+import * as spawner from '../spawner.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -174,6 +177,35 @@ describe('safe executable and terminal resolution', () => {
 });
 
 describe('stdio ACP', () => {
+  it.each([undefined, 0, 2, '2.0', '1x', null])('rejects invalid negotiated protocol %j', async protocolVersion => {
+    const response = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion } });
+    const client = new AcpClient({ command: process.execPath, args: ['-e',
+      'process.stdin.once("data", () => { process.stdin.pause(); console.log(' + JSON.stringify(response) + ') })'] });
+    try {
+      await expect(client.initialize()).rejects.toThrow(/protocolVersion.*v1/);
+      expect(client.peerCapabilities).toEqual({});
+    } finally { await client.close(); }
+  });
+
+  it('accepts v1 capabilities and drains a pending response between exit and close', async () => {
+    const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+    const stdio: ChildProcessWithoutNullStreams['stdio'] = [stdin, stdout, stderr, null, null];
+    const child = Object.assign(new ChildProcess(), { stdin, stdout, stderr, stdio });
+    const spawn = vi.spyOn(spawner, 'spawnSafeProcess').mockReturnValueOnce(child);
+    const client = new AcpClient(manifest.acp);
+    try {
+      const pending = client.initialize();
+      child.emit('exit', 0, null);
+      const agentCapabilities = { loadSession: true, promptCapabilities: { image: true } };
+      child.stdout.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '1.0.0', agentCapabilities } }));
+      await once(child.stdout, 'end');
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ agentCapabilities });
+      expect(client.peerCapabilities).toEqual(agentCapabilities);
+      await expect(client.newSession({ cwd })).rejects.toThrow(/exited/);
+    } finally { spawn.mockRestore(); await client.close(); }
+  });
+
   it('tracks context separately and charges only increases per session across turns', async () => {
     const adapter = new UniversalAcpAdapter({ manifest });
     for (let i = 0; i < 2; i++) {
@@ -416,7 +448,7 @@ describe('headless event formats and policy', () => {
     expect(parse({ type: 'item.completed', item: { ...item, exit_code: 2 } })).toMatchObject({ kind: 'tool_result', isError: true });
     expect(parse({ type: 'item.completed', item: { type: 'agent_message', text: 'hello' } })).toMatchObject({ text: 'hello' });
     expect(parse({ type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 2, cached_input_tokens: 1 } }))
-      .toMatchObject({ kind: 'usage', usage: { inputTokens: 3, outputTokens: 2, cacheReadTokens: 1 } });
+      .toMatchObject({ kind: 'usage', usage: { inputTokens: 2, outputTokens: 2, cacheReadTokens: 1 } });
     expect(parse({ type: 'message', role: 'assistant', content: 'hi' })).toMatchObject({ kind: 'message', text: 'hi' });
     expect(parse({ type: 'tool_use', tool_name: 'read', tool_id: '1', parameters: {} })).toMatchObject({ kind: 'tool_call', name: 'read' });
     expect(parse({ type: 'tool_result', tool_id: '1', status: 'success', output: 'done' })).toMatchObject({ kind: 'tool_result', output: 'done' });

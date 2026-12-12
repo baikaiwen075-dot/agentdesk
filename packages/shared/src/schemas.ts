@@ -67,6 +67,7 @@ export const ProviderManifestSchema = z.object({
 export type ProviderManifest = z.infer<typeof ProviderManifestSchema>;
 
 export const TokenUsageSchema = z.object({
+  /** Uncached input only. Cache reads and writes are separate billable buckets. */
   inputTokens: count,
   outputTokens: count,
   cacheReadTokens: count.optional(),
@@ -280,6 +281,7 @@ const nodeId = z.enum(['local-win', 'oci-phoenix']);
 export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
   .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
 export const StoredTaskSchema = TaskRecordSchema.extend({
+  canPrompt: z.boolean().optional(), canOpenTerminal: z.boolean().optional(),
   planId: text.optional(), nodeId, dependsOnTaskIds: ids.default([]),
   mergedSourceCommit: text.optional(), mergedTargetCommit: text.optional(),
   branchName: text.optional(), worktreePath: text.optional(), writeScope: SubTaskSpecSchema.shape.writeScope,
@@ -334,6 +336,14 @@ export const NodeDescriptorSchema = z.discriminatedUnion('id', [
 export type NodeDescriptor = z.infer<typeof NodeDescriptorSchema>;
 
 const version = z.literal(PROTOCOL_VERSION);
+export const OperationProgressSchema = z.object({
+  operationId: text, status: z.enum(['running', 'completed', 'failed']), taskId: text.optional(),
+}).strict();
+export type OperationProgress = z.infer<typeof OperationProgressSchema>;
+export const EventPushSchema = z.object({
+  type: z.literal('event_push'), version, event: AgentEventSchema,
+  seq: count.positive().optional(), truncated: z.literal(true).optional(),
+}).strict();
 const rpcResponse = z.union([
   z.object({ result: jsonValue }).strict(),
   z.object({ error: z.object({ code: z.number().int(), message: text }).strict() }).strict(),
@@ -352,7 +362,8 @@ export const RelayMessageSchema = z.discriminatedUnion('type', [
     params: z.union([z.array(jsonValue), z.record(jsonValue)]).optional(),
   }).strict(),
   z.object({ type: z.literal('rpc_response'), version, requestId: text, response: rpcResponse }).strict(),
-  z.object({ type: z.literal('event_push'), version, event: AgentEventSchema }).strict(),
+  EventPushSchema,
+  z.object({ type: z.literal('operation_updated'), version, operation: OperationProgressSchema }).strict(),
   z.object({ type: z.literal('task_updated'), version, task: StoredTaskSchema }).strict(),
   z.object({ type: z.literal('approval_request'), version, request: PermissionRequestSchema }).strict(),
   RelayDecisionSchema,

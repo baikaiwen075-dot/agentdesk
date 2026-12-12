@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { DEFAULT_RELAY_PORT } from '@agentdesk/shared';
 import {
   generateAccessToken, hashToken, HttpProxyRequestSchema, MAX_RELAY_FRAME_BYTES,
-  RELAY_CLOSE_CODES, verifyTokenHash,
+  prefersAsync, RELAY_CLOSE_CODES, verifyTokenHash,
 } from '@agentdesk/relay-protocol';
 import { authenticate, RelayTunnel } from './tunnel.js';
 
@@ -147,14 +147,21 @@ export async function createRelayServer(options: RelayOptions = {}) {
 
   app.all('/api/v1/*', async (req, reply) => {
     const split = req.url.indexOf('?');
+    const key = req.headers['idempotency-key'] ?? req.headers['x-idempotency-key'];
+    if (req.headers['x-idempotency-key'] !== undefined && req.headers['x-idempotency-key'] !== key) {
+      return reply.code(400).send({ code: 'INVALID_INPUT', message: 'Conflicting idempotency keys' });
+    }
     const input = HttpProxyRequestSchema.safeParse({
       method: req.method, path: split < 0 ? req.url : req.url.slice(0, split),
+      ...(key !== undefined && { idempotencyKey: key }),
+      ...(prefersAsync(req.headers.prefer) && { respondAsync: true }),
       ...(split < 0 ? {} : { query: req.url.slice(split + 1) }),
       ...(req.body === undefined ? {} : { body: req.body }),
     });
     if (!input.success) return reply.code(400).send({ code: 'INVALID_INPUT', message: 'Invalid proxy request' });
     const result = await tunnel.proxy(input.data);
     reply.code(result.status);
+    if (result.hasMore !== undefined) reply.header('X-Has-More', String(result.hasMore));
     if (result.body === undefined) return reply.send();
     // Do not expose arbitrary daemon-supplied active content on the PWA origin.
     const type = result.contentType && /^application\/json(?:\s*;|$)/i.test(result.contentType)

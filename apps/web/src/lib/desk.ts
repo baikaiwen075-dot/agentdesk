@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { AgentEvent } from '@agentdesk/shared';
-import { ApiError, createApi, type Assets } from './api';
-import { initialState, projectTasks, reducer, selectedProject, selectedTask } from './state';
+import { ApiError, createApi, type Api, type Assets, type TaskEvent } from './api';
+import { initialState, projectTasks, reducer, selectedProject, selectedTask, type Snapshot } from './state';
 import { connectSocket, type Connection, type Push } from './ws';
 
 export function explain(error: unknown) {
@@ -63,12 +63,46 @@ export function useResource<T>(key: string, load: () => Promise<T>, revision = 0
 
 const emptyAssets: Assets = { rules: [], profiles: [], mcps: [], skills: [] };
 
+const labels = { health: '服务状态', projects: '项目', providers: '提供方', nodes: '节点', tasks: '任务', pending: '待审批' };
+type Resource = keyof Snapshot;
+export async function syncSnapshot(
+  api: Api, apply: (key: Resource, data: Partial<Snapshot>, error?: string) => void,
+) {
+  async function load<K extends Resource>(key: K, read: () => Promise<Snapshot[K]>) {
+    try {
+      const value = await read();
+      apply(key, { [key]: value });
+    } catch (error) {
+      apply(key, {}, labels[key] + '同步失败 · ' + explain(error));
+    }
+  }
+  // Publish each section immediately. A slow endpoint must not hold back the rest.
+  await Promise.allSettled([
+    load('health', api.health), load('projects', api.projects), load('providers', api.providers),
+    load('nodes', api.nodes), load('tasks', api.tasks), load('pending', async () => (await api.approvals()).pending),
+  ]);
+}
+
+export async function loadEvents(api: Api, taskId: string, afterSeq?: number) {
+  const rows: TaskEvent[] = [];
+  for (;;) {
+    const page = await api.events(taskId, { afterSeq, limit: 200 });
+    rows.push(...page);
+    if (afterSeq === undefined || page.length < 200) return rows;
+    // A large offline gap exceeds the display buffer. Resume at the latest page.
+    if (rows.length >= 600) return api.events(taskId, { limit: 600 });
+    afterSeq = page.at(-1)!.seq;
+  }
+}
+
 export function useDeskModel(token: string) {
   const api = useMemo(() => createApi(token), [token]);
   const [state, dispatch] = useReducer(reducer, initialState);
   const [connection, setConnection] = useState<Connection>('connecting');
   const [attempt, reconnect] = useReducer((n: number) => n + 1, 0);
-  const [syncError, setSyncError] = useState('');
+  const [errors, setErrors] = useState<Partial<Record<Resource, string>>>({});
+  const syncError = errors.health ?? '';
+  const degraded = Object.values(errors).some(Boolean);
   const [wsError, setWsError] = useState('');
   const [eventError, setEventError] = useState('');
   const [revision, bump] = useReducer((n: number) => n + 1, 0);
@@ -76,35 +110,40 @@ export function useDeskModel(token: string) {
   const [toast, notify] = useState('');
   const snapshotBuffer = useRef<Push[] | null>(null);
   const eventBuffer = useRef<{ id: string; events: AgentEvent[] } | null>(null);
+  const cursor = useRef<{ id: string; seq: number } | null>(null);
   const library = useResource('assets', api.assets, revision);
   const tasks = useMemo(() => projectTasks(state), [state.tasks, state.projectId]);
   const task = selectedTask(state, tasks);
 
   const push = useCallback((frame: Push) => {
+    if (frame.type === 'operation_updated') {
+      if (frame.operation.status !== 'running') bump();
+      return;
+    }
     if (frame.type !== 'event_push') snapshotBuffer.current?.push(frame);
-    else if (eventBuffer.current?.id === frame.event.taskId) eventBuffer.current.events.push(frame.event);
+    else if (frame.seq === undefined && eventBuffer.current?.id === frame.event.taskId) {
+      const { events } = eventBuffer.current;
+      events.push(frame.event);
+      if (events.length > 600) events.shift();
+    }
     dispatch(frame);
   }, []);
 
   const refresh = useCallback(async () => {
     const concurrent: Push[] = [];
     snapshotBuffer.current = concurrent;
-    try {
-      const [health, projects, providers, nodes, tasks, { pending }] = await Promise.all([
-        api.health(), api.projects(), api.providers(), api.nodes(), api.tasks(), api.approvals(),
-      ]);
+    bump();
+    await syncSnapshot(api, (key, snapshot, error) => {
       if (snapshotBuffer.current !== concurrent) return;
-      dispatch({ type: 'snapshot', snapshot: { health, projects, providers, nodes, tasks, pending }, concurrent });
-      setSyncError('');
-      bump();
-    } catch (error) {
-      if (snapshotBuffer.current === concurrent) setSyncError(explain(error));
-    } finally {
-      if (snapshotBuffer.current === concurrent) {
-        snapshotBuffer.current = null;
-        setLoading(false);
-      }
-    }
+      setErrors(previous => ({ ...previous, [key]: error }));
+      if (key === 'projects') setLoading(false);
+      if (error) return;
+      const replay = concurrent.filter(frame => key === 'tasks' && frame.type === 'task_updated'
+        || key === 'nodes' && frame.type === 'node_heartbeat'
+        || key === 'pending' && (frame.type === 'approval_request' || frame.type === 'approval_decision'));
+      dispatch({ type: 'snapshot', snapshot, concurrent: replay });
+    });
+    if (snapshotBuffer.current === concurrent) snapshotBuffer.current = null;
   }, [api]);
 
   useEffect(() => {
@@ -130,20 +169,25 @@ export function useDeskModel(token: string) {
   }, [token, push, refresh, attempt]);
 
   useEffect(() => {
-    if (connection !== 'offline' && !syncError) return;
+    if (connection !== 'offline' && !degraded) return;
     const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
     return () => clearInterval(timer);
-  }, [connection, syncError, refresh]);
+  }, [connection, degraded, refresh]);
 
   const taskId = task?.id;
   useEffect(() => {
     setEventError('');
+    if (cursor.current?.id !== taskId) cursor.current = null;
     if (!taskId) return;
     const buffer = { id: taskId, events: [] as AgentEvent[] };
     eventBuffer.current = buffer;
-    api.events(taskId).then(rows => {
-      if (eventBuffer.current === buffer) dispatch({
-        type: 'history', id: taskId, events: rows.map(r => r.event), concurrent: buffer.events,
+    // Only advance the REST cursor after a successful page. A WS event received
+    // just after reconnection could otherwise skip the entire offline gap.
+    loadEvents(api, taskId, cursor.current?.seq).then(rows => {
+      if (eventBuffer.current !== buffer) return;
+      cursor.current = { id: taskId, seq: rows.at(-1)?.seq ?? cursor.current?.seq ?? 0 };
+      dispatch({
+        type: 'history', id: taskId, events: rows.map(r => ({ ...r.event, seq: r.seq })), concurrent: buffer.events,
       });
     }).catch(e => {
       if (eventBuffer.current === buffer) setEventError(explain(e));
@@ -160,7 +204,7 @@ export function useDeskModel(token: string) {
   }, [toast]);
 
   return {
-    api, state, connection, syncError, wsError, eventError, loading, refresh, reconnect, revision, dispatch, push,
+    api, state, connection, syncError, errors, wsError, eventError, loading, refresh, reconnect, revision, dispatch, push,
     library, assets: library.data ?? emptyAssets, project: selectedProject(state), tasks, task, toast, notify,
   };
 }

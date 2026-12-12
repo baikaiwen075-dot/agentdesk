@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeHeadlessLine } from '@agentdesk/acp-runtime';
 import { describe, expect, it, vi } from 'vitest';
 import { temporaryDirectory, write } from '../../../git-worktree/src/__tests__/git-fixture.js';
 import { AgentDeskOrchestrator, AgentDeskStore, calculateUsageCostUsd, scanLocalUsageLogs, summarizeUsage } from '../index.js';
@@ -10,6 +11,33 @@ const pricing = { inputUsd: 2, outputUsd: 10, cacheReadUsd: 0.5, cacheWriteUsd: 
 const timestamp = new Date().toISOString();
 
 describe('SQLite repository and cost accounting', () => {
+  it('deduplicates overlapping files and maintains independent Codex high watermarks across interleaved sessions', async () => {
+    const root = temporaryDirectory();
+    const claudeDir = join(root, 'claude');
+    const codexDir = join(root, 'codex');
+    const claude = (sessionId: string, id?: string) => JSON.stringify({
+      sessionId, requestId: id ?? 'request', message: { id, usage: { input_tokens: 20, cache_read_input_tokens: 4 } },
+    });
+    write(join(claudeDir, 'a.jsonl'), [claude('a', 'm'), claude('a')].join('\n'));
+    write(join(claudeDir, 'b.jsonl'), [claude('a'), claude('a', 'm'), claude('b', 'm')].join('\n'));
+    const counters = (input_tokens: number) => ({ input_tokens, cached_input_tokens: 40, output_tokens: 3 });
+    const count = (session_id: string, n: number) => JSON.stringify({ session_id, payload: {
+      info: { total_token_usage: counters(n) },
+    } });
+    write(join(codexDir, 'a.jsonl'), [count('one', 100), count('two', 70), count('one', 120)].join('\n'));
+    write(join(codexDir, 'b.jsonl'), [count('one', 100), count('one', 120), count('two', 80), count('one', 125)].join('\n'));
+    const records = await scanLocalUsageLogs({ claudeDir, codexDir });
+    expect(records.filter(r => r.providerId === 'claude-code').map(r => r.sessionId)).toEqual(['a', 'a', 'b']);
+    const rows = records.filter(r => r.providerId === 'codex');
+    expect(rows.map(r => [r.sessionId, r.usage.inputTokens])).toEqual([
+      ['one', 60], ['two', 30], ['one', 20], ['two', 10], ['one', 5],
+    ]);
+    const live = normalizeHeadlessLine(JSON.stringify({ type: 'turn.completed', usage: counters(100) }),
+      { taskId: 't', sessionId: 'one' })[0];
+    expect(live).toMatchObject({ kind: 'usage', usage: { inputTokens: 60, cacheReadTokens: 40, outputTokens: 3 } });
+    expect(rows[0]!.usage).toEqual(live?.kind === 'usage' ? live.usage : undefined);
+  });
+
   it('migrates legacy dependencies in spec order once, including forward references', () => {
     const path = join(temporaryDirectory(), 'legacy.db');
     const store = new AgentDeskStore(path);

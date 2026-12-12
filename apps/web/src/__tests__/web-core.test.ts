@@ -6,11 +6,13 @@ import {
 } from '@agentdesk/shared';
 import { App } from '../App';
 import { executionOptions } from '../components/TaskFields';
+import { TaskInspector } from '../components/TaskInspector';
+import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
 import {
   blocked, detectScopeConflicts, groupTasks, initialState, joinEvents, parseDiff, pendingCount, projectTasks,
-  reducer, selectedProject, selectedTask,
+  reducer, selectedProject, selectedTask, type State,
 } from '../lib/state';
 import { connectSocket, parseFrame, type Push } from '../lib/ws';
 
@@ -36,6 +38,96 @@ const push = (frame: Push) => parseFrame(JSON.stringify(frame));
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('real-time workspace', () => {
+  it('inserts queued and planning tasks once and updates capabilities over WS', () => {
+    let state: State = { ...initialState, projects: [project], projectId: project.id };
+    for (const status of ['planning', 'queued'] as const) {
+      const created = { ...task, id: status, status, canPrompt: false, canOpenTerminal: false };
+      state = reducer(state, push({ type: 'task_updated', version, task: created }));
+      state = reducer(state, push({ type: 'task_updated', version, task: created }));
+    }
+    expect(state.tasks.map(t => t.status)).toEqual(['planning', 'queued']);
+    state = reducer(state, push({ type: 'task_updated', version, task: {
+      ...task, id: 'queued', canPrompt: true, canOpenTerminal: true,
+    } }));
+    expect(state.tasks).toHaveLength(2);
+    expect(state.tasks[1]).toMatchObject({ status: 'running', canPrompt: true, canOpenTerminal: true });
+    expect(state.taskId).toBe('planning');
+  });
+
+  it('orders REST and WS by durable seq and preserves identical same-millisecond chunks', () => {
+    let state = initialState;
+    for (const seq of [12, 10, 12, 11]) state = reducer(state, push({ type: 'event_push', version, seq, event }));
+    state = reducer(state, { type: 'history', id: task.id, events: [9, 10, 11].map(seq => ({ ...event, seq })), concurrent: [] });
+    expect(state.events.t?.map(row => row.seq)).toEqual([9, 10, 11, 12]);
+    expect(state.lastSeq.t).toBe(12);
+    const mixed = joinEvents([{ ...event, seq: 12 }, { ...event, text: 'legacy' }], [
+      { ...event, seq: 10 }, { ...event, seq: 12 }, { ...event, seq: 11 },
+    ]);
+    expect(mixed.map(row => row.seq)).toEqual([10, undefined, 11, 12]);
+    expect(() => push({ type: 'event_push', version, seq: -1, event })).toThrow();
+    const usage = push({ type: 'event_push', version, seq: 13, event: {
+      ...context, kind: 'usage', usage: { inputTokens: 1, outputTokens: 2 },
+    } });
+    expect(reducer(reducer(state, usage), usage).usageRevision).toBe(1);
+  });
+
+  it('caps both the stream and the task LRU while pinning the selected task and evicting stale cursors', () => {
+    let state: State = { ...initialState, taskId: task.id };
+    const append = (taskId: string, seq: number) => {
+      state = reducer(state, { type: 'event_push', version, seq, event: { ...event, taskId } });
+    };
+    for (let seq = 1; seq <= 650; seq++) append(task.id, seq);
+    for (let i = 0; i < 23; i++) append('task' + i, 651 + i);
+    append('task0', 680);
+    append('task23', 681);
+    expect(state.events.t).toHaveLength(600);
+    expect(state.events.t?.[0]?.seq).toBe(51);
+    expect(state.events.task0).toHaveLength(2);
+    expect(state.events.task1).toBeUndefined();
+    expect(state.lastSeq.task1).toBeUndefined();
+    expect(Object.keys(state.events)).toHaveLength(24);
+    expect(Object.keys(state.lastSeq)).toHaveLength(24);
+  });
+
+  it('renders the inspector with real capability checks even during running setup or after cleanup', () => {
+    function Inspector(props: Task) {
+      return createElement(DeskContext.Provider, { value: useDeskModel('') },
+        createElement(TaskInspector, { task: props, review: () => undefined }));
+    }
+    const render = (enabled: boolean) => renderToStaticMarkup(createElement(Inspector, {
+      ...task, worktreePath: 'previous-path', canPrompt: enabled, canOpenTerminal: enabled,
+    }));
+    const disabled = render(false);
+    expect(disabled).toMatch(/<button disabled="" title="工作树尚未创建或已清理"/);
+    expect(disabled).toMatch(/<textarea[^>]*disabled=""[^>]*当前没有可追加指令/);
+    expect(render(true)).toMatch(/<button title="查看终端命令"/);
+    expect(render(true)).not.toMatch(/<textarea[^>]*disabled/);
+  });
+
+  it('publishes available resources before a slow one and preserves previous data on isolated failures', async () => {
+    const api = createApi();
+    let finish!: (nodes: NodeDescriptor[]) => void;
+    vi.spyOn(api, 'nodes').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    vi.spyOn(api, 'projects').mockResolvedValue([project]);
+    vi.spyOn(api, 'providers').mockResolvedValue([]);
+    vi.spyOn(api, 'tasks').mockRejectedValue(new Error('413'));
+    vi.spyOn(api, 'health').mockResolvedValue({ ok: true, version, nodeId: 'local-win' });
+    vi.spyOn(api, 'approvals').mockResolvedValue({ pending: [request], history: [] });
+    let state: State = { ...initialState, tasks: [task] };
+    const errors: string[] = [];
+    const done = syncSnapshot(api, (_resource, snapshot, error) => {
+      if (error) errors.push(error);
+      else state = reducer(state, { type: 'snapshot', snapshot, concurrent: [] });
+    });
+    await vi.waitUntil(() => state.pending.length === 1);
+    expect(state.projects).toEqual([project]);
+    expect(state.tasks).toEqual([task]);
+    expect(errors).toEqual(['任务同步失败 · 413']);
+    finish([node]);
+    await done;
+    expect(state.nodes).toEqual([node]);
+  });
+
   it('selects the active project, updates tasks and nodes and groups only the current project', () => {
     const state = reducer(initialState, { type: 'snapshot', concurrent: [], snapshot: {
       projects: [project], tasks: [task, { ...task, id: 'other', projectId: 'q' }], providers: [], nodes: [], pending: [],
@@ -112,6 +204,59 @@ describe('real-time workspace', () => {
 });
 
 describe('REST contract', () => {
+  it('requests only pending approvals and pages forward from the last REST cursor', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async url => {
+      if (String(url).includes('afterSeq=10&')) return Response.json(Array.from({ length: 200 }, (_, i) => ({ seq: 11 + i, event })));
+      return Response.json([]);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const api = createApi();
+    await api.approvals();
+    await loadEvents(api, 't');
+    await loadEvents(api, 't', 10);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/v1/approvals?status=pending', '/api/v1/tasks/t/events?limit=200',
+      '/api/v1/tasks/t/events?afterSeq=10&limit=200', '/api/v1/tasks/t/events?afterSeq=210&limit=200',
+    ]);
+  });
+
+  it('resumes with the latest display buffer after a long offline gap', async () => {
+    const api = createApi();
+    const get = vi.spyOn(api, 'events').mockImplementation(async (_id, { afterSeq, limit } = {}) =>
+      Array.from({ length: limit ?? 200 }, (_, i) => ({ seq: (afterSeq ?? 400) + i + 1, event })));
+    const rows = await loadEvents(api, 't', 1);
+    expect(get).toHaveBeenCalledTimes(4);
+    expect(rows).toHaveLength(600);
+    expect(rows.at(-1)?.seq).toBe(1000);
+  });
+
+  it('reuses the same key on ambiguous failures, polls 202 responses and surfaces operation errors', async () => {
+    vi.useFakeTimers();
+    const accepted = { operationId: 'op', status: 'running' };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({}, { status: 504 }))
+      .mockResolvedValueOnce(Response.json(accepted, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ ...accepted, status: 'completed', result: task }))
+      .mockResolvedValueOnce(Response.json(accepted, { status: 202 }))
+      .mockResolvedValueOnce(Response.json({ ...accepted, status: 'failed', httpStatus: 409,
+        error: { code: 'INVALID_STATE', message: 'busy' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = createApi();
+    await expect(api.review('t', 'other')).rejects.toMatchObject({ status: 504 });
+    const result = api.review('t', 'other');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await result).toEqual(task);
+    const failure = expect(api.review('t', 'other')).rejects.toMatchObject({ status: 409, code: 'INVALID_STATE' });
+    await vi.advanceTimersByTimeAsync(1000);
+    await failure;
+    const headers = (i: number) => new Headers(fetchMock.mock.calls[i]![1]?.headers);
+    expect(headers(0).get('Prefer')).toBe('respond-async');
+    expect(headers(0).get('Idempotency-Key')).toBeTruthy();
+    expect(headers(1).get('Idempotency-Key')).toBe(headers(0).get('Idempotency-Key'));
+    expect(headers(3).get('Idempotency-Key')).not.toBe(headers(0).get('Idempotency-Key'));
+    expect(fetchMock.mock.calls[2]![0]).toBe('/api/v1/operations/op');
+  });
+
   it('uses same-origin paths, encodes IDs/queries, preserves zero, and sets the optional Bearer token', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => Response.json([]));
     vi.stubGlobal('fetch', fetchMock);

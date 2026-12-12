@@ -34,6 +34,31 @@ pnpm --filter @agentdesk/shared --filter @agentdesk/relay-protocol \
 
 unit=agentdesk-relay.service
 env_file=/etc/agentdesk/relay.env
+# Read only the two listener settings. Never evaluate relay.env or expose its credentials.
+relay_origin() {
+  sudo awk '
+    /^[[:space:]]*RELAY_(HOST|PORT)[[:space:]]*=/ {
+      key = $0
+      sub(/[[:space:]]*=.*/, "", key)
+      sub(/^[[:space:]]*/, "", key)
+      sub(/^[^=]*=[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      if (/^".*"$/ || /^\047.*\047$/) $0 = substr($0, 2, length($0) - 2)
+      if (key == "RELAY_HOST") host = $0
+      else port = $0
+    }
+    END {
+      if (host == "" || host == "0.0.0.0") host = "127.0.0.1"
+      if (host == "::" || host == "[::]") host = "::1"
+      if (port == "") port = "4790"
+      if (port !~ /^[0-9]+$/ || port + 0 < 1 || port + 0 > 65535) exit 1
+      if (host ~ /^\[[0-9a-fA-F:.]+\]$/) host = substr(host, 2, length(host) - 2)
+      if (host ~ /:/ && host ~ /^[0-9a-fA-F:.]+$/) host = "[" host "]"
+      else if (host !~ /^[a-zA-Z0-9._-]+$/) exit 1
+      printf "http://%s:%d\n", host, port
+    }
+  ' "$1"
+}
 sudo -v
 sudo install -d -m 0700 -o root -g root /etc/agentdesk
 if sudo test -e "$env_file"; then
@@ -64,15 +89,16 @@ ENV
   unset daemon client
 fi
 
+origin=$(relay_origin "$env_file") || fail 'Cannot read a valid relay host and port from relay.env.'
 sudo install -o root -g root -m 0644 "deploy/ubuntu24/$unit" "/etc/systemd/system/$unit"
 sudo systemctl daemon-reload
 sudo systemctl enable "$unit"
 sudo systemctl restart "$unit"
-node --input-type=module <<'NODE'
+node --input-type=module - "$origin" <<'NODE'
 import { setTimeout as sleep } from 'node:timers/promises';
 for (let i = 0; i < 20; i++) {
   try {
-    const response = await fetch('http://127.0.0.1:4790/relay/health', { signal: AbortSignal.timeout(1000) });
+    const response = await fetch(process.argv[2] + '/relay/health', { signal: AbortSignal.timeout(1000), redirect: 'error' });
     if (response.ok && (await response.json()).ok) process.exit(0);
   } catch { /* systemd may still be starting Node */ }
   await sleep(500);
@@ -84,7 +110,7 @@ if [[ $mode != --caddy ]]; then
   cat <<GUIDE
 Relay is up. Cloudflare Tunnel (recommended)
 In Cloudflare Zero Trust, reuse the cloudflared tunnel on this host and add one Public Hostname (Published application) rule:
-$domain -> http://127.0.0.1:4790
+$domain -> $origin
 Leave Path and HTTP Host Header empty. No inbound ports 80/443 or iptables changes are needed.
 For locally managed tunnels see deploy/ubuntu24/cloudflared-config.yml.example.
 For optional Cloudflare Access and Windows service token setup see deploy/ubuntu24/README.md.

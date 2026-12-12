@@ -28,12 +28,16 @@ export class AcpClient {
   private nextId = 1;
   private failure?: Error;
   private closing?: Promise<void>;
+  private capabilities: Fields = {};
+
+  get peerCapabilities(): Readonly<Fields> { return this.capabilities; }
 
   constructor(private readonly options: AcpClientOptions) {
     const child = this.child = spawnSafeProcess(options.command, options.args, options.spawnOptions);
     child.once('error', (error) => this.fail(error));
     child.stdin.on('error', (error) => this.fail(error));
-    child.once('exit', (code, signal) => this.fail(new Error('ACP process exited: ' + (signal ?? code))));
+    // 'exit' can precede the last JSON-RPC line (including an unterminated final line).
+    child.once('close', (code, signal) => this.fail(new Error('ACP process exited: ' + (signal ?? code))));
     readLines(child.stderr, (line) => options.onDiagnostic?.(line));
     readLines(child.stdout, (line) => {
       try {
@@ -46,11 +50,19 @@ export class AcpClient {
     });
   }
 
-  initialize(): Promise<Fields> {
-    return this.request('initialize', {
+  async initialize(): Promise<Fields> {
+    this.capabilities = {};
+    const result = await this.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     });
+    const version = result.protocolVersion;
+    if (version === undefined) throw new Error('Missing ACP protocolVersion (expected v1)');
+    if (version !== 1 && !(typeof version === 'string' && /^1(?:\.\d+){0,2}$/.test(version))) {
+      throw new Error('Incompatible ACP protocolVersion (expected v1)');
+    }
+    this.capabilities = structuredClone(fields(result.agentCapabilities));
+    return result;
   }
 
   async newSession({ cwd, mcpServers = [] }: { cwd: string; mcpServers?: readonly JsonValue[] }) {

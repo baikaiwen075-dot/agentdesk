@@ -22,9 +22,19 @@ function policyDecision(requestId: string, decision: 'allow' | 'deny', decidedBy
 
 export class PermissionGate {
   private readonly history = new Map<string, ApprovalRecord>();
+  private readonly resolved = new Set<string>();
   private readonly pending = new Map<string, (decision: PermissionDecision) => void>();
 
   constructor(private readonly options: PermissionGateOptions = {}) {}
+
+  private remember(id: string) {
+    this.resolved.add(id);
+    if (this.resolved.size > 500) {
+      const oldest = this.resolved.values().next().value!;
+      this.resolved.delete(oldest);
+      this.history.delete(oldest);
+    }
+  }
 
   async requestPermission(input: PermissionRequest, context: PermissionContext): Promise<PermissionDecision> {
     const request = PermissionRequestSchema.parse(input);
@@ -45,7 +55,10 @@ export class PermissionGate {
     } else if (!guard.ask && policy === 'allow') {
       record.decision = policyDecision(id, 'allow', 'policy:auto', 'Allowed by role policy');
     }
-    if (record.decision) return { ...record.decision };
+    if (record.decision) {
+      this.remember(id);
+      return { ...record.decision };
+    }
 
     return new Promise((resolve) => {
       const cancel = () => this.resolveDecision(deny('policy:cancelled', 'Task cancelled'));
@@ -57,6 +70,7 @@ export class PermissionGate {
         context.signal?.removeEventListener('abort', cancel);
         this.pending.delete(id);
         record.decision = decision;
+        this.remember(id);
         resolve({ ...decision });
       });
       context.signal?.addEventListener('abort', cancel, { once: true });

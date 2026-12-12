@@ -1,6 +1,6 @@
 import type {
   AgentEvent, ApprovalRecord, CostSummary, McpServerConfig, NodeDescriptor, PermissionDecision,
-  PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
+  OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
   SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
 } from '@agentdesk/shared';
 
@@ -9,6 +9,8 @@ export type Health = { ok: true; version: typeof PROTOCOL_VERSION; nodeId: NodeI
 export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project>;
 export interface Execution { verifyCommand?: string[]; budgetLimitUsd?: number }
 export interface Task extends TaskRecord, Execution {
+  canPrompt?: boolean;
+  canOpenTerminal?: boolean;
   planId?: string;
   nodeId: NodeId;
   branchName?: string;
@@ -66,6 +68,9 @@ export interface Summary extends CostSummary {
 }
 type UsageFilter = { projectId?: string; providerId?: string; taskId?: string };
 type Issue = { path: (string | number)[]; code: string };
+type Operation<T> = OperationProgress & {
+  result?: T; httpStatus?: number; error?: { message: string; code: string; issues?: Issue[] };
+};
 
 export class ApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly issues: Issue[] = []) {
@@ -86,20 +91,51 @@ function segment(id: string) {
 const taskPath = (id: string) => '/tasks/' + segment(id);
 
 export function createApi(token = '') {
-  async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  // Keep the key across ambiguous network failures (including polling). A
+  // confirmed result ends that action so intentional repeats get a fresh key.
+  const retries = new Map<string, { key: string; expires: number }>();
+  async function request<T>(path: string, method = 'GET', body?: unknown, background = false): Promise<T> {
     const headers = new Headers({ Accept: 'application/json' });
     if (token) headers.set('Authorization', 'Bearer ' + token);
     if (body !== undefined) headers.set('Content-Type', 'application/json');
+    if (background) headers.set('Prefer', 'respond-async');
+    const payload = JSON.stringify(body);
+    const signature = method === 'POST' && path !== '/providers/probe' ? path + '\n' + payload : '';
+    if (signature) {
+      const previous = retries.get(signature);
+      const key = previous && previous.expires > Date.now() ? previous.key : crypto.getRandomValues(new Uint32Array(4)).join('-');
+      headers.set('Idempotency-Key', key);
+      retries.set(signature, { key, expires: Date.now() + 30 * 60_000 });
+      if (retries.size > 64) retries.delete(retries.keys().next().value!);
+    }
     const response = await fetch('/api/v1' + path, {
-      method, headers, body: JSON.stringify(body), cache: 'no-store', redirect: 'error',
+      method, headers, body: payload, cache: 'no-store', redirect: 'error',
+      signal: method === 'GET' ? AbortSignal.timeout(15_000) : undefined,
     });
     if (response.status === 204) return undefined as T;
     const data: unknown = await response.json().catch(() => null);
     if (!response.ok || data === null) {
-      const detail = data as { code?: string; message?: string; issues?: Issue[] } | null;
-      throw new ApiError(response.status, detail?.code ?? 'HTTP_ERROR',
+      if (response.status >= 400 && response.status < 500) retries.delete(signature);
+      const detail = data as { code?: string; error?: string; message?: string; issues?: Issue[] } | null;
+      throw new ApiError(response.status, detail?.code ?? detail?.error ?? 'HTTP_ERROR',
         detail?.message ?? '服务未返回有效数据，请检查连接', Array.isArray(detail?.issues) ? detail.issues : []);
     }
+    if (background && response.status === 202) {
+      let operation = data as Operation<T>;
+      const poll = '/operations/' + segment(operation.operationId);
+      while (operation.status === 'running') {
+        await new Promise(resolve => setTimeout(resolve, 750));
+        operation = await request<Operation<T>>(poll);
+      }
+      retries.delete(signature);
+      if (operation.status !== 'completed' || operation.result === undefined) {
+        const error = operation.error;
+        throw new ApiError(operation.httpStatus ?? 500, error?.code ?? 'OPERATION_FAILED',
+          error?.message ?? '后台操作失败', error?.issues);
+      }
+      return operation.result;
+    }
+    retries.delete(signature);
     return data as T;
   }
 
@@ -114,24 +150,24 @@ export function createApi(token = '') {
     plans: (projectId?: string) => request<Plan[]>('/plans' + query({ projectId })),
     createPlan: (data: NewPlan) => request<Plan>('/plans', 'POST', data),
     generatePlan: (data: { projectId: string; objective: string; plannerProviderId: string }) =>
-      request<Plan>('/plans/generate', 'POST', data),
+      request<Plan>('/plans/generate', 'POST', data, true),
     dispatchPlan: (id: string, data: PlanOptions = {}) =>
       request<{ tasks: Task[] }>('/plans/' + segment(id) + '/dispatch', 'POST', data),
     tasks: (filter: { projectId?: string; planId?: string } = {}) => request<Task[]>('/tasks' + query(filter)),
     dispatchTask: (data: NewTask) => request<Task>('/tasks', 'POST', data),
     task: (id: string) => request<Task>(taskPath(id)),
-    events: (id: string, filter: { afterSeq?: number; limit?: number } = {}) =>
-      request<TaskEvent[]>(taskPath(id) + '/events' + query(filter)),
+    events: (id: string, filter: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
+      request<TaskEvent[]>(taskPath(id) + '/events' + query({ ...filter, limit: filter.limit ?? 200 })),
     diff: (id: string) => request<Diff>(taskPath(id) + '/diff'),
     prompt: (id: string, prompt: string) => request<{ queued: true }>(taskPath(id) + '/prompt', 'POST', { prompt }),
     cancel: (id: string) => request<Task>(taskPath(id) + '/cancel', 'POST', {}),
     review: (id: string, reviewerProviderId: string) =>
-      request<Task>(taskPath(id) + '/review', 'POST', { reviewerProviderId }),
+      request<Task>(taskPath(id) + '/review', 'POST', { reviewerProviderId }, true),
     merge: (id: string, data: MergeOptions) =>
-      request<{ task: Task; commit: string }>(taskPath(id) + '/merge', 'POST', data),
+      request<{ task: Task; commit: string }>(taskPath(id) + '/merge', 'POST', data, true),
     terminal: (id: string) => request<Terminal>(taskPath(id) + '/terminal'),
     approvals: (taskId?: string) =>
-      request<{ pending: PermissionRequest[]; history: Approval[] }>('/approvals' + query({ taskId })),
+      request<{ pending: PermissionRequest[]; history: Approval[] }>('/approvals' + query({ taskId, status: 'pending' })),
     decide: (id: string, data: Decision) =>
       request<Approval>('/approvals/' + segment(id) + '/decide', 'POST', data),
     assets: () => request<Assets>('/assets'),

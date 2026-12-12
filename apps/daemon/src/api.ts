@@ -1,9 +1,9 @@
 import { existsSync } from 'node:fs';
-import type { FastifyInstance, RouteShorthandOptions } from 'fastify';
+import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fastify';
 import { z } from 'zod';
 import {
   AgentDeskError, PermissionDecisionSchema, PROTOCOL_VERSION,
-  type AgentDeskErrorCode, type NodeDescriptor, type ProviderManifest,
+  type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
 import { deleteAsset, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
@@ -11,6 +11,7 @@ import {
   CreatePlanSchema, DispatchPlanSchema, DispatchTaskSchema, GeneratePlanSchema, MergeTaskSchema, NewProjectSchema,
   summarizeUsage, type AgentDeskOrchestrator,
 } from '@agentdesk/core';
+import { Operations } from './operations.js';
 
 const statusCodes: Record<AgentDeskErrorCode, number> = {
   INVALID_INPUT: 400, PRIVACY_POLICY_VIOLATION: 403, PERMISSION_DENIED: 403, NOT_FOUND: 404,
@@ -51,10 +52,30 @@ interface ApiOptions {
   assetsDir: string;
   currentNode: () => NodeDescriptor;
   canDispatch: () => boolean;
+  onProgress: (progress: OperationProgress) => void;
 }
 
-export function registerApi(app: FastifyInstance, { orchestrator, providers, nodeId, assetsDir, currentNode, canDispatch }: ApiOptions) {
+export function registerApi(app: FastifyInstance, { orchestrator, providers, nodeId, assetsDir, currentNode, canDispatch, onProgress }: ApiOptions) {
   const { store } = orchestrator;
+  const taskView = orchestrator.taskView.bind(orchestrator);
+  const operations = new Operations(onProgress, error => {
+    const { status, ...body } = errorResponse(error);
+    return { status, body };
+  });
+  // Background merges can still be committing after their HTTP request ended.
+  // This plugin shuts down before the parent server closes SQLite.
+  app.addHook('onClose', async () => operations.drain());
+  app.get('/operations/:id', async req => operations.get(pathId(req)));
+  function action(
+    path: string, status: number, work: (req: FastifyRequest) => unknown,
+    options: { dispatch?: boolean; background?: 'plan' | 'task' } = {},
+  ) {
+    app.post(path, options.dispatch ? dispatch : {}, async (req, reply) => {
+      const long = options.background === 'task' ? { taskId: pathId(req) } : options.background ? {} : undefined;
+      const result = await operations.run(req, status, () => work(req), long);
+      return reply.code(result.status).send(result.body);
+    });
+  }
   const dispatch: RouteShorthandOptions = {
     onRequest: async (_request, reply) => {
       if (!canDispatch()) {
@@ -78,10 +99,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
 
   app.get('/projects', async () => store.listProjects());
-  app.post('/projects', async (req, reply) => {
-    const project = store.createProject(NewProjectSchema.parse(req.body));
-    return reply.code(201).send(project);
-  });
+  action('/projects', 201, req => store.createProject(NewProjectSchema.parse(req.body)));
   app.delete('/projects/:id', async (req, reply) => {
     empty.parse(req.body);
     orchestrator.deleteProject(pathId(req));
@@ -89,48 +107,52 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
 
   app.get('/plans', async (req) => store.listPlans(projectFilter.strict().parse(req.query).projectId));
-  app.post('/plans', async (req, reply) => {
-    const plan = orchestrator.createPlan(CreatePlanSchema.parse(req.body));
-    return reply.code(201).send(plan);
-  });
-  app.post('/plans/generate', dispatch, async (req, reply) => {
-    const plan = await orchestrator.generatePlanWithPlanner(GeneratePlanSchema.parse(req.body));
-    return reply.code(201).send(plan);
-  });
-  app.post('/plans/:id/dispatch', dispatch, async (req, reply) => {
+  action('/plans', 201, req => orchestrator.createPlan(CreatePlanSchema.parse(req.body)));
+  action('/plans/generate', 201, req => orchestrator.generatePlanWithPlanner(GeneratePlanSchema.parse(req.body)),
+    { dispatch: true, background: 'plan' });
+  action('/plans/:id/dispatch', 202, async req => {
     const tasks = await orchestrator.dispatchPlan(pathId(req), DispatchPlanSchema.optional().parse(req.body));
-    return reply.code(202).send({ tasks });
-  });
+    return { tasks: tasks.map(taskView) };
+  }, { dispatch: true });
 
-  app.get('/tasks', async (req) => store.listTasks(projectFilter.extend({ planId: text.optional() }).strict().parse(req.query)));
-  app.post('/tasks', dispatch, async (req, reply) => {
+  app.get('/tasks', async (req) =>
+    store.listTasks(projectFilter.extend({ planId: text.optional() }).strict().parse(req.query)).map(taskView));
+  action('/tasks', 202, async req => {
     const task = await orchestrator.dispatchSingleTask(DispatchTaskSchema.parse(req.body));
-    return reply.code(202).send(task);
-  });
-  app.get('/tasks/:id', async (req) => store.requireTask(pathId(req)));
-  app.get('/tasks/:id/events', async (req) => {
+    return taskView(task);
+  }, { dispatch: true });
+  app.get('/tasks/:id', async (req) => taskView(store.requireTask(pathId(req))));
+  app.get('/tasks/:id/events', async (req, reply) => {
     const task = store.requireTask(pathId(req));
-    const { afterSeq, limit } = z.object({
+    const { afterSeq, beforeSeq, limit } = z.object({
       afterSeq: z.coerce.number().int().safe().nonnegative().optional(),
-      limit: z.coerce.number().int().positive().max(10000).optional(),
+      beforeSeq: z.coerce.number().int().safe().nonnegative().optional(),
+      limit: z.coerce.number().int().positive().max(1000).default(200),
     }).strict().parse(req.query);
-    return store.listTaskEvents(task.id, afterSeq, limit);
+    const rows = store.listTaskEvents(task.id, afterSeq, limit + 1, beforeSeq);
+    reply.header('X-Has-More', String(rows.length > limit));
+    return afterSeq === undefined ? rows.slice(-limit) : rows.slice(0, limit);
   });
   app.get('/tasks/:id/diff', async (req) => orchestrator.getTaskDiff(pathId(req)));
-  app.post('/tasks/:id/prompt', async (req, reply) => {
+  action('/tasks/:id/prompt', 202, req => {
     const { prompt } = z.object({ prompt: text }).strict().parse(req.body);
     orchestrator.sendFollowUpPrompt(pathId(req), prompt);
-    return reply.code(202).send({ queued: true });
+    return { queued: true };
   });
-  app.post('/tasks/:id/cancel', async (req) => {
+  action('/tasks/:id/cancel', 200, async req => {
     empty.parse(req.body);
-    return orchestrator.cancelTask(pathId(req));
+    return taskView(await orchestrator.cancelTask(pathId(req)));
   });
-  app.post('/tasks/:id/review', async (req) => {
-    const { reviewerProviderId } = z.object({ reviewerProviderId: text }).strict().parse(req.body);
-    return orchestrator.runCrossReview(pathId(req), reviewerProviderId);
-  });
-  app.post('/tasks/:id/merge', async (req) => orchestrator.mergeTask(pathId(req), MergeTaskSchema.parse(req.body)));
+  for (const path of ['/tasks/:id/review', '/tasks/:id/cross-review']) {
+    action(path, 200, async req => {
+      const { reviewerProviderId } = z.object({ reviewerProviderId: text }).strict().parse(req.body);
+      return taskView(await orchestrator.runCrossReview(pathId(req), reviewerProviderId));
+    }, { background: 'task' });
+  }
+  action('/tasks/:id/merge', 200, async req => {
+    const result = await orchestrator.mergeTask(pathId(req), MergeTaskSchema.parse(req.body));
+    return { ...result, task: taskView(result.task) };
+  }, { background: 'task' });
   app.get('/tasks/:id/terminal', async (req) => {
     const task = store.requireTask(pathId(req));
     if (!task.worktreePath || !existsSync(task.worktreePath)) throw new AgentDeskError('INVALID_STATE', 'No active worktree');
@@ -138,11 +160,11 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
 
   app.get('/approvals', async (req) => {
-    const { taskId } = taskFilter.strict().parse(req.query);
-    const history = store.listApprovals(taskId);
+    const { taskId, status } = taskFilter.extend({ status: z.literal('pending').optional() }).strict().parse(req.query);
+    const history = store.listApprovals(taskId, status);
     return { pending: history.filter((item) => !item.decision).map((item) => item.request), history };
   });
-  app.post('/approvals/:id/decide', async (req) => {
+  action('/approvals/:id/decide', 200, req => {
     const id = pathId(req);
     const { decidedVia, requestId, ...rest } = decisionBody.parse(req.body);
     if (requestId && id !== requestId) throw new AgentDeskError('INVALID_INPUT', 'Mismatched approval ID');

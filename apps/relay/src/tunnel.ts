@@ -91,10 +91,12 @@ export class RelayTunnel {
           case 'rpc_response': {
             const finish = this.pending.get(frame.requestId);
             if (!finish) return; // Late or duplicate response.
-            const result = 'result' in frame.response && HttpProxyResponseSchema.safeParse(frame.response.result);
-            return finish(result && result.success ? result.data : badGateway);
+            if ('error' in frame.response) return finish(badGateway);
+            // HTTP errors (including a frame-budget 413) are valid RPC results.
+            const result = HttpProxyResponseSchema.safeParse(frame.response.result);
+            return finish(result.success ? result.data : badGateway);
           }
-          case 'task_updated': case 'event_push': case 'approval_request': case 'approval_decision':
+          case 'operation_updated': case 'task_updated': case 'event_push': case 'approval_request': case 'approval_decision':
             return this.broadcast(JSON.stringify(frame));
           default: throw new Error('Unexpected daemon frame');
         }

@@ -1,13 +1,14 @@
 import {
-  AgentEventSchema, NodeDescriptorSchema, PermissionDecisionSchema, PermissionRequestSchema,
-  PROTOCOL_VERSION, StoredTaskSchema, type AgentEvent, type NodeDescriptor,
+  EventPushSchema, NodeDescriptorSchema, OperationProgressSchema, PermissionDecisionSchema, PermissionRequestSchema,
+  PROTOCOL_VERSION, StoredTaskSchema, type AgentEvent, type NodeDescriptor, type OperationProgress,
   type PermissionDecision, type PermissionRequest,
 } from '@agentdesk/shared';
-import type { Channel, Task } from './api';
+import type { Channel, Task } from './api.js';
 
 export type Push = { version: typeof PROTOCOL_VERSION } & (
   | { type: 'node_heartbeat'; node: NodeDescriptor }
-  | { type: 'event_push'; event: AgentEvent }
+  | { type: 'event_push'; event: AgentEvent; seq?: number; truncated?: true }
+  | { type: 'operation_updated'; operation: OperationProgress }
   | { type: 'approval_request'; request: PermissionRequest }
   | { type: 'approval_decision'; decision: PermissionDecision }
   | { type: 'task_updated'; task: Task }
@@ -20,7 +21,8 @@ export function parseFrame(raw: string): Push {
   const version = PROTOCOL_VERSION;
   switch (frame.type) {
     case 'node_heartbeat': return { version, type: frame.type, node: NodeDescriptorSchema.parse(frame.node) };
-    case 'event_push': return { version, type: frame.type, event: AgentEventSchema.parse(frame.event) };
+    case 'event_push': return EventPushSchema.parse(frame);
+    case 'operation_updated': return { version, type: frame.type, operation: OperationProgressSchema.parse(frame.operation) };
     case 'approval_request': return { version, type: frame.type, request: PermissionRequestSchema.parse(frame.request) };
     case 'approval_decision': return { version, type: frame.type, decision: PermissionDecisionSchema.parse(frame.decision) };
     case 'task_updated': return { version, type: frame.type, task: StoredTaskSchema.parse(frame.task) };

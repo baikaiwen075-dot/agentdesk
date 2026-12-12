@@ -51,12 +51,14 @@ export function ApprovalCard({ request, mobile = false }: { request: PermissionR
 }
 
 export function Approvals({ mobile = false }: { mobile?: boolean }) {
-  const { state, loading, syncError } = useDesk();
+  const { state, loading, errors, refresh } = useDesk();
+  const syncError = errors.pending;
   return <section className="panel approvals flex flex-col min-h-0">
     <div className="panel-head"><h2><ShieldAlert/>待审批<span className={'count ' + (state.pending.length ? 'amber' : '')}>{state.pending.length}</span></h2>
       <small>全部项目</small>
     </div>
     <div className="scroll grow">
+      <Notice error={syncError} retry={refresh}/>
       {state.pending.length ? state.pending.map(r => <ApprovalCard key={r.id} request={r} mobile={mobile}/>) :
         <Empty icon={ShieldCheck} title={loading ? '同步审批中…' : syncError ? '无法同步审批' : '暂无待审批请求'}>
           <span>{syncError ? '请检查连接状态' : '需要授权的操作会出现在这里'}</span>
