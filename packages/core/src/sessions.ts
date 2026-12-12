@@ -43,7 +43,10 @@ export class AgentSessions {
   private readonly sessions = new Map<string, { adapter: AgentAdapter; id: string; queue?: string[] }>();
   readonly gate: PermissionGate;
 
-  constructor(private readonly store: AgentDeskStore, private readonly options: SessionOptions) {
+  constructor(
+    private readonly store: AgentDeskStore, private readonly options: SessionOptions,
+    private readonly onPlanChange?: (planId: string) => void,
+  ) {
     this.gate = new PermissionGate({
       timeoutMs: options.approvalTimeoutMs,
       onApprovalRequested: (request) => {
@@ -69,6 +72,7 @@ export class AgentSessions {
   update(id: string, patch: Parameters<AgentDeskStore['updateTask']>[1]) {
     const task = this.store.updateTask(id, patch);
     this.emit({ type: 'task_updated', task });
+    if (patch.status && task.planId) this.onPlanChange?.(task.planId);
     return task;
   }
 
@@ -153,16 +157,29 @@ export class AgentSessions {
     signal.throwIfAborted();
     const handled = new Set<string>();
     const waiting = new Set<Promise<PermissionDecision>>();
-    let budgetPause: Promise<void> | undefined;
+    let budgetPause: Promise<boolean> | undefined;
     let id: string;
     const onPermissionRequest = (request: PermissionRequest, adapterSignal: AbortSignal = signal) => {
       if (request.taskId !== taskId || request.sessionId !== id) throw new Error('Invalid permission identity');
       handled.add(request.id);
       const result = (async () => {
+        const toolSignal = AbortSignal.any([signal, adapterSignal]);
+        const deny = (reason: string): PermissionDecision => ({
+          requestId: request.id, decision: 'deny', decidedBy: 'policy:deny', reason, decidedAt: now(),
+        });
         // Process preceding usage frames before authorizing the next tool.
         await setImmediate();
-        await budgetPause;
-        return this.permission(turn, request, AbortSignal.any([signal, adapterSignal]));
+        if (budgetPause && !await budgetPause) return deny('Task budget exceeded');
+        const decision = await this.permission(turn, request, toolSignal);
+        if (decision.decision !== 'allow') return decision;
+        // An operator may have approved the tool after a new cost limit was reached.
+        // Recheck at the adapter boundary, including pauses that replace the one we awaited.
+        while (budgetPause) {
+          const pause = budgetPause;
+          if (!await pause) return deny('Task budget exceeded');
+          if (pause === budgetPause) break;
+        }
+        return toolSignal.aborted ? deny('Task cancelled') : decision;
       })();
       waiting.add(result);
       const remove = () => waiting.delete(result);
@@ -222,11 +239,10 @@ export class AgentSessions {
               description: `API cost $${cost} exceeds the approved budget $${approvedCost}. Continue this task?`,
             };
             this.push({ kind: 'permission_request', ...request });
-            budgetPause = this.permission(turn, request, signal, true).then((decision) => {
-              if (decision.decision !== 'allow') throw new PermissionDeniedError(request.id, 'Task budget exceeded');
-              approvedCost = cost;
-            });
-            await budgetPause;
+            budgetPause = this.permission(turn, request, signal, true).then((decision) => decision.decision === 'allow');
+            if (!await budgetPause) throw new PermissionDeniedError(request.id, 'Task budget exceeded');
+            budgetPause = undefined;
+            approvedCost = cost;
           }
         }
       }

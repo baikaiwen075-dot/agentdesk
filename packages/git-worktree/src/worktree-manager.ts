@@ -4,9 +4,9 @@ import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, parse, resolve } from 'node:path';
-import { DEFAULT_WORKTREE_ROOT_NAME, WorktreeError, type WorktreeHookConfig, type WorktreeInfo } from '@agentdesk/shared';
+import { AgentDeskError, DEFAULT_WORKTREE_ROOT_NAME, WorktreeError, type WorktreeHookConfig, type WorktreeInfo } from '@agentdesk/shared';
 import { branchTip, findCheckout, listWorktrees, removeCheckout, withBranchLock } from './checkout.js';
-import { getDiff } from './diff.js';
+import { checkTaskFiles, getDiff, hasUnmergedBase, mergeTree } from './diff.js';
 import { registerPrivateExcludes, unregisterPrivateExcludes, updateExcludes, validateMarker } from './excludes.js';
 import { commonGitDir, git, gitPath, nulFields, withFileLock } from './git.js';
 import { runHooks } from './hooks.js';
@@ -62,15 +62,38 @@ interface MergeOptions {
   targetBranch: string;
   strategy: 'squash' | 'merge';
   commitMessage: string;
+  expectedSource?: string;
+  hasDependencies?: boolean;
 }
 
-async function mergeIntoCheckout(path: string, { worktree, strategy, commitMessage }: MergeOptions): Promise<string> {
+async function mergeIntoCheckout(path: string, opts: MergeOptions): Promise<string> {
+  const { worktree, strategy, commitMessage, expectedSource } = opts;
   const head = (await git(path, ['rev-parse', 'HEAD'])).trimEnd();
+  let source = await branchTip(path, worktree.branch);
+  if (!source || (expectedSource && expectedSource !== source)) throw new WorktreeError(path, 'Task branch has changed');
+  if (opts.hasDependencies && await hasUnmergedBase(path, head, worktree.baseCommit)) {
+    if (strategy === 'merge') {
+      throw new AgentDeskError('INVALID_STATE', 'Merge would restore unmerged upstream history. Use squash for this task.');
+    }
+    // After an upstream squash, Git's common ancestor predates the prerequisite.
+    // Apply only the reviewed delta, including edits to files added upstream.
+    const tree = await mergeTree(path, head, source, worktree.baseCommit);
+    source = (await git(path, ['commit-tree', tree, '-p', head, '-m', commitMessage])).trimEnd();
+  }
+  if (strategy === 'merge') {
+    // Compare merge commits to each parent, including conflict resolutions and
+    // paths no longer present in the index. Merge only the exact tip scanned.
+    const names = await git(path, ['log', '--root', '--format=', '--diff-merges=separate',
+      '--name-only', '--no-renames', '-z', head + '..' + source, '--']);
+    await checkTaskFiles(worktree.path, nulFields(names), true);
+  }
   const mergeHead = await gitPath(path, 'MERGE_HEAD');
   try {
     await git(path, ['merge', ...(strategy === 'squash' ? ['--squash', '--ff'] : ['--no-ff']),
-      '--no-commit', '--no-edit', '--no-overwrite-ignore', '--', 'refs/heads/' + worktree.branch]);
-    if (existsSync(mergeHead) || await git(path, ['diff', '--cached', '--name-only', '-z'])) {
+      '--no-commit', '--no-edit', '--no-overwrite-ignore', '--', source]);
+    const staged = nulFields(await git(path, ['diff', '--cached', '--no-renames', '--name-only', '-z']));
+    await checkTaskFiles(worktree.path, staged);
+    if (existsSync(mergeHead) || staged.length) {
       await git(path, ['commit', '-m', commitMessage]);
     } else if (strategy === 'squash' && existsSync(await gitPath(path, 'SQUASH_MSG'))) {
       await git(path, ['reset', '--merge', head]);
@@ -98,7 +121,27 @@ export class WorktreeManager {
   readonly registerPrivateExcludes = registerPrivateExcludes;
   readonly unregisterPrivateExcludes = unregisterPrivateExcludes;
   readonly getDiff = getDiff;
+  readonly branchTip = branchTip;
   readonly listWorktrees = listWorktrees;
+
+  async isIntegrated(repoPath: string, targetBranch: string, task: {
+    branchName?: string; worktreePath?: string; mergedSourceCommit?: string; mergedTargetCommit?: string;
+  }): Promise<boolean> {
+    if (!task.branchName) return false;
+    const tip = await branchTip(repoPath, task.branchName);
+    const target = await branchTip(repoPath, targetBranch);
+    if (!target) return false;
+    const contains = async (commit: string) =>
+      !(await git(repoPath, ['rev-list', '--max-count=1', target + '..' + commit, '--']));
+    if (tip && await contains(tip)) return true;
+    // Squash does not make the source an ancestor. A receipt is valid only for
+    // that source tip and while its resulting commit is still on the target.
+    if (task.mergedSourceCommit && task.mergedTargetCommit) {
+      return (!tip || tip === task.mergedSourceCommit) && await contains(task.mergedTargetCommit);
+    }
+    // A no-op task can inherit a synthetic join commit from its dependencies.
+    return !!(tip && task.worktreePath && tip === await this.taskBase(task.worktreePath));
+  }
 
   // Worktree-local refs survive daemon restarts and disappear with the checkout.
   async markTaskBase(path: string): Promise<string> {

@@ -63,6 +63,12 @@ export async function updateExcludes(file: string, markerId: string, paths?: rea
 
 export async function registerPrivateExcludes(path: string, paths: readonly string[], markerId: string): Promise<void> {
   await updateExcludes(await gitPath(path, 'info/exclude'), markerId, paths);
+  // The generated files and exclude block may be revoked before review. Keep their
+  // names (never contents) in worktree-local metadata until Git removes the checkout.
+  if (paths.length) {
+    const file = await gitPath(path, 'agentdesk-private-paths');
+    await writeFile(file, paths.map((name) => name.replaceAll('\\', '/')).join('\0') + '\0', { flag: 'a', mode: 0o600 });
+  }
 }
 
 export async function unregisterPrivateExcludes(path: string, markerId: string): Promise<void> {

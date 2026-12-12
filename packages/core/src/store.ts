@@ -29,6 +29,7 @@ const schema = `
     title TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, provider_id TEXT, role_profile_id TEXT,
     node_id TEXT NOT NULL, branch_name TEXT, worktree_path TEXT, write_scope_json TEXT NOT NULL,
     verify_command TEXT, budget_limit_usd REAL, review_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    depends_on_task_ids_json TEXT NOT NULL DEFAULT '[]', merged_source_commit TEXT, merged_target_commit TEXT,
     FOREIGN KEY(plan_id, project_id) REFERENCES plans(id, project_id) ON DELETE CASCADE, UNIQUE(id, project_id)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS sessions (
@@ -95,7 +96,8 @@ export type StoredUsageRecord = z.infer<typeof usageSchema>;
 export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
 export interface StoredTaskEvent { seq: number; event: AgentEvent }
 export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
-type TaskPatch = Partial<Pick<StoredTask, 'status' | 'branchName' | 'worktreePath' | 'reviewSummary'>>;
+type TaskPatch = Partial<Pick<StoredTask, 'status' | 'branchName' | 'worktreePath' | 'reviewSummary'
+  | 'mergedSourceCommit' | 'mergedTargetCommit'>>;
 type Generated<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 type Row = Record<string, SQLOutputValue>;
 const now = () => new Date().toISOString();
@@ -123,6 +125,35 @@ export class AgentDeskStore {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     this.db.exec(schema);
+    this.transaction(() => this.migrateTasks());
+  }
+
+  private migrateTasks() {
+    const columns = new Set(this.db.prepare('PRAGMA table_info(tasks)').all().map((row) => row.name));
+    if (!columns.has('merged_source_commit')) this.db.exec('ALTER TABLE tasks ADD COLUMN merged_source_commit TEXT');
+    if (!columns.has('merged_target_commit')) this.db.exec('ALTER TABLE tasks ADD COLUMN merged_target_commit TEXT');
+    if (columns.has('depends_on_task_ids_json')) return;
+    this.db.exec("ALTER TABLE tasks ADD COLUMN depends_on_task_ids_json TEXT NOT NULL DEFAULT '[]'");
+    // Legacy dispatch inserted all tasks in spec order in a single transaction.
+    for (const { id, spec } of this.listPlans()) {
+      const tasks = this.listTasks({ planId: id });
+      if (!tasks.length || !spec.subtasks.some((s) => s.dependsOn.length)) continue;
+      const byId = new Map<string, string>();
+      for (const [i, task] of tasks.entries()) {
+        const subtask = spec.subtasks[i % spec.subtasks.length]!;
+        if (subtask.title !== task.title || subtask.prompt !== task.prompt) {
+          throw new AgentDeskError('INVALID_STATE', 'Cannot reconstruct dependencies for plan ' + id);
+        }
+        byId.set(subtask.id, task.id);
+        if (byId.size !== spec.subtasks.length) continue;
+        for (const s of spec.subtasks) {
+          this.run('UPDATE tasks SET depends_on_task_ids_json=? WHERE id=?',
+            JSON.stringify(s.dependsOn.map((key) => byId.get(key)!)), byId.get(s.id));
+        }
+        byId.clear();
+      }
+      if (byId.size) throw new AgentDeskError('INVALID_STATE', 'Incomplete legacy plan ' + id);
+    }
   }
 
   close(): void { if (this.db.isOpen) this.db.close(); }
@@ -202,16 +233,35 @@ export class AgentDeskStore {
     return this.requirePlan(id);
   }
 
-  createTask(input: Generated<StoredTask, 'id' | 'createdAt' | 'updatedAt' | 'status' | 'writeScope' | 'nodeId'>): StoredTask {
+  claimPlan(id: string) {
+    const result = this.run("UPDATE plans SET status='running', updated_at=? WHERE id=? AND status='draft'", now(), id);
+    if (result.changes !== 1) throw new AgentDeskError('INVALID_STATE', 'Plan already dispatched');
+  }
+
+  refreshPlan(id: string) {
+    const rows = this.db.prepare('SELECT DISTINCT status FROM tasks WHERE plan_id=?').all(id);
+    const statuses = new Set(rows.map((row) => taskSchema.shape.status.parse(row.status)));
+    if (!statuses.size) return;
+    const active = statuses.has('queued') || statuses.has('planning') || statuses.has('running') || statuses.has('awaiting_approval');
+    const priority = ['failed', 'cancelled', 'reviewing'] as const;
+    const status = active ? 'running' : priority.find((s) => statuses.has(s)) ?? 'completed';
+    if (this.requirePlan(id).status !== status) this.updatePlanStatus(id, status);
+  }
+
+  createTask(input: Generated<StoredTask, 'id' | 'createdAt' | 'updatedAt' | 'status' | 'writeScope' | 'nodeId' | 'dependsOnTaskIds'>): StoredTask {
     const time = now();
     const t = taskSchema.parse({
       ...input, id: input.id ?? randomUUID(), createdAt: input.createdAt ?? time, updatedAt: input.updatedAt ?? time,
       status: input.status ?? 'queued', nodeId: input.nodeId ?? 'local-win', writeScope: input.writeScope ?? [],
     });
-    this.run('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    this.run(`INSERT INTO tasks (id, project_id, plan_id, parent_task_id, title, prompt, status, provider_id,
+      role_profile_id, node_id, branch_name, worktree_path, write_scope_json, verify_command, budget_limit_usd,
+      review_summary, created_at, updated_at, depends_on_task_ids_json, merged_source_commit, merged_target_commit)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       t.id, t.projectId, t.planId, t.parentTaskId, t.title, t.prompt, t.status, t.providerId, t.roleProfileId, t.nodeId,
       t.branchName, t.worktreePath, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand),
-      t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt);
+      t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt, JSON.stringify(t.dependsOnTaskIds),
+      t.mergedSourceCommit, t.mergedTargetCommit);
     return t;
   }
 
@@ -225,8 +275,9 @@ export class AgentDeskStore {
 
   updateTask(id: string, patch: TaskPatch): StoredTask {
     const t = taskSchema.parse({ ...this.requireTask(id), ...patch, updatedAt: now() });
-    this.run('UPDATE tasks SET status=?, branch_name=?, worktree_path=?, review_summary=?, updated_at=? WHERE id=?',
-      t.status, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt, id);
+    this.run(`UPDATE tasks SET status=?, branch_name=?, worktree_path=?, review_summary=?, updated_at=?,
+      merged_source_commit=?, merged_target_commit=? WHERE id=?`,
+      t.status, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt, t.mergedSourceCommit, t.mergedTargetCommit, id);
     return t;
   }
 
@@ -260,6 +311,36 @@ export class AgentDeskStore {
     return this.many(approvalSchema, `SELECT request_json,decision_json,decided_via,created_at,decided_at
       FROM approvals WHERE (? IS NULL OR task_id=?) ORDER BY rowid`, taskId ?? null, taskId ?? null);
   }
+
+  denyPendingApprovals(taskId: string | undefined, decidedBy: string, reason: string, time = now()) {
+    this.run(`UPDATE approvals SET decision_json=json_object('requestId', id, 'decision', 'deny',
+      'decidedBy', ?, 'reason', ?, 'decidedAt', ?), decided_via='policy', decided_at=?
+      WHERE decision_json IS NULL AND (? IS NULL OR task_id=?)`, decidedBy, reason, time, time, taskId, taskId);
+  }
+
+  recoverInterruptedState() {
+    this.transaction(() => {
+      const time = now();
+      this.denyPendingApprovals(undefined, 'system:recovery', 'Daemon restarted before approval completed', time);
+      this.run('UPDATE sessions SET ended_at=? WHERE ended_at IS NULL', time);
+      const interrupted = this.many(taskSchema, `SELECT * FROM tasks
+        WHERE status IN ('queued','planning','running','awaiting_approval')`);
+      const plans = new Set<string>();
+      for (const task of interrupted) {
+        this.run('UPDATE tasks SET status=?, updated_at=? WHERE id=?',
+          task.status === 'queued' ? 'cancelled' : 'failed', time, task.id);
+        this.appendEvent({
+          taskId: task.id, sessionId: 'orchestrator', kind: 'diagnostic', level: 'error', timestamp: time,
+          message: 'Daemon restarted while task was ' + task.status + '. Execution was interrupted.',
+        });
+        if (task.planId) plans.add(task.planId);
+      }
+      // A crash can also occur between the last task update and the plan refresh.
+      for (const row of this.db.prepare("SELECT id FROM plans WHERE status='running'").all()) plans.add(String(row.id));
+      for (const id of plans) this.refreshPlan(id);
+    });
+  }
+
   decideApproval(input: PermissionDecision, via: z.infer<typeof viaSchema>): StoredApproval {
     const d = PermissionDecisionSchema.parse(input);
     const result = this.run(`UPDATE approvals SET decision_json=?, decided_via=?, decided_at=?

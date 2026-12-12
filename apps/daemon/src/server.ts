@@ -14,7 +14,7 @@ import { generateAccessToken, hashToken, RELAY_CLOSE_CODES, verifyTokenHash } fr
 import { AgentDeskOrchestrator, AgentDeskStore, type OrchestratorOptions } from '@agentdesk/core';
 import {
   DAEMON_CREDENTIAL, DEFAULT_DAEMON_PORT, NodeDescriptorSchema, PermissionDecisionSchema, PROTOCOL_VERSION, RelayAuthSchema,
-  type ProviderManifest,
+  type NodeDescriptor, type ProviderManifest,
 } from '@agentdesk/shared';
 import { errorResponse, registerApi } from './api.js';
 import { RelayBridge, relayConfig, relayFromEnv, type RelayBridgeOptions } from './relay-bridge.js';
@@ -128,13 +128,29 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     }
   }
 
+  const failureLimit = 5;
+  let failures = 0;
+  let currentNode: NodeDescriptor;
   function heartbeat(status: 'online' | 'offline') {
-    const node = store.upsertNode(NodeDescriptorSchema.parse({
+    const node = NodeDescriptorSchema.parse({
       id: nodeId, os: nodeId === 'local-win' ? 'win32' : 'linux', arch: process.arch,
       capabilities: ['git-worktree', 'acp', 'headless'], status, lastHeartbeatAt: new Date().toISOString(),
-    }));
-    broadcast({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node });
-    if (status === 'online') bridge?.heartbeat(node);
+    });
+    try {
+      currentNode = store.upsertNode(node);
+      failures = 0;
+    } catch (error) {
+      // Retry only on the next interval. A synchronous retry loop would block the API.
+      failures = Math.min(failureLimit, failures + 1);
+      currentNode = { ...node, status: 'degraded' };
+      console.warn('SQLite heartbeat failed', failures, error instanceof Error ? error.message : 'Database error');
+    }
+    try {
+      broadcast({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node: currentNode });
+      if (status === 'online') bridge?.heartbeat(currentNode);
+    } catch (error) {
+      console.warn('Heartbeat broadcast failed', error instanceof Error ? error.message : 'Transport error');
+    }
   }
 
   const unsubscribe = orchestrator.subscribe(broadcast);
@@ -158,7 +174,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
 
   function attach(socket: WebSocket) {
     authorized.add(socket);
-    socket.send(JSON.stringify({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node: store.getNode(nodeId) }));
+    socket.send(JSON.stringify({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node: currentNode }));
     socket.on('message', (data) => {
       try {
         const frame = approval.parse(JSON.parse(data.toString('utf8')));
@@ -192,7 +208,10 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     });
   });
 
-  await app.register(async (api) => registerApi(api, { orchestrator, providers, nodeId, assetsDir }), { prefix: '/api/v1' });
+  await app.register(async (api) => registerApi(api, {
+    orchestrator, providers, nodeId, assetsDir,
+    currentNode: () => currentNode, canDispatch: () => failures < failureLimit,
+  }), { prefix: '/api/v1' });
   const web = options.webDistDir && resolve(options.webDistDir);
   if (web && statSync(web, { throwIfNoEntry: false })?.isDirectory()) {
     await app.register(staticFiles, {

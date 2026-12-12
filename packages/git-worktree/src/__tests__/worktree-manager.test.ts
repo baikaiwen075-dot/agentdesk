@@ -41,6 +41,34 @@ describe('worktree paths and ports', () => {
 });
 
 describe('real Git worktrees', () => {
+  it.each(['.mcp.json', 'managed/removed file.json'])('rejects intermediate private history for %s but allows a clean squash', async (name) => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const { worktree } = await manager.createWorktree({ repoPath, worktreeRoot, taskId: 'history' });
+    const before = head(repoPath);
+    const { path } = worktree;
+    if (name.startsWith('managed/')) await manager.registerPrivateExcludes(path, [name], 'history');
+    write(join(path, name), 'fixture only\n');
+    git(path, 'add', '-f', '--', name);
+    git(path, 'commit', '-qm', 'temporary file');
+    const intermediate = head(path);
+    git(path, 'rm', '--', name);
+    write(join(path, 'safe.txt'), 'safe\n');
+    git(path, 'add', 'safe.txt');
+    git(path, 'commit', '-qm', 'safe final tree');
+    await manager.unregisterPrivateExcludes(path, 'history');
+    const opts = { repoPath, worktree, targetBranch: 'main', commitMessage: 'reviewed' };
+    await expect(manager.mergeWorktree({ ...opts, strategy: 'merge' })).rejects.toMatchObject({
+      code: 'WORKTREE_ERROR', message: expect.stringMatching(/private.*squash/i),
+    });
+    expect(head(repoPath)).toBe(before);
+    expect(status(repoPath)).toBe('');
+    await manager.mergeWorktree({ ...opts, strategy: 'squash' });
+    expect(git(repoPath, 'rev-list', 'main')).not.toContain(intermediate);
+    expect(git(repoPath, 'log', '--format=', '--name-only', 'main', '--', name)).toBe('');
+    expect(read(join(repoPath, 'safe.txt'))).toBe('safe\n');
+    expect(status(repoPath)).toBe('');
+  }, 30_000);
+
   it('filters inherited credentials for Git and hooks but accepts explicit overrides', async () => {
     const { repoPath } = gitFixture();
     const key = 'AGENTDESK_SECRET_DEMO';

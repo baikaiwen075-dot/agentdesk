@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { UniversalAcpAdapter } from '@agentdesk/acp-runtime';
-import { PrivacyPolicyViolationError, ScopeConflictError } from '@agentdesk/shared';
+import { PrivacyPolicyViolationError, ScopeConflictError, type PermissionDecision } from '@agentdesk/shared';
 import { git, gitFixture } from '../../../git-worktree/src/__tests__/git-fixture.js';
 import { AgentDeskOrchestrator, AgentDeskStore, detectScopeConflicts, summarizeUsage } from '../index.js';
 import { contributor, decision, mock, reviewer, subtask } from './fixtures.js';
@@ -27,6 +27,148 @@ function setup() {
 }
 
 describe('AgentDeskOrchestrator', () => {
+  it('claims a draft once across two connections even if both dispatchers read the draft', async () => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const db = join(root, 'dispatch.db');
+    const first = new AgentDeskStore(db);
+    const second = new AgentDeskStore(db);
+    const owner = new AgentDeskOrchestrator({ store: first, providers: [mock] });
+    const contender = new AgentDeskOrchestrator({ store: second, providers: [mock] });
+    try {
+      const { id: projectId } = first.createProject({ name: 'test', repoPath, worktreeRoot });
+      const plan = owner.createPlan({ projectId, objective: 'once', subtasks: [subtask('a', []), subtask('b', [], ['a'])] });
+      const stale = second.requirePlan(plan.id);
+      const tasks = await owner.dispatchPlan(plan.id);
+      vi.spyOn(second, 'requirePlan').mockReturnValueOnce(stale);
+      await expect(contender.dispatchPlan(plan.id)).rejects.toMatchObject({ code: 'INVALID_STATE', message: 'Plan already dispatched' });
+      await expect(owner.dispatchPlan(plan.id)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+      expect(second.listTasks({ planId: plan.id }).map((t) => t.id)).toEqual(tasks.map((t) => t.id));
+      expect(tasks[1]?.dependsOnTaskIds).toEqual([tasks[0]?.id]);
+    } finally {
+      await owner.close();
+      await contender.close();
+      first.close();
+      second.close();
+    }
+  }, 20_000);
+
+  it('reschedules a join once when a sibling finished during cross-review budget approval', async () => {
+    const { engine, store, projectId, status } = setup();
+    const plan = engine.createPlan({ projectId, objective: 'join', subtasks: [
+      { ...subtask('a'), providerId: reviewer.id },
+      { ...subtask('b', []), providerId: reviewer.id },
+      { ...subtask('join', [], ['a', 'b']), prompt: 'no changes', providerId: reviewer.id },
+    ] });
+    const [a, b, c] = await engine.dispatchPlan(plan.id, { budgetLimitUsd: 0 });
+    await status(a!.id, 'reviewing');
+    await status(b!.id, 'awaiting_approval');
+    const review = engine.runCrossReview(a!.id, mock.id);
+    await status(a!.id, 'awaiting_approval');
+    const requests = engine.permissionGate.listPending();
+    const budget = requests.find((r) => r.taskId === a!.id)!;
+    expect(budget.description).toMatch(/budget/i);
+    engine.decideApproval(decision(requests.find((r) => r.taskId === b!.id)!.id), 'desktop');
+    await status(b!.id, 'reviewing');
+    expect(store.requireTask(c!.id).status).toBe('queued');
+    engine.decideApproval(decision(budget.id), 'desktop');
+    await review;
+    await status(c!.id, 'completed');
+    expect(store.listSessions(c!.id)).toHaveLength(1);
+    const path = store.requireTask(c!.id).worktreePath!;
+    for (const file of ['a.txt', 'b.txt']) expect(readFileSync(join(path, file), 'utf8')).toBe('written\n');
+    expect(store.listTasks({ planId: plan.id }).some((t) => t.status === 'queued')).toBe(false);
+    expect(store.requirePlan(plan.id).status).toBe('reviewing');
+  }, 60_000);
+
+  it('cascades queued cancellation immediately in reverse order and broadcasts every transition', async () => {
+    const { engine, store, projectId, pending } = setup();
+    const plan = engine.createPlan({ projectId, objective: 'cascade', subtasks: [
+      subtask('last', [], ['child']), subtask('child', [], ['middle']), subtask('middle', [], ['hold']), subtask('hold', []),
+    ] });
+    const cancelled: string[] = [];
+    engine.subscribe((m) => {
+      if (m.type === 'task_updated' && m.task.status === 'cancelled') cancelled.push(m.task.title);
+    });
+    const tasks = await engine.dispatchPlan(plan.id);
+    await pending();
+    await engine.cancelTask(tasks[2]!.id);
+    expect(cancelled.sort()).toEqual(['child', 'last', 'middle']);
+    expect(store.listTasks({ planId: plan.id }).map((t) => t.status))
+      .toEqual(['cancelled', 'cancelled', 'cancelled', 'awaiting_approval']);
+    await engine.cancelTask(tasks[3]!.id);
+    expect(store.requirePlan(plan.id).status).toBe('cancelled');
+  }, 30_000);
+
+  it('refuses a downstream merge before review and after upstream cancellation without changing main', async () => {
+    const { engine, store, projectId, repoPath, status } = setup();
+    const before = git(repoPath, 'rev-parse', 'main');
+    const plan = engine.createPlan({ projectId, objective: 'blocked', subtasks: [
+      subtask('parent'), subtask('dependent', ['dependent.txt'], ['parent']),
+    ] });
+    const [a, b] = await engine.dispatchPlan(plan.id);
+    await status(b!.id, 'reviewing');
+    expect(store.requireTask(a!.id).status).toBe('reviewing');
+    await expect(engine.mergeTask(b!.id, { strategy: 'merge' })).rejects.toMatchObject({
+      code: 'INVALID_STATE', message: expect.stringContaining('Merge upstream dependencies before merging this task'),
+    });
+    expect(git(repoPath, 'rev-parse', 'main')).toBe(before);
+    store.updateTask(a!.id, { status: 'failed' });
+    await expect(engine.mergeTask(b!.id, { strategy: 'merge' })).rejects.toMatchObject({
+      code: 'INVALID_STATE', message: expect.stringContaining('failed'),
+    });
+    store.updateTask(a!.id, { status: 'reviewing' });
+    await engine.cancelTask(a!.id);
+    await expect(engine.mergeTask(b!.id, { strategy: 'squash' })).rejects.toMatchObject({
+      code: 'INVALID_STATE', message: expect.stringContaining('cancelled'),
+    });
+    expect(git(repoPath, 'rev-parse', 'main')).toBe(before);
+    expect(git(repoPath, 'status', '--porcelain')).toBe('');
+  }, 40_000);
+
+  it.each(['merge', 'squash'] as const)('checks transitive ancestors and previews exactly what lands after upstream %s', async (strategy) => {
+    const { engine, store, projectId, repoPath, status } = setup();
+    const before = git(repoPath, 'rev-parse', 'main');
+    const plan = engine.createPlan({ projectId, objective: 'ordered', subtasks: [
+      subtask('parent'), { ...subtask('noop', [], ['parent']), prompt: 'no changes' },
+      subtask('dependent', ['dependent.txt', 'parent.txt'], [strategy === 'merge' ? 'parent' : 'noop']),
+    ] });
+    const [a, middle, b] = await engine.dispatchPlan(plan.id);
+    await status(b!.id, 'reviewing');
+    await status(middle!.id, 'completed');
+    expect(store.requireTask(middle!.id).status).toBe('completed');
+    await expect(engine.mergeTask(b!.id, { strategy })).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    expect(git(repoPath, 'rev-parse', 'main')).toBe(before);
+    const merged = await engine.mergeTask(a!.id, { strategy, cleanup: strategy === 'squash' });
+    if (strategy === 'merge') {
+      const path = merged.task.worktreePath!;
+      git(path, 'commit', '--allow-empty', '-qm', 'unreviewed new commit');
+      await expect(engine.mergeTask(b!.id, { strategy })).rejects.toMatchObject({ code: 'INVALID_STATE' });
+      expect(git(repoPath, 'rev-parse', 'main').trim()).toBe(merged.commit);
+      git(path, 'reset', '--soft', 'HEAD^');
+    }
+    writeFileSync(join(repoPath, 'independent.txt'), 'separate work\n');
+    git(repoPath, 'add', 'independent.txt');
+    git(repoPath, 'commit', '-qm', 'separate work');
+    const target = git(repoPath, 'rev-parse', 'main').trim();
+    const path = store.requireTask(b!.id).worktreePath!;
+    writeFileSync(join(path, 'parent.txt'), 'downstream edit\n');
+    const index = git(path, 'ls-files', '--stage');
+    const preview = await engine.getTaskDiff(b!.id);
+    expect(git(path, 'ls-files', '--stage')).toBe(index);
+    expect(preview.files.map((f) => f.path)).toEqual(['dependent.txt', 'parent.txt']);
+    expect(preview.patch).toContain('-written\n+downstream edit');
+    if (strategy === 'squash') {
+      await expect(engine.mergeTask(b!.id, { strategy: 'merge' })).rejects.toMatchObject({
+        code: 'INVALID_STATE', message: expect.stringContaining('squash'),
+      });
+      expect(git(repoPath, 'rev-parse', 'main').trim()).toBe(target);
+    }
+    await engine.mergeTask(b!.id, { strategy });
+    expect(git(repoPath, 'diff', '--binary', target, 'main')).toBe(preview.patch);
+    expect(git(repoPath, 'status', '--porcelain')).toBe('');
+    expect(store.requirePlan(plan.id).status).toBe('completed');
+  }, 60_000);
+
   it('does not pass daemon secrets to verification commands', async () => {
     vi.stubEnv('AGENTDESK_SECRET_DEMO', 'inherited').stubEnv('AGENTDESK_DAEMON_AUTH_TOKEN', 'fixture');
     try {
@@ -200,6 +342,57 @@ describe('AgentDeskOrchestrator', () => {
       await vi.waitFor(() => expect(store.requireTask(task.id).status).toBe('completed'), timeout);
       expect(store.listUsageRecords()).toMatchObject([{ source: 'headless', usage: { inputTokens: 3, outputTokens: 8 } }]);
     } finally { await engine.close(); store.close(); }
+  }, 30_000);
+
+  it.each(['deny', 'allow', 'cancel'] as const)('holds an in-flight tool allow until the budget decision (%s)', async (outcome) => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const store = new AgentDeskStore();
+    const { id: projectId } = store.createProject({ name: 'race', repoPath, worktreeRoot });
+    let charge!: () => void;
+    const usageReady = new Promise<void>((resolve) => { charge = resolve; });
+    const received = vi.fn<(decision: PermissionDecision | void) => void>();
+    const engine = new AgentDeskOrchestrator({
+      store, providers: [mock], runtimeDir: join(root, 'runtime'),
+      adapterFactory: (manifest, options) => {
+        let taskId: string;
+        return {
+          manifest, probe: async () => ({ available: true }),
+          startSession: async (input) => { taskId = input.taskId; return 'race-session'; },
+          async *prompt(sessionId) {
+            const identity = { taskId, sessionId, timestamp: new Date().toISOString() };
+            const response = options.onPermissionRequest!({
+              ...identity, id: 'tool', risk: 'medium', action: 'run_command', description: 'Run tests',
+            }, options.signal!);
+            const delivered = Promise.resolve(response).then(received);
+            await usageReady;
+            yield { ...identity, kind: 'usage', usage: { inputTokens: 100, outputTokens: 50 } };
+            await delivered;
+          },
+          decidePermission: async () => undefined, cancel: async () => undefined, closeSession: async () => undefined,
+        };
+      },
+    });
+    try {
+      const { id } = await engine.dispatchSingleTask({ projectId, title: 'race', prompt: 'race', providerId: mock.id, budgetLimitUsd: 0 });
+      await vi.waitUntil(() => engine.permissionGate.listPending().some((r) => r.id === 'tool'), timeout);
+      charge();
+      const budget = await vi.waitUntil(() => engine.permissionGate.listPending().find((r) => /budget/i.test(r.description)), timeout);
+      engine.decideApproval(decision('tool'), 'desktop');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(received).not.toHaveBeenCalled();
+      expect(store.requireTask(id).status).toBe('awaiting_approval');
+      if (outcome === 'cancel') await engine.cancelTask(id);
+      else engine.decideApproval(decision(budget!.id, outcome), 'desktop');
+      const expected = { allow: 'completed', deny: 'failed', cancel: 'cancelled' };
+      await vi.waitFor(() => expect(store.requireTask(id).status).toBe(expected[outcome]), timeout);
+      expect(received).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        requestId: 'tool', decision: outcome === 'allow' ? 'allow' : 'deny',
+      }));
+    } finally {
+      charge();
+      await engine.close();
+      store.close();
+    }
   }, 30_000);
 
   it('pauses at cumulative API budget, denies continuation and records nonzero verification', async () => {

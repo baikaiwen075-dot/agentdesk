@@ -59,6 +59,77 @@ describe('Cloudflare Access relay configuration', () => {
 });
 
 describe('AgentDesk local daemon', () => {
+  it('survives a busy heartbeat, stops dispatch after five consecutive failures and recovers on the next tick', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new AgentDeskStore();
+    const writeNode = vi.spyOn(store, 'upsertNode');
+    const fail = () => { throw new Error('SQLITE_BUSY'); };
+    try {
+      const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers, store, heartbeatMs: 100 });
+      try {
+        const health = async () => (await app.inject('/api/v1/health')).json();
+        const post = (path: string) => app.inject({ method: 'POST', url: '/api/v1' + path, payload: {} });
+        writeNode.mockImplementationOnce(fail);
+        expect(() => vi.advanceTimersByTime(100)).not.toThrow();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('heartbeat'), 1, 'SQLITE_BUSY');
+        expect(await health()).toMatchObject({ ok: true });
+        expect((await app.inject('/api/v1/nodes')).json()).toMatchObject([{ status: 'degraded' }]);
+        vi.advanceTimersByTime(100);
+        expect((await app.inject('/api/v1/nodes')).json()).toMatchObject([{ status: 'online' }]);
+        for (let tick = 0; tick < 5; tick++) writeNode.mockImplementationOnce(fail);
+        vi.advanceTimersByTime(400);
+        expect((await post('/tasks')).statusCode).toBe(400);
+        vi.advanceTimersByTime(100);
+        expect(await health()).toMatchObject({ ok: false });
+        for (const path of ['/tasks', '/plans/generate', '/plans/id/dispatch']) {
+          expect((await post(path)).statusCode).toBe(503);
+        }
+        expect(store.listTasks()).toHaveLength(0);
+        vi.advanceTimersByTime(100);
+        expect(await health()).toMatchObject({ ok: true });
+        expect((await app.inject('/api/v1/nodes')).json()).toMatchObject([{ status: 'online' }]);
+        expect((await post('/tasks')).statusCode).toBe(400);
+      } finally { await app.close(); }
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+      store.close();
+    }
+  });
+
+  it('clears crashed sessions, active tasks and ghost approvals before serving requests and on cancellation', async () => {
+    const dataDir = temporaryDirectory();
+    const store = new AgentDeskStore(join(dataDir, 'agentdesk.db'));
+    const { id: projectId } = store.createProject({ name: 'test', repoPath: dataDir });
+    for (const status of ['running', 'queued', 'planning', 'awaiting_approval'] as const) {
+      store.createTask({ id: status, projectId, title: status, prompt: status, status });
+    }
+    const ghost = (db: AgentDeskStore, taskId: string) => {
+      const session = db.createSession({ taskId, providerId: mock.id, nodeId: 'local-win', worktreePath: dataDir });
+      db.createApproval({ id: taskId, taskId, sessionId: session.id, action: 'run_command', description: 'test',
+        risk: 'medium', timestamp: new Date().toISOString() });
+    };
+    ghost(store, 'awaiting_approval');
+    store.close();
+    const app = await createDaemonServer({ dataDir, providers });
+    try {
+      expect(app.store.listTasks().map((t) => t.status)).toEqual(['failed', 'cancelled', 'failed', 'failed']);
+      expect(app.store.listSessions('awaiting_approval')[0]?.endedAt).toBeTruthy();
+      const approvals = async () => (await app.inject('/api/v1/approvals')).json();
+      expect(await approvals()).toMatchObject({
+        pending: [], history: [{ decision: { decision: 'deny', decidedBy: 'system:recovery' }, decidedVia: 'policy' }],
+      });
+      const task = app.store.createTask({ projectId, title: 'orphan', prompt: 'test', status: 'awaiting_approval' });
+      ghost(app.store, task.id);
+      expect(app.orchestrator.permissionGate.listPending()).toEqual([]);
+      expect((await approvals()).pending).toHaveLength(1);
+      expect((await app.inject({ method: 'POST', url: '/api/v1/tasks/' + task.id + '/cancel' })).statusCode).toBe(200);
+      expect((await approvals()).pending).toEqual([]);
+      expect(app.store.getApproval(task.id)?.decision?.decision).toBe('deny');
+    } finally { await app.close(); }
+  });
+
   it('refuses non-loopback startup without credentials and rejects malformed tokens and hashes', async () => {
     const dataDir = temporaryDirectory();
     vi.stubEnv('AGENTDESK_DAEMON_AUTH_TOKEN', undefined);

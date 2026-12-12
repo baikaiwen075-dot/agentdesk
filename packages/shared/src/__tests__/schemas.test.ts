@@ -252,7 +252,7 @@ const relay = {
   event_push: { version, type: 'event_push', event: events.usage },
   task_updated: { version, type: 'task_updated', task: {
     id: 't', projectId: 'p', title: 'Task', prompt: 'Work', status: 'running', nodeId: 'local-win',
-    writeScope: [], createdAt: now, updatedAt: now,
+    writeScope: [], dependsOnTaskIds: [], createdAt: now, updatedAt: now,
   } },
   approval_request: { version, type: 'approval_request', request },
   approval_decision: { version, type: 'approval_decision', decision },

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, RouteShorthandOptions } from 'fastify';
 import { z } from 'zod';
 import {
   AgentDeskError, PermissionDecisionSchema, PROTOCOL_VERSION,
@@ -49,12 +49,26 @@ interface ApiOptions {
   providers: readonly ProviderManifest[];
   nodeId: NodeDescriptor['id'];
   assetsDir: string;
+  currentNode: () => NodeDescriptor;
+  canDispatch: () => boolean;
 }
 
-export function registerApi(app: FastifyInstance, { orchestrator, providers, nodeId, assetsDir }: ApiOptions) {
+export function registerApi(app: FastifyInstance, { orchestrator, providers, nodeId, assetsDir, currentNode, canDispatch }: ApiOptions) {
   const { store } = orchestrator;
-  app.get('/health', async () => ({ ok: true, version: PROTOCOL_VERSION, nodeId }));
-  app.get('/nodes', async () => store.listNodes());
+  const dispatch: RouteShorthandOptions = {
+    onRequest: async (_request, reply) => {
+      if (!canDispatch()) {
+        return reply.code(503).send({ code: 'NODE_DEGRADED', message: 'Database heartbeat failed. Retry after recovery.' });
+      }
+    },
+  };
+  app.get('/health', async () => ({ ok: canDispatch(), version: PROTOCOL_VERSION, nodeId }));
+  app.get('/nodes', async () => {
+    const node = currentNode();
+    if (node.status !== 'degraded') return store.listNodes();
+    try { return [...store.listNodes().filter((n) => n.id !== nodeId), node]; }
+    catch { return [node]; }
+  });
   app.get('/providers', async () => providers);
   app.post('/providers/probe', async (req) => {
     const { providerId } = z.object({ providerId: text.optional() }).strict().default({}).parse(req.body);
@@ -79,17 +93,17 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     const plan = orchestrator.createPlan(CreatePlanSchema.parse(req.body));
     return reply.code(201).send(plan);
   });
-  app.post('/plans/generate', async (req, reply) => {
+  app.post('/plans/generate', dispatch, async (req, reply) => {
     const plan = await orchestrator.generatePlanWithPlanner(GeneratePlanSchema.parse(req.body));
     return reply.code(201).send(plan);
   });
-  app.post('/plans/:id/dispatch', async (req, reply) => {
+  app.post('/plans/:id/dispatch', dispatch, async (req, reply) => {
     const tasks = await orchestrator.dispatchPlan(pathId(req), DispatchPlanSchema.optional().parse(req.body));
     return reply.code(202).send({ tasks });
   });
 
   app.get('/tasks', async (req) => store.listTasks(projectFilter.extend({ planId: text.optional() }).strict().parse(req.query)));
-  app.post('/tasks', async (req, reply) => {
+  app.post('/tasks', dispatch, async (req, reply) => {
     const task = await orchestrator.dispatchSingleTask(DispatchTaskSchema.parse(req.body));
     return reply.code(202).send(task);
   });

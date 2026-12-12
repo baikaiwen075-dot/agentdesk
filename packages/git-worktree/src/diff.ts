@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorktreeError } from '@agentdesk/shared';
@@ -12,21 +12,64 @@ export interface WorktreeDiff {
 
 // A forced add can put generated config (including resolved MCP secrets) into the index.
 // Enforce this before returning a task patch to a reviewer as well as before committing it.
-async function checkTaskFiles(path: string, files: WorktreeDiff['files']) {
-  if (!files.length) return;
-  const exclude = await gitPath(path, 'info/exclude');
-  const ignored = new Set(nulFields(await git(path, ['ls-files', '-ci', '-z', '--exclude-from=' + exclude])));
-  if (files.some((file) => ignored.has(file.path) ||
-    /(?:^|\/)(?:\.env(?:\..*)?|secrets\.enc|[^/]+\.(?:sqlite3?|db)(?:-wal|-shm)?)$/i.test(file.path))) {
-    throw new WorktreeError(path, 'Refusing to share or commit private files');
+const sensitive = /(?:^|\/)(?:\.env(?:\.[^/]*)?|secrets\.enc|auth\.json|\.mcp\.json|[^/]+\.(?:sqlite3?|db)(?:-wal|-shm)?)$/i;
+const config = /(?:^|\/)(?:\.gemini\/settings\.json|\.agents\/mcp_config\.json|\.codex\/config\.toml|cordis\.patch\.yml|muse\/settings\.json)$/i;
+
+export async function checkTaskFiles(path: string, names: string[], history = false) {
+  if (!names.length) return;
+  const message = history
+    ? 'Task history contains private files. Use squash or rewrite the branch history before merging.'
+    : 'Refusing to share or commit private files';
+  const saved = await readFile(await gitPath(path, 'agentdesk-private-paths'), 'utf8').catch((error: unknown) => {
+    if (hasCode(error, 'ENOENT')) return '';
+    throw error;
+  });
+  const managed = nulFields(saved.toLowerCase());
+  // --no-index also matches files deleted before the tip. Bound each argument
+  // list on Windows and prefix paths so a leading colon cannot introduce magic.
+  let batch: string[] = [];
+  let length = 0;
+  const checkIgnored = async () => {
+    if (await git(path, ['check-ignore', '--no-index', '--', ...batch], undefined, [1])) {
+      throw new WorktreeError(path, message);
+    }
+    length = 0;
+    batch = [];
+  };
+  for (const name of new Set(names)) {
+    const key = name.toLowerCase();
+    if (sensitive.test(name) || config.test(name) || managed.some((p) => key === p || key.startsWith(p + '/'))) {
+      throw new WorktreeError(path, message);
+    }
+    batch.push('./' + name);
+    length += name.length + 5;
+    if (length > 8000) await checkIgnored();
   }
+  if (batch.length) await checkIgnored();
 }
 
-async function readDiff(path: string, options: string[], paths: string[], env?: NodeJS.ProcessEnv, base = 'HEAD') {
+// Join commits created by the scheduler can be unique even after both parents
+// were merged. Only look for actual prerequisite commits outside the target.
+export async function hasUnmergedBase(path: string, target: string, base: string) {
+  return !!await git(path, ['rev-list', '--max-count=1', '--no-merges', target + '..' + base, '--']);
+}
+
+export async function mergeTree(path: string, target: string, source: string, base?: string, env?: NodeJS.ProcessEnv) {
+  const [tree, ...conflictingFiles] = nulFields(await git(path, [
+    'merge-tree', '--write-tree', '-z', '--name-only', '--no-messages',
+    ...(base ? ['--merge-base=' + base] : []), target, source,
+  ], env, [1]));
+  if (!tree || conflictingFiles.length) {
+    throw new WorktreeError(path, 'Merge conflicts: ' + conflictingFiles.join(', '), { conflictingFiles });
+  }
+  return tree;
+}
+
+async function readDiff(path: string, options: string[], paths: string[], env?: NodeJS.ProcessEnv, base = 'HEAD', tree?: string) {
   const flags = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--ignore-submodules=none'];
   const output = await git(path, [
     '-c', 'core.quotePath=false', '--literal-pathspecs', 'diff', ...flags, '--raw', '--numstat', '--patch', '--binary', '-z',
-    ...options, base, '--', ...paths,
+    ...options, base, ...(tree ? [tree] : []), '--', ...paths,
   ], env);
   // Git emits raw header/path pairs, then numstat records, then NUL NUL and the unified patch.
   const split = output.indexOf('\0\0');
@@ -45,7 +88,7 @@ async function readDiff(path: string, options: string[], paths: string[], env?: 
   return { files, patch: output.slice(split + 2) };
 }
 
-export async function getDiff(worktreePath: string, base = 'HEAD'): Promise<WorktreeDiff> {
+export async function getDiff(worktreePath: string, base = 'HEAD', target?: string): Promise<WorktreeDiff> {
   if (base !== 'HEAD' && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) throw new Error('Expected a base commit ID');
   const status = nulFields(await git(worktreePath, [
     'status', '--porcelain=v1', '--no-renames', '-z', '--untracked-files=all', '--ignore-submodules=none',
@@ -54,13 +97,19 @@ export async function getDiff(worktreePath: string, base = 'HEAD'): Promise<Work
   let scratch: string | undefined;
   try {
     let env: NodeJS.ProcessEnv | undefined;
-    if (status.some((entry) => entry.startsWith('?? '))) {
+    if (target || status.some((entry) => entry.startsWith('?? '))) {
       scratch = await mkdtemp(join(tmpdir(), 'ad-index-'));
       const index = join(scratch, 'index');
       await copyFile(await gitPath(worktreePath, 'index'), index).catch((error: unknown) => {
         if (!hasCode(error, 'ENOENT')) throw error;
       });
       env = { GIT_INDEX_FILE: index };
+      if (target) {
+        // Do not leave preview commits or copies of uncommitted files in the repository.
+        env.GIT_OBJECT_DIRECTORY = join(scratch, 'objects');
+        await mkdir(env.GIT_OBJECT_DIRECTORY);
+        env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(await gitPath(worktreePath, 'objects'));
+      }
       await git(worktreePath, ['-c', 'core.hooksPath=' + scratch, '-c', 'core.splitIndex=false',
         'add', '--intent-to-add', '--', '.'], env);
     }
@@ -75,7 +124,23 @@ export async function getDiff(worktreePath: string, base = 'HEAD'): Promise<Work
         diff.patch += staged.patch;
       }
     }
-    if (base !== 'HEAD') await checkTaskFiles(worktreePath, diff.files);
+    if (base !== 'HEAD') await checkTaskFiles(worktreePath, diff.files.map((file) => file.path));
+    if (target) {
+      // Preview the actual three-way merge, including uncommitted edits, without
+      // touching the real index, either checkout or either branch.
+      let source = 'HEAD';
+      if (status.length && env && scratch) {
+        await git(worktreePath, ['-c', 'core.hooksPath=' + scratch, 'add', '--all', '--', '.'], env);
+        const tree = (await git(worktreePath, ['write-tree'], env)).trimEnd();
+        source = (await git(worktreePath, ['commit-tree', tree, '-p', 'HEAD', '-m', 'AgentDesk merge preview'], env)).trimEnd();
+      }
+      const tip = (await git(worktreePath, ['rev-parse', '--verify', '--end-of-options', 'refs/heads/' + target])).trimEnd();
+      const deltaBase = await hasUnmergedBase(worktreePath, tip, base) ? base : undefined;
+      const merged = await mergeTree(worktreePath, tip, source, deltaBase, env);
+      const preview = await readDiff(worktreePath, [], [], env, tip, merged);
+      await checkTaskFiles(worktreePath, preview.files.map((file) => file.path));
+      return { ...preview, isClean: !preview.files.length };
+    }
     return { ...diff, isClean: !diff.files.length && !status.length };
   } finally {
     if (scratch) await rm(scratch, { recursive: true, force: true });

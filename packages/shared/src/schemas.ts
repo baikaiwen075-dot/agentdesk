@@ -273,7 +273,8 @@ const nodeId = z.enum(['local-win', 'oci-phoenix']);
 export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
   .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
 export const StoredTaskSchema = TaskRecordSchema.extend({
-  planId: text.optional(), nodeId,
+  planId: text.optional(), nodeId, dependsOnTaskIds: ids.default([]),
+  mergedSourceCommit: text.optional(), mergedTargetCommit: text.optional(),
   branchName: text.optional(), worktreePath: text.optional(), writeScope: SubTaskSpecSchema.shape.writeScope,
   verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().nonnegative().finite().optional(),
   reviewSummary: z.string().optional(),

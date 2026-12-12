@@ -1,14 +1,91 @@
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { temporaryDirectory, write } from '../../../git-worktree/src/__tests__/git-fixture.js';
-import { AgentDeskStore, calculateUsageCostUsd, scanLocalUsageLogs, summarizeUsage } from '../index.js';
+import { AgentDeskOrchestrator, AgentDeskStore, calculateUsageCostUsd, scanLocalUsageLogs, summarizeUsage } from '../index.js';
+import { subtask } from './fixtures.js';
 
 const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 40, cacheWriteTokens: 5 };
 const pricing = { inputUsd: 2, outputUsd: 10, cacheReadUsd: 0.5, cacheWriteUsd: 3 };
 const timestamp = new Date().toISOString();
 
 describe('SQLite repository and cost accounting', () => {
+  it('migrates legacy dependencies in spec order once, including forward references', () => {
+    const path = join(temporaryDirectory(), 'legacy.db');
+    const store = new AgentDeskStore(path);
+    const { id: projectId } = store.createProject({ name: 'test', repoPath: '/test' });
+    const subtasks = [subtask('c', [], ['b', 'a']), subtask('a'), subtask('b', [], ['a'])];
+    const plan = store.createPlan({ id: 'p', projectId, objective: 'test', subtasks, sharedContracts: [], scopeConflicts: [] });
+    for (const { id, title, prompt } of subtasks) {
+      store.createTask({ id: 'task-' + id, planId: plan.id, projectId, title, prompt, status: 'reviewing' });
+    }
+    store.close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`ALTER TABLE tasks DROP COLUMN depends_on_task_ids_json;
+        ALTER TABLE tasks DROP COLUMN merged_source_commit;
+        ALTER TABLE tasks DROP COLUMN merged_target_commit;`);
+    } finally { db.close(); }
+    for (let open = 0; open < 2; open++) {
+      const upgraded = new AgentDeskStore(path);
+      try {
+        expect(upgraded.listTasks({ planId: plan.id }).map((t) => t.dependsOnTaskIds)).toEqual([['task-b', 'task-a'], [], ['task-a']]);
+        expect(upgraded.createTask({ projectId, title: 'new', prompt: 'new' }).dependsOnTaskIds).toEqual([]);
+      } finally { upgraded.close(); }
+    }
+  });
+
+  it('atomically recovers interrupted tasks, sessions, approvals and plans on startup exactly once', async () => {
+    const path = join(temporaryDirectory(), 'interrupted.db');
+    const crashed = new AgentDeskStore(path);
+    const { id: projectId } = crashed.createProject({ name: 'test', repoPath: '/test' });
+    for (const status of ['queued', 'running', 'planning', 'awaiting_approval', 'reviewing', 'completed'] as const) {
+      const planId = 'p-' + status;
+      crashed.createPlan({ id: planId, projectId, objective: 'test', sharedContracts: [], scopeConflicts: [], subtasks: [subtask(status)] });
+      crashed.updatePlanStatus(planId, 'running');
+      crashed.createTask({ id: status, projectId, planId, title: status, prompt: status, status });
+    }
+    const taskId = 'awaiting_approval';
+    const session = crashed.createSession({ taskId, nodeId: 'local-win', providerId: 'mock', worktreePath: '/test' });
+    const request = { taskId, sessionId: session.id, timestamp, action: 'run_command' as const,
+      risk: 'medium' as const, description: 'test' };
+    crashed.createApproval({ ...request, id: 'pending' });
+    crashed.createApproval({ ...request, id: 'decided' });
+    const decision = { requestId: 'decided', decidedBy: 'operator', decision: 'allow' as const, decidedAt: timestamp };
+    crashed.decideApproval(decision, 'desktop');
+    crashed.close();
+
+    const store = new AgentDeskStore(path);
+    try {
+      vi.spyOn(store, 'appendEvent').mockImplementationOnce(() => { throw new Error('write failure'); });
+      expect(() => store.recoverInterruptedState()).toThrow('write failure');
+      expect(store.getApproval('pending')?.decision).toBeUndefined();
+      expect(store.getSession(session.id)?.endedAt).toBeUndefined();
+      expect(store.requireTask('queued').status).toBe('queued');
+      const engine = new AgentDeskOrchestrator({ store, providers: [] });
+      await engine.close();
+      store.recoverInterruptedState();
+      expect(store.listApprovals().filter((item) => !item.decision)).toHaveLength(0);
+      const endedAt = store.getSession(session.id)?.endedAt;
+      expect(endedAt).toBeTruthy();
+      expect(store.getApproval('pending')).toMatchObject({
+        decision: { requestId: 'pending', decision: 'deny', decidedBy: 'system:recovery',
+          reason: 'Daemon restarted before approval completed', decidedAt: endedAt },
+        decidedVia: 'policy', decidedAt: endedAt,
+      });
+      expect(store.getApproval('decided')).toMatchObject({ decision, decidedVia: 'desktop' });
+      for (const task of store.listTasks()) {
+        const interrupted = !['completed', 'reviewing'].includes(task.id);
+        const expected = interrupted ? task.id === 'queued' ? 'cancelled' : 'failed' : task.id;
+        expect(task.status).toBe(expected);
+        expect(store.requirePlan(task.planId!).status).toBe(expected);
+        const events = store.listTaskEvents(task.id);
+        expect(events).toHaveLength(interrupted ? 1 : 0);
+        if (interrupted) expect(events[0]?.event).toMatchObject({ kind: 'diagnostic', message: expect.stringMatching(/restarted/) });
+      }
+    } finally { store.close(); }
+  });
+
   it('persists all eight tables, enforces ownership, rolls back and cascades without deleting nodes', () => {
     const path = join(temporaryDirectory(), 'data', 'desk.db');
     let store = new AgentDeskStore(path);

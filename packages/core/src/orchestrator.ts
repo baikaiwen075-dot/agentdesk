@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +38,7 @@ const emptyLibrary: AssetLibrary = {
   rules: new Map(), profiles: new Map(), mcpServers: new Map(), skills: new Map(), globalRuleIds: [],
 };
 const finished = (task: StoredTask) => task.status === 'completed' || task.status === 'reviewing';
+const unsuccessful = (task: StoredTask) => task.status === 'failed' || task.status === 'cancelled';
 const invalid = (message: string) => new AgentDeskError('INVALID_STATE', message);
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Task failed';
 
@@ -52,14 +54,17 @@ export class AgentDeskOrchestrator {
   private readonly worktrees: WorktreeManager;
   private readonly sessions: AgentSessions;
   private readonly jobs = new Map<string, Job>();
+  private readonly scheduling = new Set<string>();
+  private readonly assignments = new Map<string, Assignment>();
   private readonly merging = new Set<string>();
   private readonly nodeId: NodeDescriptor['id'];
   private closing = false;
 
   constructor(private readonly options: OrchestratorOptions) {
     this.store = options.store;
+    this.store.recoverInterruptedState();
     this.worktrees = options.worktreeManager ?? new WorktreeManager();
-    this.sessions = new AgentSessions(this.store, options);
+    this.sessions = new AgentSessions(this.store, options, (planId) => this.schedulePlan(planId));
     this.nodeId = options.nodeId ?? 'local-win';
   }
 
@@ -81,10 +86,13 @@ export class AgentDeskOrchestrator {
     return { provider, profile, library };
   }
 
-  private start<T>(id: string, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private start<T>({ id, planId }: StoredTask, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.closing || this.jobs.has(id) || this.merging.has(id)) throw invalid('Task is busy or shutting down');
     const controller = new AbortController();
-    const done = Promise.resolve().then(() => work(controller.signal)).finally(() => this.jobs.delete(id));
+    const done = Promise.resolve().then(() => work(controller.signal)).finally(() => {
+      this.jobs.delete(id);
+      if (planId) this.schedulePlan(planId);
+    });
     this.jobs.set(id, { controller, done });
     return done;
   }
@@ -132,7 +140,7 @@ export class AgentDeskOrchestrator {
     const task = this.store.createTask({
       projectId, title: 'Plan: ' + objective, prompt: objective, providerId: provider.id, status: 'planning', nodeId: this.nodeId,
     });
-    return this.start(task.id, async (signal) => {
+    return this.start(task, async (signal) => {
       try {
         const prompt = plannerPrompt(objective, this.options.providers.map((item) => item.id));
         const response = await this.readOnly(task, project, provider, prompt, signal);
@@ -160,7 +168,8 @@ export class AgentDeskOrchestrator {
   async dispatchPlan(planId: string, opts: z.input<typeof DispatchPlanSchema> = {}): Promise<StoredTask[]> {
     const options = DispatchPlanSchema.parse(opts);
     const plan = this.store.requirePlan(planId);
-    if (plan.status !== 'draft' || this.closing) throw invalid('Plan is not dispatchable');
+    if (this.closing) throw invalid('Shutting down');
+    if (plan.status !== 'draft') throw invalid('Plan already dispatched');
     const { spec } = plan;
     const conflict = spec.scopeConflicts[0] ?? detectScopeConflicts(spec.subtasks)[0];
     if (conflict) throw new ScopeConflictError(conflict);
@@ -171,49 +180,77 @@ export class AgentDeskOrchestrator {
       if (!id) throw new AgentDeskError('INVALID_INPUT', 'No provider for subtask ' + subtask.id);
       return this.assignment(project, id, subtask.roleProfileId ?? options.roleProfileId);
     });
+    const ids = new Map(spec.subtasks.map((s) => [s.id, randomUUID()]));
     const tasks = this.store.transaction(() => {
-      this.store.updatePlanStatus(planId, 'running');
+      this.store.claimPlan(planId);
       return spec.subtasks.map((s, i) => this.store.createTask({
+        id: ids.get(s.id)!, dependsOnTaskIds: s.dependsOn.map((key) => ids.get(key)!),
         projectId: project.id, planId, title: s.title, prompt: s.prompt, writeScope: s.writeScope, nodeId: this.nodeId,
         providerId: assignments[i]!.provider.id, roleProfileId: s.roleProfileId ?? options.roleProfileId,
         verifyCommand: options.verifyCommand, budgetLimitUsd: options.budgetLimitUsd,
       }));
     });
 
-    const byId = new Map(spec.subtasks.map((s, i) => [s.id, tasks[i]!]));
-    const dependents = new Set(spec.subtasks.flatMap((s) => s.dependsOn));
-    const queued = new Set(spec.subtasks.keys());
-    const schedule = () => {
-      // Reconsider blocked vertices on each completion, without a barrier across sibling tasks.
-      let changed: boolean;
-      do {
-        changed = false;
-        for (const i of queued) {
-          const s = spec.subtasks[i]!;
-          const task = this.store.requireTask(tasks[i]!.id);
-          const parents = s.dependsOn.map((id) => this.store.requireTask(byId.get(id)!.id));
-          const blocked = parents.some((p) => p.status === 'failed' || p.status === 'cancelled');
-          if (this.closing || blocked || task.status === 'cancelled') {
-            this.sessions.update(task.id, { status: 'cancelled' });
-          } else if (parents.every(finished)) {
-            this.launch(task, project, assignments[i]!, parents, spec, dependents.has(s.id), schedule);
-          } else continue;
-          queued.delete(i);
-          changed = true;
-        }
-      } while (changed && queued.size);
-      this.refreshPlan(planId);
-    };
-    schedule();
+    tasks.forEach((task, i) => this.assignments.set(task.id, assignments[i]!));
+    this.schedulePlan(planId);
     return tasks;
   }
 
-  private refreshPlan(planId?: string) {
-    if (!planId) return;
-    const tasks = this.store.listTasks({ planId });
-    if (tasks.some((t) => ['queued', 'running', 'awaiting_approval'].includes(t.status))) return;
-    const priority = ['failed', 'cancelled', 'reviewing'] as const;
-    this.store.updatePlanStatus(planId, priority.find((status) => tasks.some((t) => t.status === status)) ?? 'completed');
+  private ancestors(task: StoredTask, byId: Map<string, StoredTask>) {
+    const result = new Map<string, StoredTask>();
+    const stack = [...task.dependsOnTaskIds];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (result.has(id)) continue;
+      const parent = byId.get(id);
+      if (!parent || id === task.id) throw invalid('Invalid upstream dependency for ' + task.title);
+      result.set(id, parent);
+      stack.push(...parent.dependsOnTaskIds);
+    }
+    return [...result.values()];
+  }
+
+  private schedulePlan(planId: string) {
+    if (this.scheduling.has(planId)) return;
+    this.scheduling.add(planId);
+    try {
+      const plan = this.store.requirePlan(planId);
+      const project = this.store.requireProject(plan.projectId);
+      for (;;) {
+        const tasks = this.store.listTasks({ planId });
+        const children = new Map<string, string[]>();
+        for (const task of tasks) {
+          if (task.status !== 'queued') this.assignments.delete(task.id);
+          for (const id of task.dependsOnTaskIds) {
+            if (!children.has(id)) children.set(id, []);
+            children.get(id)!.push(task.id);
+          }
+        }
+        // Set iteration also visits newly added descendants, regardless of spec order.
+        const blocked = new Set(tasks.filter(unsuccessful).map((task) => task.id));
+        for (const id of blocked) {
+          for (const child of children.get(id) ?? []) blocked.add(child);
+        }
+        const queued = tasks.filter((t) => t.status === 'queued' && !this.jobs.has(t.id));
+        const cancelled = queued.filter((t) => this.closing || blocked.has(t.id));
+        if (cancelled.length) {
+          for (const task of cancelled) this.sessions.update(task.id, { status: 'cancelled' });
+          // Re-read after nested status notifications before launching more work.
+          continue;
+        }
+        const byId = new Map(tasks.map((task) => [task.id, task]));
+        for (const task of queued) {
+          const parents = task.dependsOnTaskIds.map((id) => required(byId.get(id), 'Plan dependency'));
+          if (!parents.every((p) => finished(p) && !this.jobs.has(p.id))) continue;
+          const assignment = required(this.assignments.get(task.id), 'Plan assignment');
+          this.launch(task, project, assignment, parents, plan.spec, children.has(task.id));
+        }
+        break;
+      }
+      this.store.refreshPlan(planId);
+    } finally {
+      this.scheduling.delete(planId);
+    }
   }
 
   private failure(task: StoredTask, signal: AbortSignal, error: unknown) {
@@ -223,15 +260,15 @@ export class AgentDeskOrchestrator {
 
   private launch(
     task: StoredTask, project: Project, assignment: Assignment, parents: StoredTask[],
-    spec?: PlanSpec, checkpoint = false, settled?: () => void,
+    spec?: PlanSpec, checkpoint = false,
   ) {
-    void this.start(task.id, async (signal) => {
+    void this.start(task, async (signal) => {
       try {
         await this.executeTask(task, project, assignment, parents, signal, checkpoint, spec);
       } catch (error) {
         this.failure(task, signal, error);
       }
-    }).then(settled);
+    });
   }
 
   private async executeTask(
@@ -283,8 +320,9 @@ export class AgentDeskOrchestrator {
     signal.throwIfAborted();
     const diff = await this.worktrees.getDiff(worktree.path, worktree.baseCommit);
     if (!diff.isClean && checkpoint) await this.worktrees.checkpointWorktree(worktree, task.title);
+    const unchanged = diff.isClean && await this.worktrees.branchTip(project.repoPath, worktree.branch) === worktree.baseCommit;
     signal.throwIfAborted();
-    this.sessions.update(task.id, { status: diff.isClean ? 'completed' : 'reviewing' });
+    this.sessions.update(task.id, { status: unchanged ? 'completed' : 'reviewing' });
   }
 
   private async tree(task: StoredTask): Promise<WorktreeInfo> {
@@ -296,9 +334,21 @@ export class AgentDeskOrchestrator {
     };
   }
 
+  private upstream(task: StoredTask) {
+    if (!task.dependsOnTaskIds.length) return [];
+    const tasks = this.store.listTasks({ projectId: task.projectId, planId: task.planId });
+    return this.ancestors(task, new Map(tasks.map((item) => [item.id, item])));
+  }
+
   async getTaskDiff(taskId: string) {
-    const tree = await this.tree(this.store.requireTask(taskId));
-    return this.worktrees.getDiff(tree.path, tree.baseCommit);
+    const task = this.store.requireTask(taskId);
+    const tree = await this.tree(task);
+    const upstream = this.upstream(task);
+    // While prerequisites are still under review, only show this task's work.
+    // Once merged, compare the prospective merge tree with the current target.
+    const preview = upstream.length > 0 && upstream.every((parent) => parent.status === 'completed');
+    return this.worktrees.getDiff(tree.path, tree.baseCommit,
+      preview ? this.store.requireProject(task.projectId).defaultBranch : undefined);
   }
 
   sendFollowUpPrompt(taskId: string, prompt: string) {
@@ -312,7 +362,7 @@ export class AgentDeskOrchestrator {
     const provider = this.provider(project, reviewerProviderId);
     if (provider.id === task.providerId) throw new AgentDeskError('INVALID_INPUT', 'Select a different reviewer provider');
     if (task.status !== 'reviewing') throw invalid('Task is not ready for review');
-    return this.start(taskId, async (signal) => {
+    return this.start(task, async (signal) => {
       try {
         const diff = await this.getTaskDiff(taskId);
         this.sessions.diagnostic(taskId, 'Cross-review started by ' + reviewerProviderId);
@@ -324,7 +374,9 @@ export class AgentDeskOrchestrator {
         this.sessions.diagnostic(taskId, 'Cross-review complete');
         return updated;
       } catch (error) {
-        if (!signal.aborted) {
+        if (signal.aborted) {
+          this.sessions.update(taskId, { status: 'cancelled' });
+        } else {
           this.sessions.diagnostic(taskId, errorMessage(error), 'error');
           this.sessions.update(taskId, { status: 'reviewing' });
         }
@@ -337,18 +389,27 @@ export class AgentDeskOrchestrator {
     const opts = MergeTaskSchema.parse(input);
     const task = this.store.requireTask(taskId);
     const project = this.store.requireProject(task.projectId);
-    if (this.jobs.has(taskId) || this.merging.has(taskId) || task.status !== 'reviewing'
-      || (task.planId && this.store.requirePlan(task.planId).status === 'running')) throw invalid('Task is not ready to merge');
+    if (this.jobs.has(taskId) || this.merging.has(taskId) || task.status !== 'reviewing') throw invalid('Task is not ready to merge');
     this.merging.add(taskId);
     try {
+      const upstream = this.upstream(task);
+      const blocked = upstream.find(unsuccessful);
+      if (blocked) throw invalid('Upstream dependency ' + blocked.title + ' is ' + blocked.status);
+      for (const parent of upstream) {
+        if (parent.status !== 'completed' || !await this.worktrees.isIntegrated(project.repoPath, project.defaultBranch, parent)) {
+          throw invalid('Merge upstream dependencies before merging this task: ' + parent.title);
+        }
+      }
+      if (task.planId && this.store.requirePlan(task.planId).status === 'running') throw invalid('Task is not ready to merge');
       const worktree = await this.tree(task);
       const commitMessage = opts.commitMessage ?? task.title;
       await this.worktrees.checkpointWorktree(worktree, commitMessage);
+      const source = await this.worktrees.branchTip(project.repoPath, worktree.branch);
       const commit = await this.worktrees.mergeWorktree({
         repoPath: project.repoPath, worktree, strategy: opts.strategy, targetBranch: project.defaultBranch, commitMessage,
+        expectedSource: source, hasDependencies: upstream.length > 0,
       });
-      const updated = this.sessions.update(taskId, { status: 'completed' });
-      this.refreshPlan(task.planId);
+      const updated = this.sessions.update(taskId, { status: 'completed', mergedSourceCommit: source, mergedTargetCommit: commit });
       if (opts.cleanup) {
         try {
           await this.worktrees.removeWorktree(worktree, { markerId: taskId, deleteBranch: true, hooks: project.hooks });
@@ -367,18 +428,17 @@ export class AgentDeskOrchestrator {
 
   async cancelTask(taskId: string) {
     const task = this.store.requireTask(taskId);
-    if (task.status === 'cancelled') return task;
     if (this.merging.has(taskId) || ['completed', 'failed'].includes(task.status)) throw invalid('Cannot cancel this task');
     const job = this.jobs.get(taskId);
-    if (job) {
-      job.controller.abort();
-      try { await this.sessions.cancel(taskId); }
-      finally { await job.done.catch(() => undefined); }
+    job?.controller.abort();
+    try {
+      if (job) await this.sessions.cancel(taskId);
+    } finally {
+      if (job) await job.done.catch(() => undefined);
+      this.store.denyPendingApprovals(taskId, 'policy:cancelled', 'Task cancelled');
     }
     const current = this.store.requireTask(taskId);
-    const cancelled = current.status === 'cancelled' ? current : this.sessions.update(taskId, { status: 'cancelled' });
-    this.refreshPlan(task.planId);
-    return cancelled;
+    return current.status === 'cancelled' ? current : this.sessions.update(taskId, { status: 'cancelled' });
   }
 
   async close() {
