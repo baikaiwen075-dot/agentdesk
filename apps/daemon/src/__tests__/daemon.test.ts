@@ -103,6 +103,65 @@ describe('MCP discovery and writes', () => {
 });
 
 describe('AgentDesk local daemon', () => {
+  it('dispatches races once, accepts revision settings and polls async adoption without a false task ID', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
+    const post = (path: string, payload: object, headers?: Record<string, string>) =>
+      app.inject({ method: 'POST', url: '/api/v1' + path, payload, headers });
+    try {
+      const projectId = 'race-project';
+      app.store.createProject({ id: projectId, name: 'race', repoPath, worktreeRoot });
+      const settings = { autoReviewLoop: true, autoReviewMaxRounds: 2, fallbackProviderIds: [reviewer.id] };
+      const url = '/api/v1/projects/' + projectId;
+      const patch = (payload: object) => app.inject({ method: 'PATCH', url, payload });
+      expect((await patch({ fallbackProviderIds: [contributor.id] })).statusCode).toBe(403);
+      expect((await patch({ autoReviewMaxRounds: 6 })).statusCode).toBe(400);
+      expect((await patch({ autoReviewMaxRounds: 0 })).statusCode).toBe(400);
+      expect((await patch({ autoReviewLoop: 1 })).statusCode).toBe(400);
+      expect((await patch({ fallbackProviderIds: [reviewer.id, reviewer.id] })).statusCode).toBe(400);
+      expect((await patch(settings)).json()).toMatchObject(settings);
+      expect((await patch({ autoReviewLoop: false, fallbackProviderIds: [] })).json())
+        .toMatchObject({ autoReviewLoop: false, autoReviewMaxRounds: 2, fallbackProviderIds: [] });
+      const reset = await patch({ autoReviewMaxRounds: null });
+      expect(reset.statusCode).toBe(200);
+      expect(reset.json()).not.toHaveProperty('autoReviewMaxRounds');
+      expect(app.store.requireProject(projectId)).not.toHaveProperty('autoReviewMaxRounds');
+      expect((await patch(settings)).json()).toMatchObject(settings);
+      const body = { projectId, title: 'race', prompt: 'race', providerIds: [mock.id, reviewer.id], writeScope: ['race.txt', 'more.txt'] };
+      expect((await post('/races', { ...body, providerIds: [mock.id, mock.id] })).statusCode).toBe(400);
+      const dispatch = () => post('/races', body, { 'idempotency-key': 'dispatch' });
+      const res = await dispatch();
+      expect(res.statusCode).toBe(202);
+      const { raceId, tasks } = res.json<{ raceId: string; tasks: { id: string }[] }>();
+      expect((await dispatch()).json()).toEqual(res.json());
+      expect(tasks).toHaveLength(2);
+      for (const task of tasks) expect(task).toMatchObject({ ...settings, raceId, autoReviewRound: 0, canPrompt: false });
+      const winnerTaskId = tasks[0]!.id;
+      await vi.waitUntil(() => tasks.every(t => app.orchestrator.canPromptTask(t.id)
+        && app.store.requireTask(t.id).status === 'reviewing'), timeout);
+      const prompt = '/tasks/' + winnerTaskId + '/prompt';
+      expect((await post(prompt, { prompt: 'more', fallbackProviderIds: [contributor.id] })).statusCode).toBe(403);
+      const overrides = { autoReviewLoop: false, autoReviewMaxRounds: 1, fallbackProviderIds: [] };
+      expect((await post(prompt, { prompt: 'more', ...overrides })).statusCode).toBe(202);
+      await vi.waitUntil(() => !app.store.requireTask(winnerTaskId).autoReviewLoop
+        && app.store.requireTask(winnerTaskId).status === 'reviewing' && app.orchestrator.canPromptTask(winnerTaskId), timeout);
+      expect(app.store.requireTask(winnerTaskId)).toMatchObject(overrides);
+      const adopt = { winnerTaskId, strategy: 'squash', cleanup: true };
+      expect((await post('/races/wrong/adopt', adopt)).statusCode).toBe(409);
+      const accept = () => post('/races/' + raceId + '/adopt', adopt, { prefer: 'respond-async', 'idempotency-key': 'adopt' });
+      const accepted = await accept();
+      expect(accepted.statusCode).toBe(202);
+      expect(accepted.json()).not.toHaveProperty('taskId');
+      expect((await accept()).json()).toEqual(accepted.json());
+      const operation = '/api/v1/operations/' + accepted.json<{ operationId: string }>().operationId;
+      await vi.waitFor(async () => expect((await app.inject(operation)).json()).toMatchObject({
+        status: 'completed', result: { task: { id: winnerTaskId, status: 'completed', canOpenTerminal: false },
+          cleanedTaskIds: [tasks[1]!.id] },
+      }), timeout);
+      expect(readFileSync(join(repoPath, 'more.txt'), 'utf8')).toBe('written\n');
+    } finally { await app.close(); }
+  }, 65_000);
+
   it('patches only project settings, enforcing the effective provider and account policies before persisting', async () => {
     const app = await createDaemonServer({
       dataDir: temporaryDirectory(), providers, accountPolicies: { [mock.id]: 'training_allowed' },
@@ -121,6 +180,7 @@ describe('AgentDesk local daemon', () => {
       expect((await patch({ autoReviewProviderId: 'unknown' })).statusCode).toBe(503);
       for (const id of [mock.id, contributor.id]) {
         expect((await patch({ autoReviewProviderId: id })).statusCode).toBe(403);
+        expect((await patch({ fallbackProviderIds: [reviewer.id, id] })).statusCode).toBe(403);
       }
       expect(app.store.requireProject('p').autoReviewProviderId).toBe(reviewer.id);
       expect((await patch({ dataPolicy: 'training_allowed', autoReviewProviderId: contributor.id })).statusCode).toBe(200);
@@ -313,7 +373,7 @@ describe('AgentDesk local daemon', () => {
         expect((await post('/tasks')).statusCode).toBe(400);
         vi.advanceTimersByTime(100);
         expect(await health()).toMatchObject({ ok: false });
-        for (const path of ['/tasks', '/plans/generate', '/plans/id/dispatch']) {
+        for (const path of ['/tasks', '/races', '/plans/generate', '/plans/id/dispatch']) {
           expect((await post(path)).statusCode).toBe(503);
         }
         expect(store.listTasks()).toHaveLength(0);

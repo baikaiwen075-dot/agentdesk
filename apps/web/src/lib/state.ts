@@ -165,6 +165,11 @@ export const statusText: Record<TaskStatus, string> = {
   reviewing: '待审阅', completed: '已完成', failed: '失败', cancelled: '已取消',
 };
 export const active = (task: Task) => ['queued', 'running', 'planning', 'awaiting_approval'].includes(task.status);
+export function reviewSelection(tasks: Task[], task?: Task) {
+  const race = (t?: Task) => t?.raceId ? tasks.filter(s => s.raceId === t.raceId && s.projectId === t.projectId) : [];
+  const selected = task?.status === 'reviewing' || race(task).length > 1 ? task : tasks.find(t => t.status === 'reviewing');
+  return { selected, contestants: race(selected).reverse() };
+}
 export function groupTasks(tasks: Task[]) {
   return [
     { title: '进行中', tone: 'cyan', tasks: tasks.filter(t => active(t) && t.status !== 'awaiting_approval') },

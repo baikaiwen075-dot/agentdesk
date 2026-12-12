@@ -9,6 +9,8 @@ import {
 } from '@agentdesk/shared';
 import { calculateUsageCostUsd } from './cost-calculator.js';
 import { PermissionGate } from './permission-gate.js';
+import { isQuotaLimitMessage } from './quota-fallback.js';
+import { assessReviewVerdict } from './review-verdict.js';
 import type { AgentDeskStore, DecisionChannel, StoredTask } from './store.js';
 
 export type AdapterFactory = (provider: ProviderManifest, options: AdapterOptions) => AgentAdapter;
@@ -28,7 +30,16 @@ export interface SessionOptions {
 }
 
 export class AgentTurnError extends Error {
-  constructor(readonly status: 'failed' | 'cancelled') { super('Agent session ' + status); }
+  constructor(readonly status: 'failed' | 'cancelled', readonly quotaExceeded = false) {
+    super(quotaExceeded ? 'Agent session failed: provider quota or rate limit exceeded' : 'Agent session ' + status);
+  }
+}
+
+class QuotaProviderUnavailableError extends ProviderUnavailableError {}
+
+export function isQuotaFailure(error: unknown): boolean {
+  return error instanceof QuotaProviderUnavailableError ||
+    (error instanceof AgentTurnError && error.status === 'failed' && error.quotaExceeded);
 }
 
 interface Turn {
@@ -41,6 +52,7 @@ interface Turn {
   prompt: string;
   signal: AbortSignal;
   readOnly?: boolean;
+  followUps?: string[];
 }
 
 type Listener = (message: OrchestrationMessage & { version: typeof PROTOCOL_VERSION }) => void;
@@ -65,7 +77,7 @@ function startupReason(error: unknown): string {
 
 export class AgentSessions {
   private readonly listeners = new Set<Listener>();
-  private readonly sessions = new Map<string, { adapter: AgentAdapter; id: string; queue?: string[] }>();
+  private readonly sessions = new Map<string, { adapter: AgentAdapter; id: string; queue?: string[]; followUps?: string[] }>();
   readonly gate: PermissionGate;
 
   constructor(
@@ -100,6 +112,7 @@ export class AgentSessions {
   taskView(task: StoredTask) {
     return {
       ...task,
+      reviewSeverity: task.reviewSummary ? assessReviewVerdict(task.reviewSummary).severity : undefined,
       canPrompt: this.canPrompt(task.id) || (this.canRevise?.(task) ?? false),
       canOpenTerminal: !!task.worktreePath && existsSync(task.worktreePath),
     };
@@ -184,17 +197,31 @@ export class AgentSessions {
   }
 
   followUp(taskId: string, prompt: string) {
-    const queue = this.sessions.get(taskId)?.queue;
-    if (!queue) throw new AgentDeskError('INVALID_STATE', 'No active execution session');
+    const session = this.sessions.get(taskId);
+    if (!session?.queue) throw new AgentDeskError('INVALID_STATE', 'No active execution session');
     if (!prompt.trim()) throw new AgentDeskError('INVALID_INPUT', 'Empty prompt');
     // ACP only supports one outstanding prompt per session. Drain subsequent turns in order.
-    queue.push(prompt);
+    session.queue.push(prompt);
+    session.followUps?.push(prompt);
   }
 
   async cancel(taskId: string) {
     this.gate.cancelTaskPending(taskId);
     const session = this.sessions.get(taskId);
     if (session) await session.adapter.cancel(session.id);
+  }
+
+  // Only transport failures can trigger handoff. Permission, budget and
+  // persistence errors in the consumer must never be interpreted as quota.
+  private async *prompt(adapter: AgentAdapter, id: string, prompt: string, signal: AbortSignal) {
+    try {
+      yield* adapter.prompt(id, prompt);
+    } catch (error) {
+      if (!signal.aborted && error instanceof Error && error.name !== 'AbortError'
+        && (!(error instanceof AgentDeskError) || error instanceof ProviderUnavailableError)
+        && isQuotaLimitMessage(error.message)) throw new AgentTurnError('failed', true);
+      throw error;
+    }
   }
 
   async run(turn: Turn): Promise<string> {
@@ -253,11 +280,15 @@ export class AgentSessions {
       });
     } catch (error) {
       if (error instanceof AgentDeskError && error.code === 'PRIVACY_POLICY_VIOLATION') throw error;
+      if (!signal.aborted && error instanceof Error && isQuotaLimitMessage(error.message)
+        && !/ENOENT|EACCES|EPERM|unauthorized|authentication|login/i.test(error.message)) {
+        throw new QuotaProviderUnavailableError(provider.id, 'Provider ' + provider.id + ' quota or rate limit exceeded');
+      }
       throw new ProviderUnavailableError(provider.id, 'Could not start provider ' + provider.id + '. ' + startupReason(error));
     }
 
     const queue = [config.promptPrefix ? config.promptPrefix + '\n' + turn.prompt : turn.prompt];
-    const session = { adapter, id, queue: turn.readOnly ? undefined : queue };
+    const session = { adapter, id, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps };
     this.sessions.set(taskId, session);
     let exitCode = 1;
     let saved = false;
@@ -272,7 +303,9 @@ export class AgentSessions {
       while (queue.length) {
         direct = false;
         signal.throwIfAborted();
-        for await (const event of adapter.prompt(id, queue.shift()!)) {
+        let quotaExceeded = false;
+        for await (const event of this.prompt(adapter, id, queue.shift()!, signal)) {
+          if (event.kind === 'diagnostic' && event.level === 'error' && isQuotaLimitMessage(event.message)) quotaExceeded = true;
           if (event.sessionId !== id || event.taskId !== taskId) throw new Error('Invalid event identity');
           if (event.kind === 'usage' && event.usage.directCostUsd !== undefined) direct = true;
           const estimatedCostUsd = event.kind === 'usage' ? this.recordUsage(turn, event, adapter, direct) : undefined;
@@ -281,7 +314,7 @@ export class AgentSessions {
           if (event.kind === 'message' && turn.readOnly && (!event.channel || event.channel === 'output')) response += event.text;
           if (event.kind === 'status' && (event.status === 'failed' || event.status === 'cancelled')) {
             if (event.status === 'cancelled') exitCode = 130;
-            throw new AgentTurnError(event.status);
+            throw new AgentTurnError(event.status, event.status === 'failed' && quotaExceeded);
           }
           // Some injected adapters expose only the stream and decidePermission().
           if (event.kind === 'permission_request' && !handled.has(event.id)) {

@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import type { DataPolicy } from '@agentdesk/shared';
 import { useDesk } from '../lib/desk';
-import type { Execution, ReviewOptions } from '../lib/api';
+import type { AutomationOptions, Execution, ReviewOptions } from '../lib/api';
 import { blocked } from '../lib/state';
 import { Field } from './ui';
 
@@ -39,6 +39,56 @@ export function AutoReviewSelect({ value, change, exclude, projectPolicy }: {
     {!projectPolicy && value === undefined && defaultId && defaultId === exclude &&
       <small>默认审阅方与执行方相同，本次会跳过自动审阅。</small>}
   </Field>;
+}
+
+export function ProviderChoices({ value, change, policy, ordered = false }: {
+  value: string[]; change: (ids: string[]) => void; policy?: DataPolicy; ordered?: boolean;
+}) {
+  const { state, project } = useDesk();
+  return <div className="provider-choices">
+    {state.providers.map(p => {
+      const index = value.indexOf(p.id);
+      const restricted = blocked(policy ? { dataPolicy: policy } : project, p);
+      return <label key={p.id} className="row" title={p.id}>
+        <input type="checkbox" disabled={restricted} checked={index >= 0} value={p.id}
+          onChange={e => change(e.target.checked ? [...value, p.id] : value.filter(id => id !== p.id))}/>
+        <span className="truncate grow">{p.displayName}</span>
+        {restricted ? <small className="amber">隐私限制</small>
+          : ordered && index >= 0 && <small className="cyan">顺位 {index + 1}</small>}
+      </label>;
+    })}
+  </div>;
+}
+
+export function FallbackSelect({ value, change, policy }: {
+  value: string[]; change: (ids: string[]) => void; policy?: DataPolicy;
+}) {
+  return <details className="fallback">
+    <summary>限额自动续跑 · 备选模型<span className="count ml-2">{value.length}</span></summary>
+    <small>按勾选顺序切换，跳过已尝试的模型。取消后重新勾选可调整顺位。</small>
+    <ProviderChoices value={value} change={change} policy={policy} ordered/>
+    {value.length > 0 && <button type="button" className="ghost" onClick={() => change([])}>清空备选</button>}
+  </details>;
+}
+
+export function AutomationFields({ value, change, defaults, policy }: {
+  value: AutomationOptions; change: (settings: AutomationOptions) => void; defaults?: AutomationOptions; policy?: DataPolicy;
+}) {
+  const loop = value.autoReviewLoop ?? defaults?.autoReviewLoop ?? false;
+  const rounds = value.autoReviewMaxRounds ?? defaults?.autoReviewMaxRounds ?? 3;
+  return <div className="automation box">
+    <div className="row flex-wrap">
+      <label className="row grow"><input type="checkbox" checked={loop}
+        onChange={e => change({ ...value, autoReviewLoop: e.target.checked })}/>Auto-Loop 自动审阅修复</label>
+      <select aria-label="最大自动修复轮数" disabled={!loop} value={rounds}
+        onChange={e => change({ ...value, autoReviewMaxRounds: Number(e.target.value) })}>
+        {[1, 2, 3, 4, 5].map(n => <option key={n} value={n}>最多 {n} 轮</option>)}
+      </select>
+    </div>
+    {loop && <small>需选择不同的审阅方。未获绿灯时原地修复并复审，最终由你合并。</small>}
+    <FallbackSelect value={value.fallbackProviderIds ?? defaults?.fallbackProviderIds ?? []}
+      change={fallbackProviderIds => change({ ...value, fallbackProviderIds })} policy={policy}/>
+  </div>;
 }
 
 export function ProfileSelect({ value, change }: { value?: string; change: (id: string) => void }) {

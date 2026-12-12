@@ -138,7 +138,8 @@ export function useDeskModel(token: string) {
       setErrors(previous => ({ ...previous, [key]: error }));
       if (key === 'projects') setLoading(false);
       if (error) return;
-      const replay = concurrent.filter(frame => key === 'tasks' && frame.type === 'task_updated'
+      const replay = concurrent.filter(frame => (key === 'tasks' || key === 'pending') && frame.type === 'task_deleted'
+        || key === 'tasks' && frame.type === 'task_updated'
         || key === 'nodes' && frame.type === 'node_heartbeat'
         || key === 'pending' && (frame.type === 'approval_request' || frame.type === 'approval_decision'));
       dispatch({ type: 'snapshot', snapshot, concurrent: replay });

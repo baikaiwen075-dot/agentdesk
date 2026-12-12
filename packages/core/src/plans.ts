@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  AgentDeskError, PlanSpecSchema, SubTaskSpecSchema, type PlanSpec, type ScopeConflict, type SubTaskSpec,
+  AgentDeskError, PlanSpecSchema, ProjectSchema, SubTaskSpecSchema, type PlanSpec, type ScopeConflict, type SubTaskSpec,
 } from '@agentdesk/shared';
 import { VerifyCommandSchema } from './store.js';
 
@@ -13,8 +13,17 @@ export const CreatePlanSchema = PlanSpecSchema.innerType().extend({
 export const GeneratePlanSchema = z.object({
   projectId: text, objective: text, plannerProviderId: provider,
 }).strict();
-const execution = {
+const automation = {
   autoReviewProviderId: provider.nullable().optional(),
+  autoReviewLoop: ProjectSchema.shape.autoReviewLoop,
+  autoReviewMaxRounds: ProjectSchema.shape.autoReviewMaxRounds,
+  fallbackProviderIds: ProjectSchema.shape.fallbackProviderIds,
+};
+export const FollowUpSchema = z.object({
+  prompt: text, providerId: provider.optional(), ...automation,
+}).strict();
+const execution = {
+  ...automation,
   verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().finite().nonnegative().optional(),
 };
 export const DispatchPlanSchema = z.object({
@@ -23,8 +32,14 @@ export const DispatchPlanSchema = z.object({
 export const DispatchTaskSchema = SubTaskSpecSchema.omit({ id: true, dependsOn: true }).extend({
   ...execution, projectId: text, providerId: provider, writeScope: SubTaskSpecSchema.shape.writeScope.default([]),
 });
+export const DispatchRaceSchema = DispatchTaskSchema.omit({ providerId: true }).extend({
+  providerIds: z.array(provider).min(2).refine(ids => new Set(ids).size === ids.length, 'Select distinct providers to race'),
+}).strict();
 export const MergeTaskSchema = z.object({
   strategy: z.enum(['squash', 'merge']), commitMessage: text.optional(), cleanup: z.boolean().optional(),
+}).strict();
+export const AdoptRaceSchema = MergeTaskSchema.extend({
+  winnerTaskId: text, cleanupLosers: z.boolean().default(true),
 }).strict();
 
 export function detectScopeConflicts(subtasks: readonly SubTaskSpec[]): ScopeConflict[] {

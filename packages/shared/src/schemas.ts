@@ -251,7 +251,13 @@ export const WorktreeHookConfigSchema = z.object({
 }).strict();
 export type WorktreeHookConfig = z.infer<typeof WorktreeHookConfigSchema>;
 
+const automation = {
+  autoReviewLoop: z.boolean().optional(),
+  autoReviewMaxRounds: z.number().int().min(1).max(5).optional(),
+  fallbackProviderIds: z.array(providerId).refine(unique, 'Duplicate fallback provider').optional(),
+};
 export const ProjectSchema = z.object({
+  ...automation,
   id: text,
   name: text,
   repoPath: text,
@@ -279,9 +285,21 @@ export const TaskRecordSchema = z.object({
 export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 
 const nodeId = z.enum(['local-win', 'oci-phoenix']);
+export const ReviewSeveritySchema = z.enum(['pass', 'high_or_medium', 'unknown']);
+export function parseReviewVerdictTag(summary?: string): 'PASS' | 'NEEDS_FIX' | undefined {
+  let last: 'PASS' | 'NEEDS_FIX' | undefined;
+  for (const match of (summary ?? '').matchAll(/^[ \t]*\[VERDICT:[ \t]*(PASS|NEEDS_FIX)\][ \t]*$/gim)) {
+    last = match[1]!.toUpperCase() === 'PASS' ? 'PASS' : 'NEEDS_FIX';
+  }
+  return last;
+}
 export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
   .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
 export const StoredTaskSchema = TaskRecordSchema.extend({
+  ...automation,
+  raceId: text.optional(), autoReviewRound: count.optional(),
+  verificationStatus: z.enum(['passed', 'failed']).optional(),
+  reviewSeverity: ReviewSeveritySchema.optional(),
   canPrompt: z.boolean().optional(), canOpenTerminal: z.boolean().optional(),
   planId: text.optional(), nodeId, dependsOnTaskIds: ids.default([]),
   mergedSourceCommit: text.optional(), mergedTargetCommit: text.optional(),

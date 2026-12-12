@@ -14,14 +14,15 @@ import {
 } from '../lib/mcp';
 import { AutoReviewSelect, executionOptions } from '../components/TaskFields';
 import { ProjectModal, RepositoryHint } from '../components/ProjectModal';
-import { QuickTaskForm } from '../components/QuickTaskModal';
+import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
+import { RaceComparePanel } from '../components/RaceComparePanel';
 import { PlanStudioView } from '../views/PlanStudioView';
 import { ReviewFixModal, ReviewMergeView } from '../views/ReviewMergeView';
 import { TaskInspector } from '../components/TaskInspector';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
-import { dispatchReviewFix, reviewFixDraft, reviewFixScope, reviseFromReview } from '../lib/reviewFix';
+import { dispatchReviewFix, parseReviewVerdictTag, reviewFixDraft, reviewFixScope, reviseFromReview } from '../lib/reviewFix';
 import {
   blocked, detectScopeConflicts, groupTasks, initialState, joinEvents, parseDiff, pendingCount, projectTasks,
   reducer, selectedProject, selectedTask, type State,
@@ -241,17 +242,89 @@ describe('review and project workflows', () => {
     reviewSummary: '### 发现的问题\n高 · src/a.ts 第 3 行\n修复空值处理。',
   };
   const done = () => undefined;
-  function render(child: ReactNode) {
+  function render(child: ReactNode, tasks: Task[] = [reviewed], current: Project = configured) {
     function Workspace() {
       const desk = useDeskModel('');
       const value = {
-        ...desk, task: reviewed, tasks: [reviewed], project: configured,
-        state: { ...desk.state, projects: [configured], providers, projectId: configured.id },
+        ...desk, task: tasks[0], tasks, project: current,
+        state: { ...desk.state, projects: [current], providers, projectId: current.id },
       };
       return createElement(DeskContext.Provider, { value }, child);
     }
     return renderToStaticMarkup(createElement(Workspace));
   }
+
+  it('uses the final standalone verdict tag, with no green default', () => {
+    expect(parseReviewVerdictTag()).toBeUndefined();
+    expect(parseReviewVerdictTag('> [VERDICT: PASS]')).toBeUndefined();
+    expect(parseReviewVerdictTag('[VERDICT: PASS]\r\n [verdict: needs_fix] ')).toBe('NEEDS_FIX');
+    expect(parseReviewVerdictTag('[VERDICT: NEEDS_FIX]\n[VERDICT: PASS]')).toBe('PASS');
+  });
+
+  it('renders single and parallel dispatch with compatible defaults and ordered automation controls', () => {
+    const current = { ...configured, autoReviewLoop: true, autoReviewMaxRounds: 4, fallbackProviderIds: ['other', 'review'] };
+    const single = render(createElement(QuickTaskModal, { done, close: done }), [reviewed], current);
+    expect(single).toContain('单模型派单');
+    expect(single).toContain('多模型赛马');
+    expect(single).not.toContain('参赛模型');
+    const race = render(createElement(QuickTaskModal, { done, close: done, initialMode: '多模型赛马' }), [reviewed], current);
+    expect(race).toContain('参赛模型 · 已选 3 个');
+    expect(race).toMatch(/type="checkbox"[^>]*disabled[^>]*value="training"/);
+    expect(race).toContain('发起多模型赛马');
+    expect(race).toContain('单任务预算');
+    expect(race).toContain('验证命令');
+    for (const html of [single, race, render(createElement(ProjectModal, { close: done }), [reviewed], current),
+      render(createElement(PlanStudioView, { register: done, done }), [reviewed], current)]) {
+      for (const text of ['Auto-Loop', '最多 4 轮', '限额自动续跑', '顺位 1', '顺位 2', '隐私限制']) expect(html).toContain(text);
+    }
+  });
+
+  it('compares the selected race including running peers and renders retained losers after adoption', () => {
+    const a: Task = { ...reviewed, raceId: 'race', autoReviewLoop: true, autoReviewRound: 1,
+      verifyCommand: ['node'], verificationStatus: 'passed', reviewSummary: '[VERDICT: PASS]' };
+    const b: Task = { ...a, id: 'b', providerId: 'other', reviewSummary: '[VERDICT: NEEDS_FIX]' };
+    const c: Task = { ...task, id: 'c', raceId: 'race', providerId: 'review' };
+    const tasks = [c, a, b];
+    const html = render(createElement(ReviewMergeView, { done }), tasks);
+    for (const text of ['同场赛马对比', 'CLI codex', 'CLI other', 'CLI review', '验证 · 通过', 'Auto-Loop 第 1 轮',
+      '绿灯 PASS', '发现中高危', '待修复', 'Token 总量', 'USD', '切换查看', '采纳此方案合并并清理落选方案']) {
+      expect(html).toContain(text);
+    }
+    expect(html).toMatch(/type="checkbox"[^>]*checked[^>]*\/>合并后自动清理落选方案 Worktree 与记录/);
+    expect(render(createElement(TaskInspector, { task: a, review: done }), tasks)).toContain('赛马对比');
+    const winner: Task = { ...a, status: 'completed', mergedTargetCommit: 'merged' };
+    expect(render(createElement(TaskInspector, { task: winner, review: done }), [winner])).not.toContain('赛马对比');
+    const fix = render(createElement(ReviewFixModal, { task: a, project, done, close: done }), tasks);
+    expect(fix).not.toContain('Squash 合并到');
+    expect(fix).toContain('新任务不包含未合并的改动');
+    const kept = render(createElement(RaceComparePanel, { selected: winner, tasks: [winner, b] }));
+    expect(kept).toContain('已采纳');
+    expect(kept).toContain('删除落选方案');
+    expect(kept).not.toContain('采纳此方案合并');
+    expect(render(createElement(ReviewMergeView, { done }), [a, { ...b, raceId: 'another' }])).not.toContain('同场赛马对比');
+  });
+
+  it('blocks stale repair drafts when the original task starts another turn', () => {
+    const current: Task = { ...reviewed, status: 'running', canPrompt: true };
+    const html = render(createElement(ReviewFixModal, { task: reviewed, project, done, close: done }), [current]);
+    expect(html).toContain('任务已更新');
+    expect(html).toMatch(/<button class="primary" disabled/);
+  });
+
+  it('sends ordered fallbacks, race and adoption options and requests async adoption only', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({}));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = createApi();
+    const automation = { fallbackProviderIds: ['other', 'codex'], autoReviewLoop: false, autoReviewMaxRounds: 2 };
+    const race = { ...automation, projectId: 'p', title: 'test', prompt: 'test', providerIds: ['codex', 'review'] };
+    const adopt = { winnerTaskId: 'id', strategy: 'squash', cleanupLosers: false } as const;
+    await api.dispatchRace(race);
+    await api.adoptRace('a/b', adopt);
+    await api.prompt('t', 'edit', automation);
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body)), new Headers(init?.headers).get('Prefer')]))
+      .toEqual([['/api/v1/races', race, null], ['/api/v1/races/a%2Fb/adopt', adopt, 'respond-async'],
+        ['/api/v1/tasks/t/prompt', { prompt: 'edit', ...automation }, null]]);
+  });
 
   it('filters review choices by policy and executor and distinguishes inheritance from off', () => {
     const selector = render(createElement(AutoReviewSelect, { value: undefined, change: done, exclude: 'codex' }));

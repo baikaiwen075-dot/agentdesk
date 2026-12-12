@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { ChevronRight, Inbox, Layers3, ListFilter, Search } from 'lucide-react';
 import type { Task } from '../lib/api';
 import { useDesk } from '../lib/desk';
-import { groupTasks } from '../lib/state';
+import { groupTasks, reviewSelection } from '../lib/state';
+import { TaskBadges } from './TaskBadges';
 import { Empty, Notice, Status } from './ui';
 
 export function TaskQueue({ review = false, open }: { review?: boolean; open?: () => void }) {
@@ -12,7 +13,7 @@ export function TaskQueue({ review = false, open }: { review?: boolean; open?: (
   const [filtering, filter] = useState(false);
   const items = review ? tasks.filter(t => t.status === 'reviewing') : tasks;
   const filtered = items.filter(t => [t.title, t.providerId, t.id].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
-  const selected = items.find(t => t.id === task?.id) ?? items[0];
+  const selected = review ? reviewSelection(tasks, task).selected : task;
   function row(t: Task) {
     return <button className="task-row" key={t.id} aria-pressed={selected?.id === t.id} onClick={() => {
       dispatch({ type: 'task', id: t.id });
@@ -21,6 +22,7 @@ export function TaskQueue({ review = false, open }: { review?: boolean; open?: (
       <span className="row w-full"><strong className="truncate" title={t.title}>{t.title}</strong><ChevronRight className="ml-auto"/></span>
       <span className="row w-full"><code className="truncate">{t.providerId ?? '—'}</code>
         <span className="ml-auto"/><Status status={t.status}/></span>
+      <TaskBadges task={t} compact/>
     </button>;
   }
   return <section className="panel queue flex flex-col min-h-0">

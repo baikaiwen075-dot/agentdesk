@@ -7,13 +7,20 @@ import type {
 export type NodeId = NodeDescriptor['id'];
 export type Health = { ok: true; version: typeof PROTOCOL_VERSION; nodeId: NodeId };
 export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project> & { initGit?: boolean };
-export type ReviewOptions = { autoReviewProviderId?: string | null };
-export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot'>> & ReviewOptions;
+export type AutomationOptions = Pick<Project, 'autoReviewLoop' | 'autoReviewMaxRounds' | 'fallbackProviderIds'>;
+export type ReviewOptions = AutomationOptions & { autoReviewProviderId?: string | null };
+export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot'>>
+  & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null };
 export interface Execution { verifyCommand?: string[]; budgetLimitUsd?: number }
-export interface Task extends TaskRecord, Execution {
+export interface Task extends TaskRecord, Execution, AutomationOptions {
   canPrompt?: boolean;
   canOpenTerminal?: boolean;
   planId?: string;
+  raceId?: string;
+  mergedTargetCommit?: string;
+  verificationStatus?: 'passed' | 'failed';
+  autoReviewRound?: number;
+  reviewSeverity?: 'pass' | 'high_or_medium' | 'unknown';
   nodeId: NodeId;
   branchName?: string;
   worktreePath?: string;
@@ -24,6 +31,7 @@ export interface Task extends TaskRecord, Execution {
 }
 export type NewTask = Pick<Task, 'projectId' | 'title' | 'prompt' | 'roleProfileId'>
   & Execution & ReviewOptions & { providerId: string; writeScope?: string[] };
+export type NewRace = Omit<NewTask, 'providerId'> & { providerIds: string[] };
 export interface Plan {
   id: string;
   projectId: string;
@@ -162,12 +170,15 @@ export function createApi(token = '') {
       request<{ tasks: Task[] }>('/plans/' + segment(id) + '/dispatch', 'POST', data),
     tasks: (filter: { projectId?: string; planId?: string } = {}) => request<Task[]>('/tasks' + query(filter)),
     dispatchTask: (data: NewTask) => request<Task>('/tasks', 'POST', data),
+    dispatchRace: (data: NewRace) => request<{ raceId: string; tasks: Task[] }>('/races', 'POST', data),
+    adoptRace: (raceId: string, data: MergeOptions & { winnerTaskId: string; cleanupLosers?: boolean }) =>
+      request<{ task: Task; commit: string; cleanedTaskIds: string[] }>('/races/' + segment(raceId) + '/adopt', 'POST', data, true),
     task: (id: string) => request<Task>(taskPath(id)),
     deleteTask: (id: string, cleanup = false) => request<void>(taskPath(id) + (cleanup ? '?cleanup=1' : ''), 'DELETE'),
     events: (id: string, filter: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
       request<TaskEvent[]>(taskPath(id) + '/events' + query({ ...filter, limit: filter.limit ?? 200 })),
     diff: (id: string) => request<Diff>(taskPath(id) + '/diff'),
-    prompt: (id: string, prompt: string, options?: { providerId?: string; autoReviewProviderId?: string | null }) =>
+    prompt: (id: string, prompt: string, options?: ReviewOptions & { providerId?: string }) =>
       request<{ queued: true; mode?: 'queued' | 'revise' }>(taskPath(id) + '/prompt', 'POST', { prompt, ...options }),
     cancel: (id: string) => request<Task>(taskPath(id) + '/cancel', 'POST', {}),
     review: (id: string, reviewerProviderId: string) =>

@@ -11,6 +11,53 @@ const pricing = { inputUsd: 2, outputUsd: 10, cacheReadUsd: 0.5, cacheWriteUsd: 
 const timestamp = new Date().toISOString();
 
 describe('SQLite repository and cost accounting', () => {
+  it('upgrades legacy project and task automation columns and reopens ordered JSON, flags and race index', () => {
+    const path = join(temporaryDirectory(), 'race.db');
+    const old = new AgentDeskStore(path);
+    const { id: projectId } = old.createProject({ name: 'legacy', repoPath: '/test' });
+    old.createTask({ id: 'legacy', projectId, title: 'legacy', prompt: 'before', autoReviewProviderId: 'reviewer' });
+    old.close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec('DROP INDEX tasks_by_race; ALTER TABLE tasks DROP COLUMN race_id; ALTER TABLE tasks DROP COLUMN auto_review_round;');
+      db.exec('ALTER TABLE tasks DROP COLUMN verification_status');
+      for (const table of ['projects', 'tasks']) {
+        for (const key of ['auto_review_loop', 'auto_review_max_rounds', 'fallback_provider_ids_json']) {
+          db.exec('ALTER TABLE ' + table + ' DROP COLUMN ' + key);
+        }
+      }
+    } finally { db.close(); }
+    const settings = { autoReviewLoop: true, autoReviewMaxRounds: 2, fallbackProviderIds: ['z', 'a'] };
+    const migrated = new AgentDeskStore(path);
+    try {
+      expect(migrated.requireTask('legacy')).not.toHaveProperty('autoReviewLoop');
+      expect(migrated.requireTask('legacy').autoReviewProviderId).toBe('reviewer');
+      migrated.updateTask('legacy', { verificationStatus: 'passed' });
+      migrated.updateProject(projectId, settings);
+      migrated.createTask({ projectId, id: 'r', title: 'race', prompt: 'after', raceId: 'race', ...settings });
+      expect(migrated.requireTask('r').autoReviewLoop).toBe(true);
+      migrated.updateTask('r', { autoReviewLoop: false, autoReviewRound: 1, fallbackProviderIds: [] });
+    } finally { migrated.close(); }
+    const reopened = new AgentDeskStore(path);
+    try {
+      expect(reopened.requireProject(projectId)).toMatchObject(settings);
+      reopened.updateProject(projectId, { autoReviewLoop: false });
+      expect(reopened.requireProject(projectId).autoReviewLoop).toBe(false);
+      expect(reopened.requireTask('legacy').verificationStatus).toBe('passed');
+      expect(reopened.listTasks({ raceId: 'race' })).toMatchObject([
+        { id: 'r', autoReviewLoop: false, autoReviewRound: 1, autoReviewMaxRounds: 2, fallbackProviderIds: [] },
+      ]);
+    } finally { reopened.close(); }
+    const check = new DatabaseSync(path);
+    try {
+      expect(check.prepare('PRAGMA index_info(tasks_by_race)').all()).toMatchObject([{ name: 'race_id' }]);
+      check.exec('UPDATE tasks SET auto_review_loop=2');
+    } finally { check.close(); }
+    const invalid = new AgentDeskStore(path);
+    try { expect(() => invalid.requireTask('r')).toThrow(); }
+    finally { invalid.close(); }
+  });
+
   it('deduplicates overlapping files and maintains independent Codex high watermarks across interleaved sessions', async () => {
     const root = temporaryDirectory();
     const claudeDir = join(root, 'claude');

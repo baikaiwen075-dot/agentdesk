@@ -5,6 +5,7 @@ import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { active, statusText, tokens } from '../lib/state';
 import { DiffViewer } from './DiffViewer';
+import { TaskBadges } from './TaskBadges';
 import { clock, Loading, Modal, Notice, number, Status, Tabs } from './ui';
 
 function eventDetails(event: AgentEvent) {
@@ -57,7 +58,8 @@ function Contract({ task }: { task: Task }) {
     (await api.plans(task.projectId)).find(p => p.id === task.planId));
   const fields = [
     ['任务 ID', task.id], ['计划 ID', task.planId], ['执行节点', task.nodeId], ['Provider', task.providerId],
-    ['自动审阅', task.autoReviewProviderId], ['计划目标', plan.data?.objective],
+    ['赛马 ID', task.raceId], ['自动审阅', task.autoReviewProviderId], ['备选顺位', task.fallbackProviderIds?.join(' → ') || undefined],
+    ['计划目标', plan.data?.objective],
     ...(plan.data?.spec.sharedContracts.map(c => ['共享契约 · ' + c.id, c.description + '\n' + c.paths.join('\n')]) ?? []),
     ['角色包', task.roleProfileId ?? '默认权限策略'], ['Worktree', task.worktreePath], ['分支', task.branchName],
     ['写入范围', task.writeScope.join('\n') || '未指定'], ['验证命令', JSON.stringify(task.verifyCommand)],
@@ -94,7 +96,8 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
 
 const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
 export function TaskInspector({ task, review, deleted }: { task: Task; review?: () => void; deleted?: () => void }) {
-  const { api, refresh, notify } = useDesk();
+  const { api, refresh, notify, tasks } = useDesk();
+  const hasPeers = !!task.raceId && tasks.some(t => t.raceId === task.raceId && t.id !== task.id);
   const [tab, setTab] = useState<typeof tabs[number]>('进度流');
   const { run, busy, error } = useAction();
   const [terminal, setTerminal] = useState<Terminal>();
@@ -115,6 +118,7 @@ export function TaskInspector({ task, review, deleted }: { task: Task; review?: 
   return <section className="panel inspector">
     <div className="task-head stack">
       <div className="row"><Status status={task.status}/><h2 className="truncate" title={task.title}>{task.title}</h2></div>
+      <TaskBadges task={task}/>
       <div className="row muted"><Bot/><code>{task.providerId}</code><span>·</span><code>{task.nodeId}</code>
         {task.branchName && <><GitBranch/><code className="truncate">{task.branchName}</code></>}
       </div>
@@ -123,7 +127,8 @@ export function TaskInspector({ task, review, deleted }: { task: Task; review?: 
           <button disabled={!canOpenTerminal || busy} title={canOpenTerminal ? '查看终端命令' : '工作树尚未创建或已清理'}
             onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
             <TerminalSquare/>终端命令</button>
-          <button disabled={task.status !== 'reviewing' || busy} onClick={review}><FileSearch/>交叉审阅</button>
+          <button disabled={(!hasPeers && task.status !== 'reviewing') || busy} onClick={review}>
+            <FileSearch/>{hasPeers ? '赛马对比' : '交叉审阅'}</button>
         </>}
         {active(task) ? (review && <button className="danger ml-auto" disabled={busy} onClick={() => {
           if (confirm('确定取消任务「' + task.title + '」？')) void run(async () => {
@@ -132,7 +137,7 @@ export function TaskInspector({ task, review, deleted }: { task: Task; review?: 
             notify('任务已取消');
           });
         }}><CircleStop/>取消</button>) : <button className="danger ml-auto" disabled={busy} onClick={() => {
-          const cleanup = !!task.canOpenTerminal && task.status !== 'completed';
+          const cleanup = !!task.canOpenTerminal && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit));
           const warning = task.status === 'reviewing' && cleanup
             ? '该任务包含尚未合并的代码改动，确定删除任务并丢弃其 Worktree 与任务分支？'
             : cleanup

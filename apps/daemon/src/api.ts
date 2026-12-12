@@ -8,7 +8,8 @@ import {
 import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
 import { deleteAsset, discoverLocalMcpServers, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
 import {
-  CreatePlanSchema, DispatchPlanSchema, DispatchTaskSchema, GeneratePlanSchema, MergeTaskSchema, NewProjectSchema,
+  AdoptRaceSchema, CreatePlanSchema, DispatchPlanSchema, DispatchRaceSchema, DispatchTaskSchema,
+  FollowUpSchema, GeneratePlanSchema, MergeTaskSchema, NewProjectSchema,
   summarizeUsage, type AgentDeskOrchestrator,
 } from '@agentdesk/core';
 import { Operations } from './operations.js';
@@ -38,8 +39,13 @@ const idSchema = z.object({ id: text }).strict();
 const pathId = (req: { params: unknown }) => idSchema.parse(req.params).id;
 const projectFilter = z.object({ projectId: text.optional() });
 const registerProject = NewProjectSchema.extend({ initGit: z.boolean().optional() });
-const projectPatch = ProjectSchema.pick({ name: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true })
-  .partial().extend({ autoReviewProviderId: ProjectSchema.shape.autoReviewProviderId.nullable() });
+const projectPatch = ProjectSchema.pick({
+  name: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true,
+  autoReviewLoop: true, fallbackProviderIds: true,
+}).partial().extend({
+  autoReviewProviderId: ProjectSchema.shape.autoReviewProviderId.nullable(),
+  autoReviewMaxRounds: ProjectSchema.shape.autoReviewMaxRounds.nullable(),
+});
 const taskFilter = z.object({ taskId: text.optional() });
 const usageFilter = projectFilter.merge(taskFilter).extend({ providerId: text.optional() }).strict();
 const decisionBody = PermissionDecisionSchema.extend({
@@ -71,7 +77,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   app.get('/operations/:id', async req => operations.get(pathId(req)));
   function action(
     path: string, status: number, work: (req: FastifyRequest) => unknown,
-    options: { dispatch?: boolean; background?: 'plan' | 'task' } = {},
+    options: { dispatch?: boolean; background?: 'operation' | 'task' } = {},
   ) {
     app.post(path, options.dispatch ? dispatch : {}, async (req, reply) => {
       const long = options.background === 'task' ? { taskId: pathId(req) } : options.background ? {} : undefined;
@@ -120,11 +126,20 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   app.get('/plans', async (req) => store.listPlans(projectFilter.strict().parse(req.query).projectId));
   action('/plans', 201, req => orchestrator.createPlan(CreatePlanSchema.parse(req.body)));
   action('/plans/generate', 201, req => orchestrator.generatePlanWithPlanner(GeneratePlanSchema.parse(req.body)),
-    { dispatch: true, background: 'plan' });
+    { dispatch: true, background: 'operation' });
   action('/plans/:id/dispatch', 202, async req => {
     const tasks = await orchestrator.dispatchPlan(pathId(req), DispatchPlanSchema.optional().parse(req.body));
     return { tasks: tasks.map(taskView) };
   }, { dispatch: true });
+
+  action('/races', 202, async req => {
+    const { raceId, tasks } = await orchestrator.dispatchRaceTasks(DispatchRaceSchema.parse(req.body));
+    return { raceId, tasks: tasks.map(taskView) };
+  }, { dispatch: true });
+  action('/races/:id/adopt', 200, async req => {
+    const result = await orchestrator.adoptRaceWinner(pathId(req), AdoptRaceSchema.parse(req.body));
+    return { ...result, task: taskView(result.task) };
+  }, { background: 'operation' });
 
   app.get('/tasks', async (req) =>
     store.listTasks(projectFilter.extend({ planId: text.optional() }).strict().parse(req.query)).map(taskView));
@@ -152,10 +167,8 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
   app.get('/tasks/:id/diff', async (req) => orchestrator.getTaskDiff(pathId(req)));
   action('/tasks/:id/prompt', 202, req => {
-    const { prompt, providerId, autoReviewProviderId } = z.object({
-      prompt: text, providerId: text.optional(), autoReviewProviderId: text.nullable().optional(),
-    }).strict().parse(req.body);
-    return orchestrator.sendFollowUpPrompt(pathId(req), prompt, { providerId, autoReviewProviderId });
+    const { prompt, ...options } = FollowUpSchema.parse(req.body);
+    return orchestrator.sendFollowUpPrompt(pathId(req), prompt, options);
   });
   action('/tasks/:id/cancel', 200, async req => {
     empty.parse(req.body);

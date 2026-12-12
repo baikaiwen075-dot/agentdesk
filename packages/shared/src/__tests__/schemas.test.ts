@@ -9,7 +9,7 @@ import {
   PrivacyPolicyViolationError, ProjectSchema, PROTOCOL_VERSION, ProviderManifestSchema,
   ProviderUnavailableError, RelayMessageSchema, RiskLevelSchema, RoleProfileSchema, RuleAssetSchema,
   ScopeConflictError, ScopeConflictSchema, SessionRecordSchema, SharedContractSchema, SkillAssetSchema,
-  SubTaskSpecSchema, TaskRecordSchema, TaskStatusSchema, TokenUsageSchema, UsageRecordSchema,
+  StoredTaskSchema, SubTaskSpecSchema, TaskRecordSchema, TaskStatusSchema, TokenUsageSchema, UsageRecordSchema,
   WorktreeError, WorktreeHookConfigSchema, assertDataPolicyCompatible,
   type AgentEvent, type AgentEventKind, type NodeDescriptor, type ProviderManifest, type RelayMessage,
 } from '../index.js';
@@ -102,6 +102,24 @@ const objects: ObjectCase[] = [
   { name: 'UsageRecord', schema: UsageRecordSchema, valid: usageRecord, invalid: { ...usageRecord, estimatedCostUsd: -1 } },
   { name: 'NodeDescriptor', schema: NodeDescriptorSchema, valid: localNode, invalid: { ...localNode, os: 'linux' } },
 ];
+
+it('keeps automation optional, validates limits and preserves ordered fallbacks across relay frames', () => {
+  const base = { ...task, writeScope: [], nodeId: 'local-win' };
+  const settings = { autoReviewLoop: false, autoReviewMaxRounds: 5, fallbackProviderIds: ['codex', 'claude-code'] };
+  expect(ProjectSchema.parse(project)).not.toHaveProperty('autoReviewLoop');
+  expect(ProjectSchema.parse({ ...project, ...settings })).toMatchObject(settings);
+  const stored = StoredTaskSchema.parse({ ...base, ...settings, raceId: 'race', autoReviewRound: 0 });
+  expect(RelayMessageSchema.parse({ type: 'task_updated', version: PROTOCOL_VERSION, task: stored }))
+    .toMatchObject({ task: { ...settings, raceId: 'race', autoReviewRound: 0 } });
+  expect(StoredTaskSchema.parse({ ...base, fallbackProviderIds: [] }).fallbackProviderIds).toEqual([]);
+  for (const invalid of [{ autoReviewLoop: 1 }, { autoReviewMaxRounds: 6 }, { autoReviewMaxRounds: 0 },
+    { autoReviewMaxRounds: 1.5 }, { fallbackProviderIds: ['same', 'same'] }, { fallbackProviderIds: ['Bad ID'] }]) {
+    expect(ProjectSchema.safeParse({ ...project, ...invalid }).success).toBe(false);
+    expect(StoredTaskSchema.safeParse({ ...base, ...invalid }).success).toBe(false);
+  }
+  expect(StoredTaskSchema.safeParse({ ...base, raceId: ' ' }).success).toBe(false);
+  expect(StoredTaskSchema.safeParse({ ...base, autoReviewRound: -1 }).success).toBe(false);
+});
 
 describe.each(objects)('$name', ({ schema, valid, invalid }) => {
   it('parses a valid record', () => { expect(schema.parse(valid)).toMatchObject(valid); });

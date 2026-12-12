@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { FolderGit2, LockKeyhole, Save, Trash2 } from 'lucide-react';
 import type { DataPolicy, RepositoryInspection } from '@agentdesk/shared';
 import { useAction, useDesk, useResource } from '../lib/desk';
-import { AutoReviewSelect } from './TaskFields';
+import type { AutomationOptions } from '../lib/api';
+import { AutomationFields, AutoReviewSelect } from './TaskFields';
 import { Field, Loading, Modal, Notice } from './ui';
 
 export function RepositoryHint({ info }: { info: RepositoryInspection }) {
@@ -18,8 +19,11 @@ export function ProjectModal({ close }: { close: () => void }) {
   const { run, busy, error } = useAction();
   const [policy, setPolicy] = useState<DataPolicy>('private');
   const [deleting, setDeleting] = useState(false);
-  const [reviewer, setReviewer] = useState<string | null>(project?.autoReviewProviderId ?? null);
+  const [reviewer, setReviewer] = useState<string | null>();
+  const currentReviewer = reviewer === undefined ? project?.autoReviewProviderId ?? null : reviewer;
   const [newReviewer, setNewReviewer] = useState<string | null>();
+  const [automation, setAutomation] = useState<AutomationOptions>({});
+  const [newAutomation, setNewAutomation] = useState<AutomationOptions>({});
   const [repo, setRepo] = useState('');
   const [checkedPath, setCheckedPath] = useState('');
   const [branch, setBranch] = useState<string>();
@@ -43,16 +47,16 @@ export function ProjectModal({ close }: { close: () => void }) {
         <button className="icon rose" aria-label="删除项目记录" onClick={() => setDeleting(!deleting)} disabled={busy}><Trash2/></button>
       </div>
       <code className="muted">{project.repoPath}</code>
-      {!deleting && <div className="row mt-3 items-end flex-wrap">
-        <div className="grow min-w-0">
-          <AutoReviewSelect projectPolicy={project.dataPolicy} value={reviewer} change={id => setReviewer(id ?? null)}/>
-        </div>
-        <button disabled={busy || reviewer === (project.autoReviewProviderId ?? null)} onClick={() => run(async () => {
-          await api.updateProject(project.id, { autoReviewProviderId: reviewer });
-          await refresh();
-          notify('已保存项目设置');
-          close();
-        })}><Save/>保存项目设置</button>
+      {!deleting && <div className="stack mt-3">
+        <AutoReviewSelect projectPolicy={project.dataPolicy} value={currentReviewer} change={id => setReviewer(id ?? null)}/>
+        <AutomationFields value={automation} change={setAutomation} defaults={project} policy={project.dataPolicy}/>
+        <button disabled={busy || (!Object.keys(automation).length && currentReviewer === (project.autoReviewProviderId ?? null))}
+          onClick={() => run(async () => {
+            await api.updateProject(project.id, { autoReviewProviderId: reviewer, ...automation });
+            await refresh();
+            notify('已保存项目设置');
+            close();
+          })}><Save/>保存项目设置</button>
       </div>}
       {deleting && <div className="stack mt-3">
         <p className="rose">将永久删除这个项目及其计划、任务、审批和用量记录。仓库和 Worktree 文件会保留。</p>
@@ -75,7 +79,7 @@ export function ProjectModal({ close }: { close: () => void }) {
       void run(async () => {
         const created = await api.createProject({
           name: field('name'), repoPath: path, dataPolicy: policy, autoReviewProviderId: newReviewer ?? undefined,
-          initGit: needsInit && initGit,
+          initGit: needsInit && initGit, ...newAutomation,
           defaultBranch: field('branch'), worktreeRoot: field('root') || undefined,
         });
         await refresh();
@@ -119,11 +123,13 @@ export function ProjectModal({ close }: { close: () => void }) {
         <Field label="数据策略"><select value={policy} onChange={e => {
           setPolicy(e.target.value as DataPolicy);
           setNewReviewer(undefined);
+          setNewAutomation({ ...newAutomation, fallbackProviderIds: [] });
         }}>
           <option value="private">私有 · private</option><option value="training_allowed">允许训练 · training_allowed</option>
         </select></Field>
         <AutoReviewSelect projectPolicy={policy} value={newReviewer} change={setNewReviewer}/>
       </div>
+      <AutomationFields value={newAutomation} change={setNewAutomation} policy={policy}/>
       <p className="row muted"><LockKeyhole/>{policy === 'private' ? '只允许派发给私有 Provider 与账号' : '允许使用可能将数据用于训练的服务'}</p>
       <button className="primary" disabled={busy || !canRegister}>{busy ? <Loading text="提交中"/> : '注册项目'}</button>
     </form>}

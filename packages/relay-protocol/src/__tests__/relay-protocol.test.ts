@@ -54,6 +54,20 @@ describe('relay frames and HTTP tunnel', () => {
     expect(HttpProxyRequestSchema.safeParse({ method: 'GET', path }).success).toBe(false);
   });
 
+  it('preserves race dispatch, async adoption and project automation resets', () => {
+    const path = '/api/v1/races';
+    const requests = [
+      { method: 'POST', path, idempotencyKey: 'dispatch',
+        body: { projectId: 'p', title: 'race', prompt: 'edit', providerIds: ['codex', 'claude-code'] } },
+      { method: 'POST', path: path + '/r/adopt', idempotencyKey: 'adopt', respondAsync: true,
+        body: { winnerTaskId: 'winner', strategy: 'squash', cleanupLosers: false } },
+      { method: 'PATCH', path: '/api/v1/projects/p',
+        body: { autoReviewLoop: false, autoReviewMaxRounds: null, fallbackProviderIds: [] } },
+    ];
+    for (const request of requests) expect(HttpProxyRequestSchema.parse(request)).toEqual(request);
+    expect(HttpProxyRequestSchema.safeParse({ method: 'PATCH', path: path + '/r/adopt' }).success).toBe(false);
+  });
+
   it('preserves JSON, encoded identifiers and query strings, but never proxies arbitrary headers', () => {
     const request = { method: 'PUT', path: '/api/v1/tasks/task%2Fa', query: 'limit=1&name=%E9%A1%B9',
       body: { value: [1, false, null, '项目'] } };

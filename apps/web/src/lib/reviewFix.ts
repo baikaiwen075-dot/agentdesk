@@ -1,6 +1,7 @@
 import { SubTaskSpecSchema, type Project, type ProviderManifest } from '@agentdesk/shared';
-import type { Api, NewTask, Task } from './api';
+import type { Api, NewTask, ReviewOptions, Task } from './api';
 import { blocked } from './state';
+export { parseReviewVerdictTag } from '@agentdesk/shared';
 
 export function reviewFixDraft(task: Task, project: Project, providers: ProviderManifest[]) {
   const reviewer = task.reviewProviderId ?? task.autoReviewProviderId;
@@ -28,13 +29,11 @@ export async function reviewFixScope(api: Pick<Api, 'diff'>, task: Task) {
 
 export async function reviseFromReview(
   api: Pick<Api, 'prompt'>, taskId: string,
-  input: { prompt: string; providerId?: string; autoReviewProviderId?: string | null },
+  input: ReviewOptions & { prompt: string; providerId?: string },
 ) {
   if (!input.prompt.trim() || !input.providerId) throw new Error('请填写执行方与修改指令');
-  return api.prompt(taskId, input.prompt.trim(), {
-    providerId: input.providerId,
-    autoReviewProviderId: input.autoReviewProviderId,
-  });
+  const { prompt, ...options } = input;
+  return api.prompt(taskId, prompt.trim(), options);
 }
 
 export async function dispatchReviewFix(
