@@ -6,12 +6,25 @@ AgentDesk runs coding tasks locally. A single optional outbound WebSocket connec
 
 ## Windows 快速开始
 
+### 方式 A：直接下载 Windows 桌面客户端（推荐）
+
+前往 [GitHub Releases](https://github.com/baikaiwen075-dot/agentdesk/releases/latest) 下载：
+- `AgentDesk Setup *.exe`（标准 Windows 安装包，含快捷方式与卸载器）
+- `AgentDesk *.exe`（绿色单文件便携版，免安装双击即用）
+
+桌面客户端内置 Node 24 与 SQLite（无需单独启动命令行），自动读取 `%USERPROFILE%\.agentdesk\relay.env` 连接远程中继；点关闭按钮自动最小化到系统托盘释放窗口内存，右键托盘支持一键勾选 **「开机自动静默启动」**。
+
+### 方式 B：从源码运行或自行打包
+
 准备 Git、Node.js ≥ 22.19 和仓库指定的 pnpm 12.29.0。单独安装并登录要使用的 CLI 或 ACP 适配器，使对应可执行文件可从 PATH 访问。使用 Node 内置 SQLite。请在仓库根目录打开 PowerShell。
 
 ```powershell
 pnpm install --frozen-lockfile
 pnpm build
 node .\apps\daemon\dist\cli.js
+# 或直接启动/打包 Electron 桌面端：
+pnpm desktop:start
+pnpm desktop:dist:win
 ```
 
 1. 打开 [本地控制台](http://127.0.0.1:4789)，本地连接的令牌留空。在“资产中心”点击“一键探测”检查提供方可用性。
@@ -40,6 +53,7 @@ Mobile PWA ── HTTPS / WSS ────────────────�
 | `packages/acp-runtime` · `packages/core` | ACP over stdio, process-tree lifecycle, SQLite, plan dispatch, permission decisions and usage by provider, project and task. |
 | `packages/relay-protocol` | Token hashing, strict frames and correlated HTTP-over-WS requests. |
 | `apps/daemon` · `apps/relay` | Local HTTP/WS control, optional outbound bridge, authenticated remote proxy and static hosting. |
+| `apps/desktop` | Electron 45 Windows desktop shell hosting the daemon in-process with system tray, silent launch at login, and native notifications. |
 | `apps/web` | Desktop Mission Control, Plan Studio, Review & Merge, Asset Hub, Telemetry & Nodes. Mobile approvals, monitoring and dispatch. |
 | `deploy/ubuntu24` | Cloudflare Tunnel, optional Caddy, systemd, installer and OCI networking guide. |
 
