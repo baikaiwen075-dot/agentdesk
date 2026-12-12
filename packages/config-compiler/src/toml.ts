@@ -26,6 +26,12 @@ function literal(value: unknown): string {
   throw new TypeError('Expected a TOML string, finite number, boolean, array, or table');
 }
 
+export function codexServerFields(server: McpServerConfig) {
+  return server.transport === 'stdio'
+    ? { command: server.command, args: server.args, env: server.env }
+    : { url: server.url, ...(server.headers && { http_headers: server.headers }) };
+}
+
 export function serializeCodexToml(mcpServers: readonly McpServerConfig[], extraConfig: Record<string, unknown> = {}): string {
   if (Object.hasOwn(extraConfig, 'mcp_servers')) throw new TypeError('mcp_servers is generated from the server list');
   const sections: string[] = [];
@@ -35,9 +41,7 @@ export function serializeCodexToml(mcpServers: readonly McpServerConfig[], extra
   for (const server of mcpServers) {
     if (seen.has(server.id)) throw new TypeError('Duplicate MCP server ID: ' + server.id);
     seen.add(server.id);
-    const fields: Record<string, unknown> = server.transport === 'stdio'
-      ? { command: server.command, args: server.args, env: server.env }
-      : { url: server.url, ...(server.headers && { http_headers: server.headers }) };
+    const fields = codexServerFields(server);
     sections.push([`[mcp_servers.${key(server.id)}]`, ...Object.entries(fields).map(([k, v]) => k + ' = ' + literal(v))].join('\n'));
   }
   return sections.join('\n\n') + '\n';

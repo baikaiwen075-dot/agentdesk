@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { UTF8_PROCESS_ENV } from '@agentdesk/shared';
+import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
 
 const execute = promisify(execFile);
 const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
@@ -69,7 +69,10 @@ public static class AgentDeskTree {
 `;
 
 export async function killWindowsTree(pid: number, exited: () => boolean): Promise<void> {
-  const opts = { shell: false as const, windowsHide: true, timeout: 10_000, env: { ...process.env, ...UTF8_PROCESS_ENV } };
+  const opts = {
+    shell: false as const, windowsHide: true, timeout: 10_000,
+    env: { ...inheritedEnvironment(process.env), ...UTF8_PROCESS_ENV },
+  };
   try {
     await execute(join(system32, 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], opts);
     return;

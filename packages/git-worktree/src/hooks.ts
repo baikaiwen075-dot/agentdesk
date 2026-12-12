@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter, dirname, extname, resolve } from 'node:path';
-import { UTF8_PROCESS_ENV, WorktreeError, type WorktreeHookConfig } from '@agentdesk/shared';
+import { inheritedEnvironment, UTF8_PROCESS_ENV, WorktreeError, type WorktreeHookConfig } from '@agentdesk/shared';
 
 function hookCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): string[] {
   if (process.platform !== 'win32' || /\.(exe|com)$/i.test(command)) return [command];
@@ -29,7 +29,10 @@ function hookCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): stri
 export async function runHooks(
   phase: keyof WorktreeHookConfig, hooks: WorktreeHookConfig | undefined, path: string, extraEnv?: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const env = { ...process.env, AGENTDESK_WORKTREE_PATH: path, ...extraEnv, ...UTF8_PROCESS_ENV, GIT_TERMINAL_PROMPT: '0' };
+  const env = {
+    ...inheritedEnvironment(process.env), AGENTDESK_WORKTREE_PATH: path, ...extraEnv,
+    ...UTF8_PROCESS_ENV, GIT_TERMINAL_PROMPT: '0',
+  };
   for (const hook of hooks?.[phase] ?? []) {
     const [command, ...prefix] = hookCommand(hook.command, path, env);
     await new Promise<void>((done, fail) => {

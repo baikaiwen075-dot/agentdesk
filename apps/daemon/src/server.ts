@@ -6,12 +6,14 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import staticFiles from '@fastify/static';
 import websocket from '@fastify/websocket';
+import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import { loadProviderManifests } from '@agentdesk/acp-runtime';
-import { loadAssetLibrary } from '@agentdesk/config-compiler';
+import { loadAssetLibrary, SecretStore } from '@agentdesk/config-compiler';
+import { generateAccessToken, hashToken, RELAY_CLOSE_CODES, verifyTokenHash } from '@agentdesk/relay-protocol';
 import { AgentDeskOrchestrator, AgentDeskStore, type OrchestratorOptions } from '@agentdesk/core';
 import {
-  DEFAULT_DAEMON_PORT, NodeDescriptorSchema, PermissionDecisionSchema, PROTOCOL_VERSION,
+  DAEMON_CREDENTIAL, DEFAULT_DAEMON_PORT, NodeDescriptorSchema, PermissionDecisionSchema, PROTOCOL_VERSION, RelayAuthSchema,
   type ProviderManifest,
 } from '@agentdesk/shared';
 import { errorResponse, registerApi } from './api.js';
@@ -19,6 +21,8 @@ import { RelayBridge, relayConfig, relayFromEnv, type RelayBridgeOptions } from 
 
 export interface DaemonOptions extends Omit<OrchestratorOptions, 'providers' | 'store' | 'library'> {
   host?: string;
+  authToken?: string;
+  authTokenHash?: string;
   port?: number;
   dataDir?: string;
   dbPath?: string;
@@ -37,11 +41,42 @@ const approval = z.object({
   decision: PermissionDecisionSchema, decidedVia: z.enum(['desktop', 'mobile', 'api']).default('desktop'),
 }).strict();
 const reserved = (url: string) => /^\/(?:api|ws)(?:[/?]|$)/i.test(url);
+const authFrame = RelayAuthSchema.omit({ nodeId: true }).partial({ version: true });
+const bearer = (header?: string) => /^Bearer +([^\s,]+)$/i.exec(header ?? '')?.[1];
+
+function takeSecrets() {
+  const store = new SecretStore();
+  const normalize = (name: string) => process.platform === 'win32' ? name.toUpperCase() : name;
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!DAEMON_CREDENTIAL.test(key)) continue;
+    if (/^AGENTDESK_SECRET_/i.test(key) && value !== undefined) {
+      store.set(normalize(key.slice('AGENTDESK_SECRET_'.length)), value);
+    }
+    delete process.env[key];
+  }
+  return (name: string) => store.get(normalize(name));
+}
+
+function daemonDigest(host: string, token?: string, hash?: string) {
+  if (hash !== undefined) {
+    if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error('Invalid daemon authTokenHash');
+    return hash;
+  }
+  if (token !== undefined) {
+    if (!/^[\x21-\x7e]+$/.test(token) || token.includes(',')) throw new Error('Invalid daemon authToken');
+    return hashToken(token);
+  }
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
+    throw new Error('Non-loopback daemon requires AGENTDESK_DAEMON_AUTH_TOKEN or authTokenHash');
+  }
+}
 
 export async function createDaemonServer(options: DaemonOptions = {}) {
-  const { relay = relayFromEnv(), ...localOptions } = options;
+  const { relay = relayFromEnv(), authToken = process.env.AGENTDESK_DAEMON_AUTH_TOKEN, authTokenHash, ...localOptions } = options;
+  const secrets = takeSecrets();
+  const host = options.host === '[::1]' ? '::1' : options.host ?? '127.0.0.1';
+  const digest = daemonDigest(host, authToken, authTokenHash);
   const tunnel = relay && relayConfig(relay);
-  const host = options.host ?? '127.0.0.1';
   const port = z.number().int().min(0).max(65535).parse(options.port ?? DEFAULT_DAEMON_PORT);
   const nodeId = z.enum(['local-win', 'oci-phoenix']).parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
     ?? (process.platform === 'win32' ? 'local-win' : 'oci-phoenix'));
@@ -52,11 +87,16 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const store = options.store ?? new AgentDeskStore(options.dbPath ?? join(dataDir, 'agentdesk.db'));
   const orchestrator = new AgentDeskOrchestrator({
     ...localOptions, store, providers, nodeId, runtimeDir: options.runtimeDir ?? join(dataDir, 'runtime'),
+    resolveSecret: options.resolveSecret ?? secrets,
     library: () => loadAssetLibrary({ globalDir: assetsDir }),
   });
 
   const app = Fastify();
-  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator);
+  // Relay HTTP calls use app.inject. Give that local hop its own ephemeral credential,
+  // so a hash-only daemon never needs the plaintext listener token.
+  const bridgeToken = tunnel && digest ? generateAccessToken() : undefined;
+  const bridgeDigest = bridgeToken && hashToken(bridgeToken);
+  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator, bridgeToken);
   app.setErrorHandler((error, _request, reply) => {
     const { status, ...body } = errorResponse(error);
     return reply.code(status).send(body);
@@ -64,18 +104,25 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   // Local control routes can execute project commands. Apply the same origin check to HTTP and WS upgrades.
   app.addHook('onRequest', async (request, reply) => {
     const { origin, host: authority } = request.headers;
-    const validHost = !authority || [host, 'localhost', '127.0.0.1', '[::1]'].includes(request.hostname);
+    const validHost = !authority || [host, 'localhost', '127.0.0.1', '[::1]', request.socket.localAddress].includes(request.hostname);
     const validOrigin = !origin || origin === 'http://' + authority || origin === 'https://' + authority
       || options.allowedOrigins?.includes(origin);
     if (!validHost || !validOrigin) return reply.code(403).send({ code: 'FORBIDDEN', message: 'Host or origin rejected' });
+    if (digest && (request.routeOptions.url?.startsWith('/api/v1/') || request.url.startsWith('/api/v1/'))) {
+      const token = bearer(request.headers.authorization);
+      if (!token || !(verifyTokenHash(token, digest) || (bridgeDigest && verifyTokenHash(token, bridgeDigest)))) {
+        return reply.header('WWW-Authenticate', 'Bearer').code(401).send({ code: 'UNAUTHORIZED', message: 'Unauthorized' });
+      }
+    }
   });
   await app.register(cors, { origin: [...(options.allowedOrigins ?? [])], methods: ['GET', 'POST', 'PUT', 'DELETE'] });
   await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
 
+  const authorized = new WeakSet<WebSocket>();
   function broadcast(message: unknown) {
     const data = JSON.stringify(message);
     for (const socket of app.websocketServer.clients) {
-      if (socket.readyState !== socket.OPEN) continue;
+      if (socket.readyState !== socket.OPEN || !authorized.has(socket)) continue;
       if (socket.bufferedAmount > 4 * 1024 * 1024) socket.close(1013, 'Client too slow');
       else socket.send(data);
     }
@@ -109,7 +156,8 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     finally { if (!options.store) store.close(); }
   });
 
-  app.get('/ws', { websocket: true }, (socket) => {
+  function attach(socket: WebSocket) {
+    authorized.add(socket);
     socket.send(JSON.stringify({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node: store.getNode(nodeId) }));
     socket.on('message', (data) => {
       try {
@@ -119,6 +167,28 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
         const detail = error instanceof SyntaxError ? { status: 400, code: 'INVALID_INPUT' } : errorResponse(error);
         socket.send(JSON.stringify({ type: 'error', version: PROTOCOL_VERSION, ...detail }));
       }
+    });
+  }
+
+  app.get('/ws', { websocket: true }, (socket, request) => {
+    if (!digest) return attach(socket);
+    const reject = () => socket.close(RELAY_CLOSE_CODES.UNAUTHORIZED, 'Unauthorized');
+    const header = request.headers.authorization;
+    if (header !== undefined) {
+      const token = bearer(header);
+      return token && verifyTokenHash(token, digest) ? attach(socket) : reject();
+    }
+    // Browser clients cannot set upgrade headers. No heartbeat, broadcasts or approvals before authentication.
+    const deadline = setTimeout(reject, 3000);
+    socket.once('close', () => clearTimeout(deadline));
+    socket.once('message', (data, binary) => {
+      clearTimeout(deadline);
+      if (binary || socket.readyState !== socket.OPEN) return reject();
+      try {
+        const frame = authFrame.parse(JSON.parse(data.toString('utf8')));
+        if (verifyTokenHash(frame.token, digest)) return attach(socket);
+      } catch { /* Malformed and invalid credentials have the same response. */ }
+      reject();
     });
   });
 

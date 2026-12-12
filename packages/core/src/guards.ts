@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
 import type { PermissionRequest } from '@agentdesk/shared';
 
-const sensitive = /(?:^|[\\/\s"'=])(?:\.ssh|\.aws|\.gnupg|auth\.json|secrets\.enc)(?=$|[\\/\s"':])/i;
+const sensitive = /(?:^|[\\/\s"'=])(?:\.ssh|\.aws|\.gnupg|auth\.json|secrets\.enc|\.env(?:\.[^\\/\s"']*)?|[^\\/\s"']*\.(?:pem|key)|id_rsa|id_ed25519|credentials\.json|\.credentials\.yaml)(?=$|[\\/\s"':])/i;
 const destructive = [
   /\brm(?:\.exe)?\s+(?=[^;&|\n]*?(?:-[a-z]*r|--recursive))(?=[^;&|\n]*?(?:-[a-z]*f|--force))/i,
   /\bgit(?:\.exe)?\s+push\b[^;&|\n]*?\s(?:--force(?:-with-lease)?\b|-[a-z]*f[a-z]*\b)/i,
@@ -31,15 +31,15 @@ function checkTarget(worktree: string, target: string): Target {
   const fold = (value: string) => windows ? value.toLowerCase() : value;
   const root = fold(worktree.replace(/\/+$/, ''));
   const path = fold(portable(target));
-  const external: Target = sensitive.test(path) ? { blocked: true } : { blocked: false };
+  if (sensitive.test(path)) return { blocked: true };
   // Avoid looking up UNC hosts, device paths or drive-relative names on the local machine.
   if (/[\0\r\n]|^\/\/|^[a-z]:(?!\/)/i.test(path)) return { blocked: true };
   const absolute = /^(?:[a-z]:)?\//i.test(path);
   if (absolute && !isWithin(path, root)) {
     if (path.split('/').includes('..')) return { blocked: true };
-    return external;
+    return { blocked: false };
   }
-  if (/^(?:~|\$[\w{]|%[^%]+%)/.test(path)) return external;
+  if (/^(?:~|\$[\w{]|%[^%]+%)/.test(path)) return { blocked: false };
   const relative = absolute ? path.slice(root.length + 1) : path;
   const parts: string[] = [];
   const checkLinks = isAbsolute(worktree) && windows === (process.platform === 'win32');
@@ -78,17 +78,19 @@ export function inspectRequest(
     return { block: 'Destructive command or sensitive host access' };
   }
   const write = action === 'write_file' || action === 'delete_file';
+  const read = action === 'read_file';
   const paths = targetPath ? [targetPath, ...(additionalPaths ?? [])] : additionalPaths ?? [];
-  if (!paths.length && (write || action === 'read_file') && sensitive.test(description)) {
+  if (!paths.length && (write || read) && sensitive.test(description)) {
     return { block: 'Sensitive host access' };
   }
-  let ask = write && !targetPath;
+  let ask = (write || read) && !targetPath;
   const worktree = portable(worktreePath);
   const windows = /^[a-z]:\//i.test(worktree);
   for (const path of paths) {
     const target = checkTarget(worktree, path);
     if (target.blocked) return { block: 'Unsafe path or sensitive host access' };
     const relative = target.relative;
+    if (read && (relative === undefined || portable(path).split('/').includes('..'))) ask = true;
     if (write && (relative === undefined || !writeScope.some((scope) => {
       const prefix = posix.normalize(portable(scope)).replace(/\/+$/, '');
       return isWithin(relative, windows ? prefix.toLowerCase() : prefix);

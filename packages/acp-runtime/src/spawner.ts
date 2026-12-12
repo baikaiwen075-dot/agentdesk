@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'n
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, extname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { UTF8_PROCESS_ENV } from '@agentdesk/shared';
+import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
 import { killWindowsTree } from './windows-tree.js';
 
 const windows = process.platform === 'win32';
@@ -21,7 +21,7 @@ export interface SpawnOptions {
 function environment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // Windows passes only the first alphabetically sorted copy of a case-insensitive key.
   const env: NodeJS.ProcessEnv = {};
-  for (const source of [process.env, overrides ?? {}, UTF8_PROCESS_ENV]) {
+  for (const source of [inheritedEnvironment(process.env), overrides ?? {}, UTF8_PROCESS_ENV]) {
     for (const [key, value] of Object.entries(source)) env[windows ? key.toUpperCase() : key] = value;
   }
   return env;

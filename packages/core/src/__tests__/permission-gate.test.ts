@@ -106,7 +106,45 @@ describe('PermissionGate', () => {
     expect(gate.listPending()).toEqual([]);
   });
 
-  it('rejects a write through a junction or symlink to a directory outside the worktree', async () => {
+  it.each([
+    'auth.json', '.env', '.env.local', 'dir/.env.production', 'nested\\AUTH.JSON', '.ssh/config', '.aws/config',
+    '.gnupg/file', 'secrets.enc', 'TLS cert.PEM', 'src/private.key', 'id_rsa', 'id_ed25519', 'credentials.json',
+    '.credentials.yaml',
+  ])('hard-blocks sensitive reads inside and outside the checkout: %s', async (name) => {
+    const gate = new PermissionGate();
+    for (const targetPath of [name, join(context.worktreePath, name), join(context.worktreePath, '..', name)]) {
+      const input = request({ action: 'read_file', targetPath });
+      expect(await gate.requestPermission(input, permissive)).toMatchObject({ decision: 'deny', decidedBy: 'policy:deny' });
+    }
+    expect(gate.listHistory().every(({ request }) => request.risk === 'high')).toBe(true);
+    expect(gate.listPending()).toEqual([]);
+  });
+
+  it('escalates unbounded and traversing reads even if the role allows medium risk', async () => {
+    const gate = new PermissionGate();
+    const outside = join(context.worktreePath, '..', 'other', 'notes.txt');
+    for (const input of [
+      request({ action: 'read_file', targetPath: outside }),
+      request({ action: 'read_file', targetPath: context.worktreePath + '-other/info' }),
+      request({ action: 'read_file', targetPath: 'docs/../README.md' }),
+      request({ action: 'read_file', targetPath: '~/notes' }),
+      request({ action: 'read_file', targetPath: 'README.md', additionalPaths: [outside] }),
+      request({ action: 'read_file' }),
+    ]) {
+      const result = gate.requestPermission(input, permissive);
+      expect(gate.listPending()).toEqual([{ ...input, risk: 'medium' }]);
+      gate.resolveDecision(decide(input.id, 'deny'));
+      expect((await result).decision).toBe('deny');
+    }
+    const readOnly: PermissionContext = {
+      ...context, writeScope: [], roleProfile: { permissionPolicy: { low: 'allow', medium: 'deny', high: 'deny' } },
+    };
+    expect(await gate.requestPermission(request({ action: 'read_file', targetPath: outside }), readOnly))
+      .toMatchObject({ decision: 'deny', decidedBy: 'policy:deny' });
+    expect(gate.listPending()).toEqual([]);
+  });
+
+  it('rejects reads and writes through a junction or symlink to a directory outside the worktree', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agentdesk-guard-'));
     try {
       const worktreePath = join(dir, 'repo');
@@ -115,8 +153,10 @@ describe('PermissionGate', () => {
       await mkdir(host);
       await symlink(host, join(worktreePath, 'src'), process.platform === 'win32' ? 'junction' : 'dir');
       const gate = new PermissionGate();
-      const result = await gate.requestPermission(request({ targetPath: 'src/new.txt' }), { ...permissive, worktreePath });
-      expect(result.decision).toBe('deny');
+      for (const action of ['read_file', 'write_file'] as const) {
+        const result = await gate.requestPermission(request({ action, targetPath: 'src/new.txt' }), { ...permissive, worktreePath });
+        expect(result.decision).toBe('deny');
+      }
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

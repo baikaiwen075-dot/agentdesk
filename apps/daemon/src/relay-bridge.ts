@@ -77,6 +77,7 @@ export class RelayBridge {
     private readonly config: ReturnType<typeof relayConfig>,
     private readonly app: FastifyInstance,
     private readonly orchestrator: AgentDeskOrchestrator,
+    private readonly localToken?: string,
   ) {}
 
   // The server owns the heartbeat schedule and the SQLite node record.
@@ -160,7 +161,10 @@ export class RelayBridge {
       const { method: verb, path, query, body } = parsed.data;
       const result = await this.app.inject({
         method: verb, url: path + (query ? '?' + query.replace(/^\?/, '') : ''),
-        headers: { host: '127.0.0.1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+        headers: {
+          host: '127.0.0.1', ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(this.localToken && { authorization: 'Bearer ' + this.localToken }),
+        },
         ...(body === undefined ? {} : { payload: JSON.stringify(body) }),
       });
       if (result.rawPayload.length > MAX_RELAY_FRAME_BYTES - 1024) {

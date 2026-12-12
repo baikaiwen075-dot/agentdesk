@@ -4,7 +4,7 @@ import { unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { UTF8_PROCESS_ENV, WorktreeError } from '@agentdesk/shared';
+import { inheritedEnvironment, UTF8_PROCESS_ENV, WorktreeError } from '@agentdesk/shared';
 
 const exec = promisify(execFile);
 
@@ -18,7 +18,7 @@ export async function git(
   try {
     const { stdout } = await exec('git', args, {
       cwd, shell: false, windowsHide: true, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024,
-      env: { ...process.env, ...env, ...UTF8_PROCESS_ENV, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...inheritedEnvironment(process.env), ...env, ...UTF8_PROCESS_ENV, GIT_TERMINAL_PROMPT: '0' },
     });
     return stdout;
   } catch (cause) {

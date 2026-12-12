@@ -110,13 +110,18 @@ export class AgentSessions {
   private async permission(turn: Turn, request: PermissionRequest, signal: AbortSignal, budget = false) {
     const { task, worktree, profile } = turn;
     const policy = { ...profile.permissionPolicy };
-    if (turn.readOnly && request.action !== 'read_file') policy.low = policy.medium = policy.high = 'deny';
+    if (turn.readOnly) {
+      // Planners and reviewers only need low-risk reads inside their isolated scratch directory.
+      policy.medium = policy.high = 'deny';
+      if (request.action !== 'read_file') policy.low = 'deny';
+    }
     if (budget) policy.medium = 'ask';
     const decision = await this.gate.requestPermission(request, {
       roleProfile: { permissionPolicy: policy }, worktreePath: worktree.path, writeScope: task.writeScope, signal,
     });
     let record = this.store.getApproval(request.id);
-    if (!record) record = this.store.createApproval(request);
+    // Immediate policy decisions also need the gate's effective risk in the durable audit log.
+    if (!record) record = this.store.createApproval(this.gate.getRequest(request.id) ?? request);
     if (!record.decision) {
       this.store.decideApproval(decision, 'policy');
       this.emit({ type: 'approval_decision', decision });
@@ -180,7 +185,7 @@ export class AgentSessions {
       throw new ProviderUnavailableError(provider.id, 'Could not start provider ' + provider.id);
     }
 
-    const queue = [turn.prompt];
+    const queue = [config.promptPrefix ? config.promptPrefix + '\n' + turn.prompt : turn.prompt];
     const session = { adapter, id, queue: turn.readOnly ? undefined : queue };
     this.sessions.set(taskId, session);
     let exitCode = 1;

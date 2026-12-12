@@ -1,9 +1,10 @@
 import { once } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentDeskStore } from '@agentdesk/core';
+import { generateAccessToken, hashToken } from '@agentdesk/relay-protocol';
 import { RelayMessageSchema, type PermissionRequest } from '@agentdesk/shared';
 import { contributor, decision, mock, reviewer, subtask } from '../../../../packages/core/src/__tests__/fixtures.js';
 import { git, gitFixture, temporaryDirectory, write } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
@@ -58,6 +59,146 @@ describe('Cloudflare Access relay configuration', () => {
 });
 
 describe('AgentDesk local daemon', () => {
+  it('refuses non-loopback startup without credentials and rejects malformed tokens and hashes', async () => {
+    const dataDir = temporaryDirectory();
+    vi.stubEnv('AGENTDESK_DAEMON_AUTH_TOKEN', undefined);
+    try {
+      for (const host of ['0.0.0.0', '::', '127.0.0.2', 'localhost.example.com']) {
+        await expect(createDaemonServer({ dataDir, host, providers })).rejects.toThrow('AGENTDESK_DAEMON_AUTH_TOKEN');
+      }
+      for (const options of [{ authToken: '' }, { authToken: ' ' }, { authTokenHash: 'wrong' }]) {
+        await expect(createDaemonServer({ dataDir, host: '0.0.0.0', providers, ...options })).rejects.toThrow('authToken');
+      }
+      expect(readdirSync(dataDir)).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('requires a Bearer token for HTTP and authenticates WS before the first heartbeat or decision', async () => {
+    const token = generateAccessToken();
+    const headers = { authorization: 'Bearer ' + token };
+    const app = await createDaemonServer({
+      host: '0.0.0.0', port: 0, dataDir: temporaryDirectory(), providers, authToken: token, heartbeatMs: 30,
+    });
+    const sockets: WebSocket[] = [];
+    try {
+      const address = (await app.start()).replace('0.0.0.0', '127.0.0.1');
+      const url = address + '/api/v1/health';
+      const ws = address.replace('http:', 'ws:') + '/ws';
+      for (const authorization of ['', 'Basic ' + token, 'Bearer wrong']) {
+        expect((await fetch(url, { headers: { authorization } })).status).toBe(401);
+      }
+      expect((await fetch(address + '/api/v1/projects', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{',
+      })).status).toBe(401);
+      expect((await fetch(url, { headers })).status).toBe(200);
+      const connect = (authorization?: string) => {
+        const socket = new WebSocket(ws, { headers: authorization ? { authorization } : {} });
+        sockets.push(socket);
+        return socket;
+      };
+      const unauthorized = async (authorization?: string, frame?: object) => {
+        const socket = connect(authorization);
+        const onMessage = vi.fn();
+        socket.on('message', onMessage);
+        const closed = once(socket, 'close');
+        if (frame) {
+          await once(socket, 'open');
+          socket.send(JSON.stringify(frame));
+        }
+        expect((await closed)[0]).toBe(4001);
+        expect(onMessage).not.toHaveBeenCalled();
+      };
+      await Promise.all([
+        unauthorized(), unauthorized('Bearer wrong'), unauthorized(undefined, { type: 'auth', token: 'bad' }),
+        unauthorized(undefined, { type: 'approval_decision', decision: decision('unknown') }),
+      ]);
+      for (const header of [headers.authorization, undefined]) {
+        const socket = connect(header);
+        const first = once(socket, 'message');
+        if (!header) {
+          await once(socket, 'open');
+          socket.send(JSON.stringify({ type: 'auth', token }));
+        }
+        expect(JSON.parse(String((await first)[0]))).toMatchObject({ type: 'node_heartbeat' });
+      }
+    } finally {
+      for (const socket of sockets) socket.terminate();
+      await app.close();
+    }
+  }, 15_000);
+
+  it('supports hash-only authentication on loopback', async () => {
+    const token = generateAccessToken();
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers, authTokenHash: hashToken(token) });
+    try {
+      const url = '/api/v1/health';
+      expect((await app.inject(url)).statusCode).toBe(401);
+      expect((await app.inject({ url, headers: { authorization: 'Bearer ' + token } })).statusCode).toBe(200);
+    } finally { await app.close(); }
+  });
+
+  it('isolates startup secrets, resolves only the selected MCP and revokes it on all session exits', async () => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const assets = join(root, 'assets');
+    write(join(assets, 'mcps', 'demo.json'), JSON.stringify({
+      id: 'demo', command: 'node', transport: 'stdio', args: [], env: { KEY: '${secret:DEMO}' },
+    }));
+    write(join(assets, 'profiles', 'dev.json'), JSON.stringify({
+      id: 'dev', name: 'Dev', mcpServerIds: ['demo'], skillIds: ['docs'],
+      permissionPolicy: { low: 'allow', medium: 'ask', high: 'deny' },
+    }));
+    write(join(assets, 'skills', 'docs', 'SKILL.md'), '# Docs\n');
+    const provider = { ...mock, configTargets: { ...mock.configTargets, mcpFormat: 'claude-json' as const } };
+    const token = generateAccessToken();
+    vi.stubEnv('AGENTDESK_SECRET_DEMO', 'fixture-value').stubEnv('AGENTDESK_SECRET_OTHER', 'unrelated-value')
+      .stubEnv('AGENTDESK_DAEMON_AUTH_TOKEN', token);
+    try {
+      const app = await createDaemonServer({ dataDir: root, providers: [provider] });
+      try {
+        expect(process.env.AGENTDESK_SECRET_DEMO).toBeUndefined();
+        expect(process.env.AGENTDESK_SECRET_OTHER).toBeUndefined();
+        expect(process.env.AGENTDESK_DAEMON_AUTH_TOKEN).toBeUndefined();
+        const url = '/api/v1/health';
+        expect((await app.inject(url)).statusCode).toBe(401);
+        expect((await app.inject({ url, headers: { authorization: 'Bearer ' + token } })).statusCode).toBe(200);
+        const { id: projectId } = app.store.createProject({ name: 'secret test', repoPath, worktreeRoot });
+        const exclude = resolve(repoPath, git(repoPath, 'rev-parse', '--git-path', 'info/exclude').trimEnd());
+        for (const [prompt, expected] of [
+          ['no changes', 'completed'], ['pause', 'cancelled'], ['broken', 'failed'], ['committed', 'reviewing'],
+        ] as const) {
+          const { id } = await app.orchestrator.dispatchSingleTask({
+            projectId, title: prompt, providerId: provider.id, roleProfileId: 'dev', prompt, writeScope: ['committed.txt'],
+            verifyCommand: [process.execPath, '-e', 'if (require("node:fs").existsSync(".mcp.json")) process.exit(1)'],
+          });
+          const task = () => app.store.requireTask(id);
+          if (expected === 'cancelled') {
+            await vi.waitUntil(() => task().status === 'awaiting_approval', timeout);
+            const path = task().worktreePath!;
+            const config = readFileSync(join(path, '.mcp.json'), 'utf8');
+            expect(config).toContain('fixture-value');
+            expect(config).not.toContain('unrelated-value');
+            write(join(path, 'local.txt'), 'untracked edits');
+            await app.orchestrator.cancelTask(id);
+            expect(readFileSync(join(path, 'local.txt'), 'utf8')).toBe('untracked edits');
+          }
+          await vi.waitFor(() => expect(task().status).toBe(expected), timeout);
+          const path = task().worktreePath!;
+          expect(app.store.listTaskEvents(id).some(({ event }) =>
+            event.kind === 'message' && event.text === 'resolved MCP secret')).toBe(true);
+          for (const name of ['.mcp.json', 'AGENTS.md', '.agents/skills/docs']) expect(existsSync(join(path, name))).toBe(false);
+          expect(readFileSync(exclude, 'utf8')).not.toContain(id);
+          expect(readdirSync(join(root, 'runtime'))).toEqual([]);
+          if (expected === 'reviewing') {
+            expect((await app.orchestrator.getTaskDiff(id)).patch).toContain('+written');
+            await app.orchestrator.mergeTask(id, { strategy: 'squash', cleanup: false });
+            expect(existsSync(join(path, 'committed.txt'))).toBe(true);
+            expect(existsSync(join(path, '.mcp.json'))).toBe(false);
+          }
+        }
+      } finally { await app.close(); }
+    } finally { vi.unstubAllEnvs(); }
+  }, 60_000);
+
   it('validates HTTP input, exposes nodes and probes, manages durable assets and projects, isolates SPA routes', async () => {
     const { root, repoPath, worktreeRoot } = gitFixture();
     const webDistDir = join(root, 'web');

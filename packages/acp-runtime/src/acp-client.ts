@@ -46,7 +46,7 @@ export class AcpClient {
   initialize(): Promise<Fields> {
     return this.request('initialize', {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     });
   }
 
@@ -131,11 +131,8 @@ export class AcpClient {
       const decision = await this.options.onPermissionRequest?.(params);
       if (decision === 'allow' || decision === 'deny') {
         const options = Array.isArray(params.options) ? params.options.map(fields) : [];
-        const prefix = decision === 'allow' ? 'allow' : 'reject';
-        for (const suffix of ['_once', '_always']) {
-          optionId = text(options.find((o) => o.kind === prefix + suffix)?.optionId);
-          if (optionId) break;
-        }
+        const kind = decision === 'allow' ? 'allow_once' : 'reject_once';
+        optionId = text(options.find((o) => o.kind === kind)?.optionId);
       }
     } catch (error) {
       this.options.onDiagnostic?.('Permission handler failed: ' + String(error));

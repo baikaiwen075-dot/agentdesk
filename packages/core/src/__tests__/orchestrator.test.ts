@@ -7,6 +7,7 @@ import { PrivacyPolicyViolationError, ScopeConflictError } from '@agentdesk/shar
 import { git, gitFixture } from '../../../git-worktree/src/__tests__/git-fixture.js';
 import { AgentDeskOrchestrator, AgentDeskStore, detectScopeConflicts, summarizeUsage } from '../index.js';
 import { contributor, decision, mock, reviewer, subtask } from './fixtures.js';
+import { verify } from '../verify.js';
 
 const timeout = { timeout: 25_000, interval: 50 };
 function setup() {
@@ -26,6 +27,15 @@ function setup() {
 }
 
 describe('AgentDeskOrchestrator', () => {
+  it('does not pass daemon secrets to verification commands', async () => {
+    vi.stubEnv('AGENTDESK_SECRET_DEMO', 'inherited').stubEnv('AGENTDESK_DAEMON_AUTH_TOKEN', 'fixture');
+    try {
+      const script = 'process.exit(process.env.AGENTDESK_SECRET_DEMO || process.env.AGENTDESK_DAEMON_AUTH_TOKEN ? 1 : 0)';
+      expect(await verify([process.execPath, '-e', script], process.cwd(), new AbortController().signal))
+        .toEqual({ code: 0, output: '' });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('finds only unordered overlap and considers portable directory boundaries', () => {
     const a = subtask('a', ['src/auth']);
     const b = subtask('b', ['SRC/auth/login.ts']);
@@ -42,6 +52,9 @@ describe('AgentDeskOrchestrator', () => {
     await expect(engine.generatePlanWithPlanner({ ...base, plannerProviderId: contributor.id }))
       .rejects.toBeInstanceOf(PrivacyPolicyViolationError);
     const plan = await engine.generatePlanWithPlanner({ ...base, plannerProviderId: mock.id });
+    expect(store.listApprovals()).toMatchObject([{
+      request: { action: 'read_file', risk: 'medium' }, decision: { decision: 'deny', decidedBy: 'policy:deny' },
+    }]);
     expect(plan.spec).toMatchObject({ projectId, scopeConflicts: [{ path: 'same' }] });
     await expect(engine.dispatchPlan(plan.id)).rejects.toBeInstanceOf(ScopeConflictError);
     const invalid = engine.createPlan({ ...base, subtasks: [subtask('a'), { ...subtask('b'), providerId: contributor.id }] });
@@ -81,6 +94,9 @@ describe('AgentDeskOrchestrator', () => {
     expect(diff.files.map((f) => f.path)).toEqual(['next.txt', 'one.txt']);
     await expect(engine.runCrossReview(one!.id, contributor.id)).rejects.toBeInstanceOf(PrivacyPolicyViolationError);
     expect((await engine.runCrossReview(one!.id, reviewer.id)).reviewSummary).toBe('Reviewed the unified diff');
+    expect(store.listApprovals(one!.id).at(-1)).toMatchObject({
+      request: { action: 'read_file', risk: 'medium' }, decision: { decision: 'deny', decidedBy: 'policy:deny' },
+    });
     for (const task of [one!, two!]) {
       const result = await engine.mergeTask(task.id, { strategy: 'squash', cleanup: true });
       expect(result.task.status).toBe('completed');
@@ -118,16 +134,44 @@ describe('AgentDeskOrchestrator', () => {
     expect(store.listSessions(tasks[2]!.id)[0]?.exitCode).toBe(130);
   }, 50_000);
 
-  it('retains agent commits for review and prevents sharing force-added private config', async () => {
-    const { engine, store, projectId, repoPath, status } = setup();
+  it('dispatches on a repo tracking AGENTS.md and sends the contract only on the first ACP prompt', async () => {
+    const { engine, store, projectId, repoPath, pending, status } = setup();
+    const original = '# Repository instructions\n';
+    writeFileSync(join(repoPath, 'AGENTS.md'), original);
+    git(repoPath, 'add', 'AGENTS.md');
+    git(repoPath, 'commit', '-qm', 'repository rules');
     const task = await engine.dispatchSingleTask({
-      projectId, title: 'commit', providerId: mock.id, prompt: 'committed', writeScope: ['committed.txt'],
+      projectId, title: 'tracked', providerId: mock.id, prompt: 'first', writeScope: ['second.txt'],
     });
-    await status(task.id, 'reviewing');
+    const approval = await pending();
     const path = store.requireTask(task.id).worktreePath!;
+    expect(readFileSync(join(path, 'AGENTS.md'), 'utf8')).toBe(original);
+    expect(git(path, 'status', '--porcelain')).toBe('');
+    expect(store.listTaskEvents(task.id).some(({ event }) =>
+      event.kind === 'message' && event.text.includes('## Task contract\nWrite scope: ["second.txt"]\n\nfirst'))).toBe(true);
+    engine.sendFollowUpPrompt(task.id, 'second');
+    engine.decideApproval(decision(approval!.id), 'desktop');
+    await status(task.id, 'reviewing');
+    expect((await engine.getTaskDiff(task.id)).files.map(({ path }) => path)).toEqual(['first.txt', 'second.txt']);
+    expect(readFileSync(join(path, 'AGENTS.md'), 'utf8')).toBe(original);
+    expect(git(path, 'diff', 'HEAD', '--', 'AGENTS.md')).toBe('');
+    expect(store.requireTask(task.id).prompt).toBe('first');
+  }, 30_000);
+
+  it('retains agent commits for review and prevents sharing force-added private config', async () => {
+    const { engine, store, projectId, repoPath, status, pending } = setup();
+    const task = await engine.dispatchSingleTask({
+      projectId, title: 'commit', providerId: mock.id, prompt: 'committed',
+    });
+    const approval = await pending();
+    const path = store.requireTask(task.id).worktreePath!;
+    writeFileSync(join(path, 'AGENTS.md'), 'edited instructions');
+    engine.decideApproval(decision(approval!.id), 'desktop');
+    await status(task.id, 'reviewing');
     expect(git(path, 'status', '--porcelain')).toBe('');
     expect(store.listSessions(task.id)[0]?.providerSessionId).toBe('mock-provider-session');
     expect((await engine.getTaskDiff(task.id)).patch).toContain('+written');
+    expect(readFileSync(join(path, 'AGENTS.md'), 'utf8')).toBe('edited instructions');
     git(path, 'add', '-f', '--', 'AGENTS.md');
     await expect(engine.runCrossReview(task.id, reviewer.id)).rejects.toThrow(/private/);
     await expect(engine.mergeTask(task.id, { strategy: 'merge' })).rejects.toThrow(/private/);

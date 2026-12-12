@@ -5,6 +5,13 @@ export const DEFAULT_WORKTREE_ROOT_NAME = 'ad-wt';
 export const UTF8_PROCESS_ENV = {
   LANG: 'en_US.UTF-8', LC_ALL: 'C.UTF-8', PYTHONUTF8: '1', FORCE_COLOR: '0', NO_COLOR: '1',
 } as const;
+export const DAEMON_CREDENTIAL = /^AGENTDESK_(?:SECRET_|(?:RELAY_TOKEN|CF_ACCESS_CLIENT_ID|CF_ACCESS_CLIENT_SECRET|DAEMON_AUTH_TOKEN)$)/i;
+
+/** Filter the inherited environment before applying explicit per-invocation overrides. */
+export function inheritedEnvironment(base: Record<string, string | undefined>) {
+  return Object.fromEntries(Object.entries(base).filter(([key]) => !DAEMON_CREDENTIAL.test(key)));
+}
+
 export const PROTOCOL_VERSION = '0.1.0';
 
 export const RISK_LEVELS = ['low', 'medium', 'high'] as const;

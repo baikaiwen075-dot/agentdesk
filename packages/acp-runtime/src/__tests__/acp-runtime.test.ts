@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentEventSchema, type AgentEvent, type PermissionDecision, type ProviderManifest } from '@agentdesk/shared';
 import {
   AcpClient, buildTerminalLaunchSpec, extractUsage, HeadlessJsonAdapter, loadProviderManifests,
@@ -135,6 +135,37 @@ describe('safe executable and terminal resolution', () => {
 });
 
 describe('stdio ACP', () => {
+  it('advertises no filesystem or terminal handlers and isolates daemon credentials from the agent', async () => {
+    for (const key of ['SECRET_DEMO', 'secret_other', 'RELAY_TOKEN', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET', 'DAEMON_AUTH_TOKEN']) {
+      vi.stubEnv('AGENTDESK_' + key, 'fixture');
+    }
+    try {
+      for (const env of [undefined, { AGENTDESK_SECRET_SELECTED: 'explicit' }]) {
+        const client = new AcpClient({ ...manifest.acp, spawnOptions: { env } });
+        try {
+          expect(await client.initialize()).toMatchObject({
+            received: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+            inherited: env ? ['AGENTDESK_SECRET_SELECTED'] : [],
+          });
+        } finally { await client.close(); }
+      }
+    } finally { vi.unstubAllEnvs(); }
+  }, 15_000);
+
+  it.each(['allow', 'deny'] as const)('cancels ordinary %s when only a persistent option exists', async (choice) => {
+    const updates: unknown[] = [];
+    const client = new AcpClient({
+      ...withMode(choice === 'allow' ? '--allow-always' : '--reject-always').acp,
+      onPermissionRequest: async () => choice, onUpdate: (params) => updates.push(params.update),
+    });
+    try {
+      await client.initialize();
+      const remote = await client.newSession({ cwd });
+      await client.prompt({ ...remote, prompt: 'edit' });
+      expect(updates).toContainEqual(expect.objectContaining({ rawOutput: { outcome: { outcome: 'cancelled' } } }));
+    } finally { await client.close(); }
+  });
+
   it('keeps command arguments and file targets when a provider omits the optional tool kind', () => {
     const toolCall = { title: 'Shell', rawInput: { command: 'git', args: ['push', '-f'] } };
     expect(normalizePermissionRequest({ toolCall }, context)).toMatchObject({ action: 'run_command', command: 'git push -f' });

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,8 @@ import {
 import { WorktreeManager } from '@agentdesk/git-worktree';
 import { git, gitFixture, temporaryDirectory, write } from '../../../git-worktree/src/__tests__/git-fixture.js';
 import {
-  assertProviderDataPolicy, compileWorkspaceConfig, loadAssetLibrary, resolveSecretTemplates, SecretStore, serializeCodexToml,
+  assertProviderDataPolicy, compileWorkspaceConfig, loadAssetLibrary, resolveSecretTemplates, revokeWorkspaceConfig,
+  SecretStore, serializeCodexToml,
 } from '../index.js';
 
 const providerIds = ['claude-code', 'codex', 'gemini-cli', 'deepseek-harness', 'muse-code', 'antigravity-cli'];
@@ -130,6 +131,15 @@ describe('secret resolution and storage', () => {
 });
 
 describe('Codex TOML', () => {
+  it('passes a JSON object to codex-acp even without MCP servers and retains the reference TOML', () => {
+    const opts = workspaceFixture();
+    const result = compileWorkspaceConfig({
+      ...opts, provider: manifests[1]!, roleProfile: { ...opts.roleProfile, mcpServerIds: [] },
+    });
+    expect(JSON.parse(result.envOverrides.CODEX_CONFIG!)).toEqual({ mcp_servers: {} });
+    expect(read(join(result.runtimeDir, 'codex', 'config.toml'))).toBe(serializeCodexToml([]));
+  });
+
   it('escapes literal keys, control characters, Windows paths, and nested array/table values', () => {
     const toml = serializeCodexToml([{ ...stdio, id: 'build.x "dev"' }, http], {
       model: 'test', 'x.y': [true, 2, { 'two words': ['tab\tline\n', '\x7f'] }],
@@ -179,7 +189,9 @@ describe('provider configuration', () => {
       case 'codex-toml': {
         expect(result.generatedFiles).toEqual([rulesFile]);
         const path = join(opts.runtimeDir, 'codex', 'config.toml');
-        expect(envOverrides).toEqual({ CODEX_CONFIG: path });
+        expect(JSON.parse(envOverrides.CODEX_CONFIG!)).toEqual({
+          mcp_servers: { github: local, docs: { url: remote.url, http_headers: remote.headers } },
+        });
         const toml = read(path);
         expect(toml).toContain('[mcp_servers.github]\ncommand = "C:\\\\Program Files\\\\nodejs\\\\node.exe"');
         expect(toml).toContain('env = { GITHUB_TOKEN = "' + token + '" }');
@@ -263,8 +275,71 @@ describe('provider configuration', () => {
     expect(() => compileWorkspaceConfig(opts)).toThrow('occupied');
     expect(existsSync(join(opts.worktreePath, 'CLAUDE.md'))).toBe(false);
     write(join(opts.worktreePath, 'CLAUDE.md'), '# Existing rules\n');
-    expect(() => compileWorkspaceConfig(opts)).toThrow('user changes');
+    expect(() => compileWorkspaceConfig(opts)).toThrow('occupied');
     expect(read(join(opts.worktreePath, 'CLAUDE.md'))).toBe('# Existing rules\n');
+  });
+
+  it.each(manifests.slice(0, 3))('uses a prompt prefix for existing and index-only $id rules', (provider) => {
+    const { root, repoPath } = gitFixture();
+    const opts = {
+      ...assetFixture(root), provider, worktreePath: repoPath, runtimeDir: join(root, 'runtime'), resolveSecret,
+      projectRulesMarkdown: 'Project brief.', contractBriefMarkdown: 'Contract brief.',
+    };
+    const rules = provider.configTargets.rulesFile;
+    const path = join(repoPath, rules);
+    const original = '# Project rules\n';
+    write(path, original);
+    for (const mode of ['untracked', 'tracked', 'index-only']) {
+      if (mode === 'tracked') git(repoPath, 'add', '--', rules);
+      if (mode === 'index-only') unlinkSync(path);
+      const result = compileWorkspaceConfig(opts);
+      expect(result.generatedFiles).not.toContain(rules);
+      expect(result.promptPrefix).toContain('Always run tests.');
+      expect(result.promptPrefix).toContain('Project override.');
+      expect(result.promptPrefix).toContain('Project brief.\n\nContract brief.');
+      expect(read(join(opts.runtimeDir, 'agentdesk-instructions.md'))).toBe(result.promptPrefix);
+      revokeWorkspaceConfig(repoPath, opts.runtimeDir);
+      if (mode === 'index-only') expect(existsSync(path)).toBe(false);
+      else expect(read(path)).toBe(original);
+      if (mode !== 'untracked') expect(git(repoPath, 'show', ':' + rules)).toBe(original);
+    }
+  }, 15_000);
+
+  it('revokes only receipt-owned, unchanged files and mounts, including on repeated cleanup', () => {
+    const opts = { ...workspaceFixture(), provider: manifests[0]! };
+    const { worktreePath, runtimeDir } = opts;
+    const result = compileWorkspaceConfig(opts);
+    const rules = join(worktreePath, 'CLAUDE.md');
+    const mcp = join(worktreePath, '.mcp.json');
+    const mount = join(worktreePath, result.mountedSkillDirs[0]!);
+    write(rules, 'edited by user');
+    write(join(worktreePath, 'source.ts'), 'untracked edits');
+    revokeWorkspaceConfig(worktreePath, join(runtimeDir, 'missing'));
+    expect(read(mcp)).toContain(token);
+    expect(revokeWorkspaceConfig(worktreePath, runtimeDir)).toEqual(['CLAUDE.md']);
+    expect(existsSync(mcp)).toBe(false);
+    expect(lstatSync(mount, { throwIfNoEntry: false })).toBeUndefined();
+    expect(read(join(opts.projectDir, 'skills', 'review', 'SKILL.md'))).toContain('Project skill');
+    write(mcp, 'user settings');
+    revokeWorkspaceConfig(worktreePath, runtimeDir);
+    expect(read(mcp)).toBe('user settings');
+    expect(read(rules)).toBe('edited by user');
+    expect(read(join(worktreePath, 'source.ts'))).toBe('untracked edits');
+  });
+
+  it('retains a replaced skill link and edited MCP file without following or deleting them', () => {
+    const opts = { ...workspaceFixture(), provider: manifests[0]! };
+    const result = compileWorkspaceConfig(opts);
+    const mount = join(opts.worktreePath, result.mountedSkillDirs[0]!);
+    const mcp = join(opts.worktreePath, '.mcp.json');
+    const other = join(opts.globalDir, 'skills', 'review');
+    unlinkSync(mount);
+    symlinkSync(other, mount, process.platform === 'win32' ? 'junction' : 'dir');
+    write(mcp, 'changed settings');
+    revokeWorkspaceConfig(opts.worktreePath, opts.runtimeDir);
+    expect(read(mcp)).toBe('changed settings');
+    expect(read(join(mount, 'SKILL.md'))).toContain('Global skill');
+    expect(existsSync(join(opts.worktreePath, 'CLAUDE.md'))).toBe(false);
   });
 
   it('enforces private-project dispatch policy', () => {
@@ -273,13 +348,39 @@ describe('provider configuration', () => {
     expect(() => assertProviderDataPolicy('training_allowed', 'training_allowed')).not.toThrow();
   });
 
+  it('never follows a substituted parent during cleanup, even when the target has the original signature', () => {
+    const { root, repoPath } = gitFixture();
+    const opts = { ...assetFixture(root), provider: manifests[2]!, worktreePath: repoPath, runtimeDir: join(root, 'runtime'), resolveSecret };
+    compileWorkspaceConfig(opts);
+    const original = join(repoPath, '.gemini');
+    const outside = join(root, 'moved');
+    renameSync(original, outside);
+    symlinkSync(outside, original, process.platform === 'win32' ? 'junction' : 'dir');
+    revokeWorkspaceConfig(repoPath, opts.runtimeDir);
+    expect(existsSync(join(outside, 'settings.json'))).toBe(true);
+    expect(existsSync(join(repoPath, 'GEMINI.md'))).toBe(false);
+  });
+
+  it('still protects tracked MCP targets even when repository rules are present', () => {
+    const { root, repoPath } = gitFixture();
+    const opts = { ...assetFixture(root), provider: manifests[0]!, worktreePath: repoPath, runtimeDir: join(root, 'runtime'), resolveSecret };
+    write(join(repoPath, 'CLAUDE.md'), 'repository rules');
+    write(join(repoPath, '.mcp.json'), 'repository settings');
+    git(repoPath, 'add', '--', 'CLAUDE.md', '.mcp.json');
+    unlinkSync(join(repoPath, '.mcp.json'));
+    expect(() => compileWorkspaceConfig(opts)).toThrow('Git already tracks');
+    expect(git(repoPath, 'show', ':.mcp.json')).toBe('repository settings');
+    expect(existsSync(join(repoPath, '.mcp.json'))).toBe(false);
+  });
+
   it('leaves previously generated rules intact if the project starts tracking them', () => {
     const { root, repoPath } = gitFixture();
     const opts = { ...assetFixture(root), provider: manifests[0]!, worktreePath: repoPath, runtimeDir: join(root, 'runtime'), resolveSecret };
     compileWorkspaceConfig(opts);
     git(repoPath, 'add', '--', 'CLAUDE.md');
     const before = read(join(repoPath, 'CLAUDE.md'));
-    expect(() => compileWorkspaceConfig({ ...opts, projectRulesMarkdown: 'changed' })).toThrow('Git already tracks');
+    expect(compileWorkspaceConfig({ ...opts, projectRulesMarkdown: 'changed' }).promptPrefix).toContain('changed');
+    revokeWorkspaceConfig(repoPath, opts.runtimeDir);
     expect(read(join(repoPath, 'CLAUDE.md'))).toBe(before);
     expect(git(repoPath, 'show', ':CLAUDE.md')).toBe(before);
   });
@@ -306,6 +407,12 @@ it('keeps all six real worktrees completely clean throughout provisioning and te
       expect(git(worktree.path, 'check-ignore', '--', path).trimEnd()).toBe(path);
     }
     expect(read(join(worktree.path, '.gitignore'))).toBe('# Project excludes\n');
+    expect(revokeWorkspaceConfig(worktree.path, result.runtimeDir)).toEqual([]);
+    await manager.unregisterPrivateExcludes(worktree.path, result.providerId);
+    for (const path of [...result.generatedFiles, ...result.mountedSkillDirs]) {
+      expect(lstatSync(join(worktree.path, path), { throwIfNoEntry: false })).toBeUndefined();
+    }
+    expect(git(worktree.path, 'status', '--porcelain')).toBe('');
     await manager.removeWorktree(worktree, { markerId: result.providerId, deleteBranch: true });
     expect(read(join(projectDir, 'skills', 'review', 'SKILL.md'))).toContain('Project skill');
   }

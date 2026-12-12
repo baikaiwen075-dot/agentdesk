@@ -120,6 +120,7 @@ describe('AgentDesk mobile relay', () => {
     const openDaemon = async () => {
       const local = await createDaemonServer({
         dataDir: root, port: 0, nodeId: 'local-win', providers: [mock, contributor], heartbeatMs: 100,
+        authTokenHash: hashToken(generateAccessToken()),
         relay: { url: ws + '/', token: daemonToken, reconnectMinMs: 40, reconnectMaxMs: 150 },
       });
       await local.start();

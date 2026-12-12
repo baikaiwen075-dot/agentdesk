@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { z } from 'zod';
-import { compileWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
+import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
 import { WorktreeManager } from '@agentdesk/git-worktree';
 import {
   AgentDeskError, assertDataPolicyCompatible, ProviderUnavailableError, ScopeConflictError, WorktreeError,
@@ -259,13 +259,19 @@ export class AgentDeskOrchestrator {
         provider, worktreePath: worktree.path, runtimeDir, roleProfile: profile, library,
         contractBriefMarkdown: contractBrief(spec, task.writeScope), resolveSecret: this.options.resolveSecret ?? (() => undefined),
       });
-      await this.worktrees.registerPrivateExcludes(worktree.path, [...config.generatedFiles, ...config.mountedSkillDirs], task.id);
-      if (!(await this.worktrees.getDiff(worktree.path)).isClean) {
-        throw new WorktreeError(worktree.path, 'Newly provisioned worktree is not clean');
+      try {
+        await this.worktrees.registerPrivateExcludes(worktree.path, [...config.generatedFiles, ...config.mountedSkillDirs], task.id);
+        if (!(await this.worktrees.getDiff(worktree.path)).isClean) {
+          throw new WorktreeError(worktree.path, 'Newly provisioned worktree is not clean');
+        }
+        config.envOverrides.AGENTDESK_PORT = String(allocatedPort);
+        config.envOverrides.AGENTDESK_TASK_ID = task.id;
+        await this.sessions.run({ task, project, provider, worktree, config, profile, signal, prompt: task.prompt });
+      } finally {
+        const retained = revokeWorkspaceConfig(worktree.path, runtimeDir);
+        if (retained.length) await this.worktrees.registerPrivateExcludes(worktree.path, retained, task.id);
+        else await this.worktrees.unregisterPrivateExcludes(worktree.path, task.id);
       }
-      config.envOverrides.AGENTDESK_PORT = String(allocatedPort);
-      config.envOverrides.AGENTDESK_TASK_ID = task.id;
-      await this.sessions.run({ task, project, provider, worktree, config, profile, signal, prompt: task.prompt });
     });
     signal.throwIfAborted();
     if (task.verifyCommand) {

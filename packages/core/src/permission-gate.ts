@@ -31,7 +31,8 @@ export class PermissionGate {
     const { id } = request;
     if (this.history.has(id)) throw new Error('Duplicate permission request: ' + id);
     const guard = inspectRequest(request, context.worktreePath, context.writeScope);
-    if (guard.ask && request.risk === 'low') request.risk = 'medium';
+    if (guard.block) request.risk = 'high';
+    else if (guard.ask && request.risk === 'low') request.risk = 'medium';
     const policy = context.roleProfile.permissionPolicy[request.risk];
     const record: ApprovalRecord = { request };
     this.history.set(id, record);
@@ -90,6 +91,10 @@ export class PermissionGate {
 
   listPending(): PermissionRequest[] {
     return [...this.pending.keys()].map((id) => structuredClone(this.history.get(id)!.request));
+  }
+
+  getRequest(id: string): PermissionRequest | undefined {
+    return structuredClone(this.history.get(id)?.request);
   }
 
   listHistory(taskId?: string): ApprovalRecord[] {

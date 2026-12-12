@@ -39,7 +39,11 @@ function prompt(id, params) {
     id: 'permission-1', method: 'session/request_permission',
     params: {
       sessionId, toolCall: tool,
-      options: [
+      options: process.argv.includes('--allow-always') ? [
+        { optionId: 'persist', name: 'Always', kind: 'allow_always' },
+      ] : process.argv.includes('--reject-always') ? [
+        { optionId: 'never', name: 'Never', kind: 'reject_always' },
+      ] : [
         { optionId: 'persist', name: 'Always', kind: 'allow_always' },
         { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
         { optionId: 'no', name: 'Deny', kind: 'reject_once' },
@@ -54,10 +58,12 @@ for await (const line of lines) {
   if (jsonrpc !== '2.0') throw new Error('Invalid JSON-RPC');
   if (method === 'initialize') {
     const { fs, terminal } = params.clientCapabilities;
-    if (params.protocolVersion !== 1 || !fs.readTextFile || !fs.writeTextFile || !terminal) {
+    if (params.protocolVersion !== 1 || fs?.readTextFile || fs?.writeTextFile || terminal) {
       throw new Error('Invalid capabilities');
     }
-    reply(id, { protocolVersion: 1, agentCapabilities: {} });
+    const inherited = Object.keys(process.env).filter((key) =>
+      /^AGENTDESK_(?:SECRET_|RELAY_TOKEN|CF_ACCESS_CLIENT_|DAEMON_AUTH_TOKEN)/i.test(key));
+    reply(id, { protocolVersion: 1, agentCapabilities: {}, received: params.clientCapabilities, inherited });
   } else if (method === 'session/new') {
     if (process.cwd() !== params.cwd || !Array.isArray(params.mcpServers)) throw new Error('Invalid new session');
     reply(id, { sessionId });
@@ -69,7 +75,8 @@ for await (const line of lines) {
     pending = undefined;
   } else if (id === 'permission-1' && pending) {
     const { outcome, optionId } = result.outcome;
-    const output = outcome === 'selected' ? optionId : 'cancelled';
+    const output = process.argv.some((arg) => arg.endsWith('-always')) ? result
+      : outcome === 'selected' ? optionId : 'cancelled';
     update('tool_call_update', { toolCallId, rawOutput: output, status: output === 'yes' ? 'completed' : 'failed' });
     if (!process.argv.includes('--final-only')) update('usage_update', { usage });
     reply(pending, { stopReason: 'end_turn', usage: { inputTokens: 23, outputTokens: 7, cachedReadTokens: 4, cacheWriteTokens: 2 } });

@@ -4,7 +4,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from 'nod
 import { createServer } from 'node:net';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { WorktreeError } from '@agentdesk/shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { git as runGit } from '../git.js';
+import { runHooks } from '../hooks.js';
 import { allocateFreePort, resolveWorktreePath, WorktreeManager } from '../index.js';
 import { git, gitFixture, temporaryDirectory, write } from './git-fixture.js';
 
@@ -39,6 +41,22 @@ describe('worktree paths and ports', () => {
 });
 
 describe('real Git worktrees', () => {
+  it('filters inherited credentials for Git and hooks but accepts explicit overrides', async () => {
+    const { repoPath } = gitFixture();
+    const key = 'AGENTDESK_SECRET_DEMO';
+    const args = ['--config-env=agentdesk.test=' + key, 'config', '--get', 'agentdesk.test'];
+    const hook = 'process.exit(process.env.AGENTDESK_SECRET_DEMO === process.argv[1] ? 0 : 1)';
+    vi.stubEnv(key, 'inherited');
+    try {
+      await expect(runGit(repoPath, args)).rejects.toThrow(key);
+      expect((await runGit(repoPath, args, { [key]: 'explicit' })).trim()).toBe('explicit');
+      for (const values of [[], ['explicit']]) {
+        const setup = [{ command: process.execPath, args: ['-e', hook, ...values] }];
+        await runHooks('setup', { setup, cleanup: [] }, repoPath, values.length ? { [key]: values[0] } : undefined);
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('provisions three tasks concurrently, reviews, merges, rolls back conflicts, and cleans up', async () => {
     const { root, repoPath, worktreeRoot } = gitFixture();
     const base = head(repoPath);

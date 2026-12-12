@@ -23,6 +23,7 @@ export interface CompiledWorkspaceConfig {
   generatedFiles: readonly string[];
   mountedSkillDirs: readonly string[];
   envOverrides?: Record<string, string>;
+  promptPrefix?: string;
 }
 
 export interface AgentAdapter {
