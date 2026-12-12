@@ -1,6 +1,6 @@
 import {
   AgentEventSchema, NodeDescriptorSchema, PermissionDecisionSchema, PermissionRequestSchema,
-  PROTOCOL_VERSION, SessionRecordSchema, SubTaskSpecSchema, TaskRecordSchema, type AgentEvent, type NodeDescriptor,
+  PROTOCOL_VERSION, StoredTaskSchema, type AgentEvent, type NodeDescriptor,
   type PermissionDecision, type PermissionRequest,
 } from '@agentdesk/shared';
 import type { Channel, Task } from './api';
@@ -14,16 +14,6 @@ export type Push = { version: typeof PROTOCOL_VERSION } & (
 );
 export type Connection = 'connecting' | 'online' | 'offline';
 
-const taskSchema = TaskRecordSchema.extend({
-  planId: TaskRecordSchema.shape.id.optional(),
-  nodeId: SessionRecordSchema.shape.nodeId,
-  branchName: TaskRecordSchema.shape.id.optional(),
-  worktreePath: TaskRecordSchema.shape.id.optional(),
-  writeScope: SubTaskSpecSchema.shape.writeScope,
-  reviewSummary: TaskRecordSchema.shape.id.optional(),
-}).passthrough();
-
-// RelayMessageSchema does not include the daemon's node_heartbeat and task_updated frames.
 export function parseFrame(raw: string): Push {
   const frame = JSON.parse(raw) as Record<string, unknown> | null;
   if (frame?.version !== PROTOCOL_VERSION) throw new Error('协议版本不兼容');
@@ -33,15 +23,7 @@ export function parseFrame(raw: string): Push {
     case 'event_push': return { version, type: frame.type, event: AgentEventSchema.parse(frame.event) };
     case 'approval_request': return { version, type: frame.type, request: PermissionRequestSchema.parse(frame.request) };
     case 'approval_decision': return { version, type: frame.type, decision: PermissionDecisionSchema.parse(frame.decision) };
-    case 'task_updated': {
-      const task = taskSchema.parse(frame.task);
-      const { budgetLimitUsd, verifyCommand } = task;
-      if (budgetLimitUsd !== undefined && typeof budgetLimitUsd !== 'number'
-        || verifyCommand !== undefined && !(Array.isArray(verifyCommand) && verifyCommand.every(s => typeof s === 'string'))) {
-        throw new Error('无效的任务参数');
-      }
-      return { version, type: frame.type, task: { ...task, budgetLimitUsd, verifyCommand } };
-    }
+    case 'task_updated': return { version, type: frame.type, task: StoredTaskSchema.parse(frame.task) };
     case 'error': throw new Error('WebSocket · ' + (frame.message || frame.code || '请求被拒绝'));
     default: throw new Error('无法识别实时消息');
   }
@@ -69,6 +51,7 @@ export function connectSocket(options: {
     try { ws = new WebSocket(url); }
     catch { retry(); return; }
     socket = ws;
+    let daemonOffline = false;
     ws.onopen = () => {
       if (closed) return;
       if (options.token) ws.send(JSON.stringify({ type: 'auth', version: PROTOCOL_VERSION, token: options.token }));
@@ -80,6 +63,13 @@ export function connectSocket(options: {
         const push = parseFrame(data);
         attempts = 0;
         options.onPush(push);
+        // The relay can remain connected while the daemon restarts. Refresh the
+        // snapshot on recovery to pick up approvals missed during the outage.
+        if (push.type === 'node_heartbeat' && options.token) {
+          const offline = push.node.status === 'offline';
+          if (daemonOffline !== offline) options.onStatus(offline ? 'offline' : 'online');
+          daemonOffline = offline;
+        }
       } catch (error) {
         options.onError(error instanceof Error && error.name === 'Error' ? error.message : '实时消息格式错误');
       }

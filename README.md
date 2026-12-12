@@ -1,17 +1,46 @@
-# AgentDesk
+# AgentDesk V0.1
 
-AgentDesk is a Windows-first, local-first control center for AI coding CLIs. Its daemon gives each task a Git worktree, projects rules and skills into it, and routes agent actions through a permission gate. An Ubuntu 24.04 LTS relay connects mobile clients to the local daemon for approvals and monitoring. The Ubuntu node can also serve as a worker.
+AgentDesk 是一个 Windows 优先的多 CLI 编程控制台。V0.1 覆盖 M0–M5，支持本地任务编排、独立 Git 工作树、权限审批、成本追踪和手机远程操作。只用桌面端时无需云服务器。
 
-**Milestone 0** defines the workspace, shared domain contracts, provider manifests, and CI. The daemon, relay, and web UI are planned in later milestones. [Architecture and roadmap](docs/ARCHITECTURE.md)
+AgentDesk runs coding tasks locally. A single optional outbound WebSocket connects the daemon to a trusted Ubuntu relay. The same web build serves desktop and mobile users. [Architecture](docs/ARCHITECTURE.md) · [Oracle Cloud deployment in Chinese and English](deploy/ubuntu24/README.md)
 
-## Workspace
+## Windows 快速开始
+
+准备 Git、Node.js ≥ 22.19 和仓库指定的 pnpm 12.29.0。单独安装并登录要使用的 CLI 或 ACP 适配器，使对应可执行文件可从 PATH 访问。使用 Node 内置 SQLite。请在仓库根目录打开 PowerShell。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm build
+node .\apps\daemon\dist\cli.js
+```
+
+1. 打开 [本地控制台](http://127.0.0.1:4789)，本地连接的令牌留空。在“资产中心”点击“一键探测”检查提供方可用性。
+2. 注册一个有初始提交的 Git 仓库，填写正确的默认分支。建议使用 `D:\ad-wt` 等短路径作为工作树根目录。
+3. 通过“快速派单”创建任务，或在“计划工作室”拆分子任务、检查写入范围和依赖，再并行派发。
+4. 核对权限请求后批准或拒绝。带变更的任务进入 `reviewing`，在“审阅与合并”检查差异、交叉审查并合并。合并成功进入 `completed`。
+
+默认数据目录为 `%USERPROFILE%\.agentdesk`，包含 `agentdesk.db`、`assets` 和 `runtime`。可用 `--data-dir`、`--port`、`--web-dist` 覆盖路径和端口。保持守护进程绑定回环地址，本地 API 能执行项目命令。`Ctrl+C` 会停止运行中的代理并关闭隧道。
+
+## 架构与数据流
+
+```text
+Desktop browser ── HTTP / WS ──► Windows daemon 127.0.0.1:4789
+                                 ├── SQLite · Permission Gate · Cost Calculator
+                                 ├── Git worktrees · ACP / headless CLI
+                                 └── outbound WSS /ws/daemon ──────────┐
+Mobile PWA ── HTTPS / WSS ──► desk.example.com ──► Caddy ──► Relay 127.0.0.1:4790
+```
 
 | Location | Responsibility |
 | --- | --- |
 | `packages/shared` | Pure ESM types, Zod schemas, policy checks, and typed errors. Both nodes use the same versioned relay messages. |
 | `providers/*.yaml` | Declarative ACP launch commands, headless alternatives, configuration targets, and account defaults. |
-| `packages/*` (planned) | Worktree isolation, config compilation, ACP over stdio, relay protocol, and SQLite-backed orchestration. |
-| `apps/*` (planned) | Windows daemon on port 4789, Ubuntu relay on port 4790, and a desktop/mobile web client. |
+| `packages/git-worktree` · `packages/config-compiler` | Worktrees, shared rules, skills, MCP projection, private Git excludes, diff and merge. |
+| `packages/acp-runtime` · `packages/core` | ACP over stdio, process-tree lifecycle, SQLite, plan dispatch, permission decisions and usage by provider, project and task. |
+| `packages/relay-protocol` | Token hashing, strict frames and correlated HTTP-over-WS requests. |
+| `apps/daemon` · `apps/relay` | Local HTTP/WS control, optional outbound bridge, authenticated remote proxy and static hosting. |
+| `apps/web` | Desktop Mission Control, Plan Studio, Review & Merge, Asset Hub, Telemetry & Nodes. Mobile approvals, monitoring and dispatch. |
+| `deploy/ubuntu24` | Caddy, systemd, installer and OCI networking guide. |
 
 ## Providers
 
@@ -25,7 +54,23 @@ AgentDesk is a Windows-first, local-first control center for AI coding CLIs. Its
 
 Add an ACP provider with a uniquely named manifest in `providers/`. Commands and arguments are separate fields. The headless command receives the prompt as one final argument. MCP stdio servers declare an explicit environment map. Secret values use references such as `${secret:API_KEY}`.
 
+新增提供方时可复制 [Codex 清单](providers/codex.yaml)，替换唯一的 `id`、显示名称、`acp`、`probe`、`configTargets` 和 `defaults`，按实际支持情况设置 `headless` 或 `null`，重启守护进程加载。密钥引用由守护进程读取 `AGENTDESK_SECRET_<名称>`。请勿把实际密钥写入清单或 Git。
+
 Billing and privacy defaults describe the selected account profile. Set the Muse Contributor account override to `training_allowed`. The shared privacy check rejects dispatch from a `private` project if either the provider or the account permits training.
+
+## Oracle Cloud 与手机审批
+
+1. 按[双语部署指南](deploy/ubuntu24/README.md)准备 Ubuntu 24.04 LTS（ARM64/x64）、Cloudflare 子域名、Caddy 和普通用户拥有的 `/opt/agentdesk`。在已安装锁定依赖的副本中运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com`。安装程序只在首次运行时显示凭据。
+2. 使用 Caddy 提供 HTTPS。只为本服务开放 TCP 80/443，保留 Windows 出站 WSS。把安装程序打印的 `AGENTDESK_RELAY_URL=wss://desk.example.com` 和 `AGENTDESK_RELAY_TOKEN` 保存到当前用户专用的配置文件，在 Windows 仓库根目录执行下方命令。
+
+```powershell
+node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
+```
+
+3. 在 `https://desk.example.com/relay/health` 确认 `daemonConnected` 为 `true`。用手机打开初次生成的 `https://desk.example.com/#token=<手机令牌>` 并添加到主屏幕。打开“审批”检查请求、目标文件和差异，再批准或拒绝。也可通过“任务”和“派单”查看进度或发起新任务。
+4. 中继对 `/api/v1/*` 逐次校验 Bearer 令牌。`/ws` 验证手机身份后同步节点、任务、事件和审批。`POST /relay/pair` 可选的一次性配对只在本次服务运行期间有效。断线后守护进程自动重连，离线时请求返回 503。
+
+**安全范围**　手机令牌具备完整 API 权限，浏览器会在本机保存它。只在可信设备上使用。中继和 TLS 终止方能接触明文请求，包含代码差异和任务信息。中继保存令牌哈希。需要撤销、轮换或排查超时时，见[运维与配对](deploy/ubuntu24/README.md#5-运维与配对)。
 
 ## Development
 
@@ -38,8 +83,8 @@ pnpm test
 pnpm build
 ```
 
-`pnpm test:watch` reruns the schema and manifest tests as files change. CI runs the same checks on Windows and Ubuntu with Node.js 22 and 24.
+`pnpm test:watch` runs Vitest in watch mode. Tests include temporary Git repositories, the mock ACP process, SQLite, local API, web state and a live relay tunnel. CI targets Windows and Ubuntu with Node.js 22 and 24.
 
-## 中文简介
+## License
 
-AgentDesk 是一个以 Windows 本地守护进程为核心的多智能体编程控制台。每个任务在独立的 Git 工作树中运行，Ubuntu 24.04 节点可中继手机端审批请求，也可承担执行任务。M0 提供共享类型、Zod 校验、五个 ACP 提供方清单和跨平台 CI。开发命令见上文。
+AgentDesk is released under the [MIT License](LICENSE). Provider CLIs and services have their own terms.

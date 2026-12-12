@@ -15,6 +15,7 @@ import {
   type ProviderManifest,
 } from '@agentdesk/shared';
 import { errorResponse, registerApi } from './api.js';
+import { RelayBridge, relayConfig, relayFromEnv, type RelayBridgeOptions } from './relay-bridge.js';
 
 export interface DaemonOptions extends Omit<OrchestratorOptions, 'providers' | 'store' | 'library'> {
   host?: string;
@@ -28,6 +29,7 @@ export interface DaemonOptions extends Omit<OrchestratorOptions, 'providers' | '
   webDistDir?: string;
   heartbeatMs?: number;
   allowedOrigins?: readonly string[];
+  relay?: RelayBridgeOptions;
 }
 
 const approval = z.object({
@@ -37,6 +39,8 @@ const approval = z.object({
 const reserved = (url: string) => /^\/(?:api|ws)(?:[/?]|$)/i.test(url);
 
 export async function createDaemonServer(options: DaemonOptions = {}) {
+  const { relay = relayFromEnv(), ...localOptions } = options;
+  const tunnel = relay && relayConfig(relay);
   const host = options.host ?? '127.0.0.1';
   const port = z.number().int().min(0).max(65535).parse(options.port ?? DEFAULT_DAEMON_PORT);
   const nodeId = z.enum(['local-win', 'oci-phoenix']).parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
@@ -47,11 +51,12 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     ?? fileURLToPath(new URL('../../../providers/', import.meta.url)));
   const store = options.store ?? new AgentDeskStore(options.dbPath ?? join(dataDir, 'agentdesk.db'));
   const orchestrator = new AgentDeskOrchestrator({
-    ...options, store, providers, nodeId, runtimeDir: options.runtimeDir ?? join(dataDir, 'runtime'),
+    ...localOptions, store, providers, nodeId, runtimeDir: options.runtimeDir ?? join(dataDir, 'runtime'),
     library: () => loadAssetLibrary({ globalDir: assetsDir }),
   });
 
   const app = Fastify();
+  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator);
   app.setErrorHandler((error, _request, reply) => {
     const { status, ...body } = errorResponse(error);
     return reply.code(status).send(body);
@@ -82,6 +87,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
       capabilities: ['git-worktree', 'acp', 'headless'], status, lastHeartbeatAt: new Date().toISOString(),
     }));
     broadcast({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node });
+    if (status === 'online') bridge?.heartbeat(node);
   }
 
   const unsubscribe = orchestrator.subscribe(broadcast);
@@ -94,6 +100,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   // Stop pending agents before Fastify waits for in-flight planner and review requests.
   app.addHook('preClose', async () => {
     clearInterval(timer);
+    bridge?.close();
     unsubscribe();
     await orchestrator.close();
   });

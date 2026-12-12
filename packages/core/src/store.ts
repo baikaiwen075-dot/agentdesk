@@ -5,8 +5,8 @@ import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqli
 import { z } from 'zod';
 import {
   AgentDeskError, AgentEventSchema, ApprovalRecordSchema, NodeDescriptorSchema, PermissionDecisionSchema,
-  PermissionRequestSchema, PlanSpecSchema, ProjectSchema, SessionRecordSchema, SubTaskSpecSchema,
-  TaskRecordSchema, UsageRecordSchema, type AgentEvent, type NodeDescriptor, type PermissionDecision,
+  PermissionRequestSchema, PlanSpecSchema, ProjectSchema, SessionRecordSchema,
+  StoredTaskSchema as taskSchema, UsageRecordSchema, type AgentEvent, type NodeDescriptor, type PermissionDecision,
   type PermissionRequest, type PlanSpec, type Project,
 } from '@agentdesk/shared';
 
@@ -69,8 +69,7 @@ const schema = `
 
 const timestamp = z.string().datetime({ offset: true });
 const text = z.string().regex(/\S/);
-export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
-  .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
+export { VerifyCommandSchema } from '@agentdesk/shared';
 export const NewProjectSchema = ProjectSchema.extend({
   id: text.optional(), createdAt: timestamp.optional(), defaultBranch: text.default('main'),
   dataPolicy: ProjectSchema.shape.dataPolicy.default('private'),
@@ -79,12 +78,6 @@ const planSchema = z.object({
   id: text, projectId: text, objective: text, plannerProviderId: text.optional(), spec: PlanSpecSchema,
   status: z.enum(['draft', 'running', 'reviewing', 'completed', 'failed', 'cancelled']),
   createdAt: timestamp, updatedAt: timestamp,
-});
-const taskSchema = TaskRecordSchema.extend({
-  planId: text.optional(), nodeId: SessionRecordSchema.shape.nodeId,
-  branchName: text.optional(), worktreePath: text.optional(), writeScope: SubTaskSpecSchema.shape.writeScope,
-  verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().nonnegative().finite().optional(),
-  reviewSummary: z.string().optional(),
 });
 const sessionSchema = SessionRecordSchema.extend({ exitCode: z.number().int().optional() });
 const viaSchema = z.enum(['desktop', 'mobile', 'api', 'policy']);

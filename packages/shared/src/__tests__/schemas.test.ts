@@ -250,6 +250,10 @@ const relay = {
   rpc_request: { version, type: 'rpc_request', requestId: 'rpc-1', method: 'task.list', params: { limit: 10 } },
   rpc_response: { version, type: 'rpc_response', requestId: 'rpc-1', response: { result: [true, null, 'ok'] } },
   event_push: { version, type: 'event_push', event: events.usage },
+  task_updated: { version, type: 'task_updated', task: {
+    id: 't', projectId: 'p', title: 'Task', prompt: 'Work', status: 'running', nodeId: 'local-win',
+    writeScope: [], createdAt: now, updatedAt: now,
+  } },
   approval_request: { version, type: 'approval_request', request },
   approval_decision: { version, type: 'approval_decision', decision },
 } satisfies Record<RelayMessage['type'], RelayMessage>;

@@ -203,6 +203,7 @@ describe('relay readiness', () => {
       readyState = 1;
       onopen?: () => void;
       onclose?: () => void;
+      onmessage?: (event: { data: string }) => void;
       send = vi.fn();
       close = () => this.onclose?.();
       constructor(readonly url: URL) { sockets.push(this); }
@@ -215,6 +216,10 @@ describe('relay readiness', () => {
     first.onopen?.();
     expect(first.url.href).toBe('wss://example.test/ws');
     expect(JSON.parse(first.send.mock.calls[0]![0])).toEqual({ type: 'auth', version, token: 'test' });
+    for (const status of ['offline', 'online', 'online']) {
+      first.onmessage?.({ data: JSON.stringify({ type: 'node_heartbeat', version, node: { ...node, status } }) });
+    }
+    expect(handlers.onStatus.mock.calls).toEqual([['online'], ['offline'], ['online']]);
     client.decide(decision, 'mobile');
     expect(JSON.parse(first.send.mock.calls[1]![0])).toEqual({ type: 'approval_decision', version, decision, decidedVia: 'mobile' });
     first.close();

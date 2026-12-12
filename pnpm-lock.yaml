@@ -203,6 +203,9 @@ importers:
       '@agentdesk/git-worktree':
         specifier: workspace:*
         version: link:../../packages/git-worktree
+      '@agentdesk/relay-protocol':
+        specifier: workspace:*
+        version: link:../../packages/relay-protocol
       '@agentdesk/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -231,6 +234,46 @@ importers:
       '@types/ws':
         specifier: ^8.18.0
         version: 8.18.2
+
+  apps/relay:
+    dependencies:
+      '@agentdesk/relay-protocol':
+        specifier: workspace:*
+        version: link:../../packages/relay-protocol
+      '@agentdesk/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      '@fastify/cors':
+        specifier: ^11.0.0
+        version: 11.4.3
+      '@fastify/static':
+        specifier: ^8.1.0
+        version: 8.3.0
+      '@fastify/websocket':
+        specifier: ^11.1.0
+        version: 11.3.8
+      fastify:
+        specifier: ^5.3.0
+        version: 5.12.8
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
+    devDependencies:
+      '@agentdesk/acp-runtime':
+        specifier: workspace:*
+        version: link:../../packages/acp-runtime
+      '@agentdesk/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@agentdesk/daemon':
+        specifier: workspace:*
+        version: link:../daemon
+      '@types/ws':
+        specifier: ^8.18.0
+        version: 8.18.2
+      ws:
+        specifier: ^8.18.0
+        version: 8.23.2
 
   apps/web:
     dependencies:
@@ -311,6 +354,15 @@ importers:
       '@agentdesk/shared':
         specifier: workspace:*
         version: link:../shared
+
+  packages/relay-protocol:
+    dependencies:
+      '@agentdesk/shared':
+        specifier: workspace:*
+        version: link:../shared
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
 
   packages/shared:
     dependencies:

@@ -104,6 +104,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 const jsonValue: z.ZodType<JsonValue> = z.lazy(() => z.union([
   z.null(), z.boolean(), z.number().finite(), z.string(), z.array(jsonValue), z.record(jsonValue),
 ]));
+export { jsonValue as JsonValueSchema };
 
 export const AgentEventKindSchema = z.enum([
   'status', 'message', 'tool_call', 'tool_result', 'usage', 'permission_request', 'diagnostic',
@@ -267,6 +268,15 @@ export const TaskRecordSchema = z.object({
 export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 
 const nodeId = z.enum(['local-win', 'oci-phoenix']);
+export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
+  .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
+export const StoredTaskSchema = TaskRecordSchema.extend({
+  planId: text.optional(), nodeId,
+  branchName: text.optional(), worktreePath: text.optional(), writeScope: SubTaskSpecSchema.shape.writeScope,
+  verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().nonnegative().finite().optional(),
+  reviewSummary: z.string().optional(),
+});
+
 export const SessionRecordSchema = z.object({
   id: text,
   taskId: text,
@@ -318,9 +328,14 @@ const rpcResponse = z.union([
   z.object({ result: jsonValue }).strict(),
   z.object({ error: z.object({ code: z.number().int(), message: text }).strict() }).strict(),
 ]);
+// A PWA authenticates with a token. A daemon or worker also identifies its node.
+export const RelayAuthSchema = z.object({ type: z.literal('auth'), version, token: text, nodeId: nodeId.optional() }).strict();
+export const RelayDecisionSchema = z.object({
+  type: z.literal('approval_decision'), version, decision: PermissionDecisionSchema,
+  decidedVia: z.enum(['desktop', 'mobile', 'api']).optional(),
+}).strict();
 export const RelayMessageSchema = z.discriminatedUnion('type', [
-  // A PWA authenticates with a token. A daemon or worker also identifies its node.
-  z.object({ type: z.literal('auth'), version, token: text, nodeId: nodeId.optional() }).strict(),
+  RelayAuthSchema,
   z.object({ type: z.literal('heartbeat'), version, node: NodeDescriptorSchema }).strict(),
   z.object({
     type: z.literal('rpc_request'), version, requestId: text, method: text,
@@ -328,7 +343,8 @@ export const RelayMessageSchema = z.discriminatedUnion('type', [
   }).strict(),
   z.object({ type: z.literal('rpc_response'), version, requestId: text, response: rpcResponse }).strict(),
   z.object({ type: z.literal('event_push'), version, event: AgentEventSchema }).strict(),
+  z.object({ type: z.literal('task_updated'), version, task: StoredTaskSchema }).strict(),
   z.object({ type: z.literal('approval_request'), version, request: PermissionRequestSchema }).strict(),
-  z.object({ type: z.literal('approval_decision'), version, decision: PermissionDecisionSchema }).strict(),
+  RelayDecisionSchema,
 ]);
 export type RelayMessage = z.infer<typeof RelayMessageSchema>;

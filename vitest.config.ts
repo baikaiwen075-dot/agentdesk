@@ -9,7 +9,9 @@ export default defineConfig({
       '@agentdesk/config-compiler': fileURLToPath(new URL('./packages/config-compiler/src/index.ts', import.meta.url)),
       '@agentdesk/acp-runtime': fileURLToPath(new URL('./packages/acp-runtime/src/index.ts', import.meta.url)),
       '@agentdesk/core': fileURLToPath(new URL('./packages/core/src/index.ts', import.meta.url)),
+      '@agentdesk/relay-protocol': fileURLToPath(new URL('./packages/relay-protocol/src/index.ts', import.meta.url)),
       '@agentdesk/daemon': fileURLToPath(new URL('./apps/daemon/src/index.ts', import.meta.url)),
+      '@agentdesk/relay': fileURLToPath(new URL('./apps/relay/src/index.ts', import.meta.url)),
     },
   },
   test: {

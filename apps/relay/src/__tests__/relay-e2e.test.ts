@@ -1,0 +1,220 @@
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocket } from 'ws';
+import { describe, expect, it, vi } from 'vitest';
+import { createDaemonServer } from '@agentdesk/daemon';
+import { PROTOCOL_VERSION as version, UTF8_PROCESS_ENV } from '@agentdesk/shared';
+import {
+  decodeRelayMessage, generateAccessToken, generatePairingCode, hashToken, RELAY_CLOSE_CODES,
+} from '@agentdesk/relay-protocol';
+import { contributor, decision, mock } from '../../../../packages/core/src/__tests__/fixtures.js';
+import { gitFixture } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
+import { parseFrame, type Push } from '../../../web/src/lib/ws.js';
+import { createRelayServer } from '../index.js';
+
+const wait = { timeout: 20_000, interval: 40 };
+const web = fileURLToPath(new URL('../../../web/', import.meta.url));
+const webDistDir = join(web, 'dist');
+const auth = (token: string) => ({ authorization: 'Bearer ' + token });
+const frame = (token: string, nodeId?: string) => JSON.stringify({ type: 'auth', version, token, nodeId });
+
+async function rejected(url: string, first?: string) {
+  const socket = new WebSocket(url);
+  const closed = once(socket, 'close');
+  if (first) {
+    await once(socket, 'open');
+    socket.send(first);
+  }
+  expect((await closed)[0]).toBe(RELAY_CLOSE_CODES.UNAUTHORIZED);
+}
+
+describe('AgentDesk mobile relay', () => {
+  it('authenticates, pairs once and runs an approved Git task over real HTTP and WebSocket connections', async () => {
+    // CI runs tests before the workspace build. Exercise the actual Vite bundle on a clean checkout too.
+    if (!existsSync(join(webDistDir, 'index.html'))) {
+      execFileSync(process.execPath, [join(web, 'node_modules/vite/bin/vite.js'), 'build'], {
+        cwd: web, shell: false, windowsHide: true, env: { ...process.env, ...UTF8_PROCESS_ENV },
+      });
+    }
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const daemonToken = generateAccessToken();
+    const clientToken = generateAccessToken();
+    const pairingCode = generatePairingCode();
+    const relay = await createRelayServer({
+      port: 0, daemonTokenHash: hashToken(daemonToken), clientTokenHashes: [hashToken(clientToken)], pairingCode, webDistDir,
+    });
+    const address = await relay.start();
+    const ws = address.replace('http:', 'ws:');
+    const openDaemon = async () => {
+      const local = await createDaemonServer({
+        dataDir: root, port: 0, nodeId: 'local-win', providers: [mock, contributor], heartbeatMs: 100,
+        relay: { url: ws + '/', token: daemonToken, reconnectMinMs: 40, reconnectMaxMs: 150 },
+      });
+      await local.start();
+      return local;
+    };
+    const health = async () => (await fetch(address + '/relay/health')).json() as Promise<{
+      daemonConnected: boolean; nodes: { status: string }[];
+    }>;
+    let daemon: Awaited<ReturnType<typeof openDaemon>> | undefined;
+    const sockets: WebSocket[] = [];
+    try {
+      expect(await health()).toEqual({ ok: true, version, daemonConnected: false, nodes: [] });
+      const index = readFileSync(join(webDistDir, 'index.html'), 'utf8');
+      expect(index).toContain('AgentDesk');
+      for (const path of ['/', '/tasks/preview']) expect(await (await fetch(address + path)).text()).toBe(index);
+      expect(await (await fetch(address + '/manifest.webmanifest')).json()).toMatchObject({ short_name: 'AgentDesk' });
+      for (const path of ['/api/missing', '/ws/missing', '/relay/missing']) {
+        expect((await fetch(address + path)).status).toBe(404);
+      }
+      for (const headers of [{}, auth('bad'), auth(daemonToken)]) {
+        expect((await fetch(address + '/api/v1/projects', { headers })).status).toBe(401);
+      }
+      expect((await fetch(address + '/api/v1/tasks', {
+        method: 'POST', body: '{', headers: { 'content-type': 'application/json' },
+      })).status).toBe(401);
+      await Promise.all([
+        rejected(ws + '/ws', frame(daemonToken)), rejected(ws + '/ws', '{'),
+        rejected(ws + '/ws/daemon', frame(clientToken, 'local-win')), rejected(ws + '/ws/daemon', frame(daemonToken)),
+      ]);
+
+      const pair = (code: string) => fetch(address + '/relay/pair', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pairingCode: code, label: '手机' }),
+      });
+      expect((await pair('wrong')).status).toBe(401);
+      const response = await pair(pairingCode);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      const { token } = await response.json() as { token: string };
+      expect(token).toMatch(/^[\w-]{43}$/);
+      expect((await pair(pairingCode)).status).toBe(401);
+      const api = (path: string, method = 'GET', data?: object) => fetch(address + '/api/v1' + path, {
+        method, headers: { ...auth(token), ...(data && { 'content-type': 'application/json' }) }, body: JSON.stringify(data),
+      });
+      expect((await api('/health')).status).toBe(503);
+      daemon = await openDaemon();
+      await vi.waitUntil(async () => (await health()).nodes[0]?.status === 'online', wait);
+      expect(await health()).toMatchObject({ daemonConnected: true, nodes: [{ id: 'local-win' }] });
+      expect(await (await api('/health')).json()).toEqual({ ok: true, version, nodeId: 'local-win' });
+      const mobile = new WebSocket(ws + '/ws');
+      const second = new WebSocket(ws + '/ws', { headers: auth(clientToken) });
+      sockets.push(mobile, second);
+      const messages: Push[] = [];
+      const mirror: Push[] = [];
+      const errors: string[] = [];
+      mobile.on('message', data => {
+        try { messages.push(parseFrame(data.toString('utf8'))); }
+        catch (e) { errors.push(String(e)); }
+      });
+      second.on('message', data => mirror.push(parseFrame(data.toString('utf8'))));
+      await once(mobile, 'open');
+      mobile.send(frame(token));
+      await vi.waitUntil(() => messages.length && mirror.length, wait);
+      expect(messages[0]).toMatchObject({ type: 'node_heartbeat', node: { status: 'online' } });
+      expect(mirror[0]).toMatchObject({ type: 'node_heartbeat', node: { status: 'online' } });
+      expect((await api('/projects', 'POST', { extra: true })).status).toBe(400);
+      expect((await api('/projects', 'POST', { id: 'p', name: '手机项目', repoPath, worktreeRoot })).status).toBe(201);
+      const task = { projectId: 'p', title: 'Remote', prompt: 'mobile', providerId: mock.id };
+      expect((await api('/tasks', 'POST', { ...task, providerId: contributor.id })).status).toBe(403);
+      const created = await api('/tasks', 'POST', task);
+      expect(created.status).toBe(202);
+      const { id } = await created.json() as { id: string };
+      const approval = await vi.waitUntil(() => messages.find(m => m.type === 'approval_request'), wait);
+      expect(approval.request.taskId).toBe(id);
+      expect(await (await api('/approvals?taskId=' + id)).json()).toMatchObject({ pending: [approval.request] });
+      const allow = JSON.stringify({ type: 'approval_decision', version, decision: decision(approval.request.id), decidedVia: 'mobile' });
+      mobile.send(allow);
+      await vi.waitUntil(() => messages.some(m => m.type === 'task_updated' && m.task.status === 'reviewing'), wait);
+      expect(daemon.store.getApproval(approval.request.id)?.decidedVia).toBe('mobile');
+      expect(mirror.map(m => m.type)).toEqual(expect.arrayContaining(['event_push', 'approval_request', 'approval_decision']));
+      const path = '/tasks/' + id;
+      expect(await (await api(path + '/events?afterSeq=0&limit=1')).json()).toHaveLength(1);
+      expect(await (await api(path + '/diff')).json()).toMatchObject({ patch: expect.stringContaining('+written') });
+      expect(await (await api(path + '/merge', 'POST', { strategy: 'squash', cleanup: true })).json())
+        .toMatchObject({ task: { status: 'completed' } });
+      expect(readFileSync(join(repoPath, 'mobile.txt'), 'utf8')).toBe('written\n');
+      expect(errors).toEqual([]);
+
+      // Drop only the transport. The running daemon must reconnect without a restart.
+      for (const socket of relay.websocketServer.clients) socket.terminate();
+      await vi.waitUntil(() => mobile.readyState === WebSocket.CLOSED, wait);
+      await vi.waitUntil(async () => (await api('/health')).ok, wait);
+      expect((await api('/tasks/missing')).status).toBe(404);
+      await daemon.close();
+      daemon = undefined;
+      await vi.waitUntil(async () => !(await health()).daemonConnected, wait);
+      const offline = await api('/health');
+      expect(offline.status).toBe(503);
+      expect(await offline.json()).toEqual({ code: 'DAEMON_OFFLINE', message: 'Local daemon is not connected' });
+      expect((await health()).nodes[0]?.status).toBe('offline');
+      const waiting = new WebSocket(ws + '/ws');
+      sockets.push(waiting);
+      const frames: unknown[] = [];
+      waiting.on('message', data => frames.push(JSON.parse(data.toString())));
+      await once(waiting, 'open');
+      waiting.send(frame(token));
+      waiting.send(allow);
+      await vi.waitUntil(() => frames.length >= 2, wait);
+      expect(frames[1]).toMatchObject({ type: 'error', code: 'DAEMON_OFFLINE' });
+      daemon = await openDaemon();
+      await vi.waitUntil(async () => (await health()).daemonConnected, wait);
+      expect(await (await api(path)).json()).toMatchObject({ id, status: 'completed' });
+      expect((await api('/assets/rules/r', 'PUT', { name: '规则', content: 'Test' })).status).toBe(200);
+      const deleted = await api('/assets/rules/r', 'DELETE');
+      expect(deleted.status).toBe(204);
+      expect(await deleted.text()).toBe('');
+    } finally {
+      for (const socket of sockets) socket.terminate();
+      await daemon?.close();
+      await relay.close();
+    }
+  }, 60_000);
+
+  it('enforces the five-second first-frame deadline and isolates client traffic', async () => {
+    const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'] });
+    const ws = (await relay.start()).replace('http:', 'ws:');
+    try {
+      await Promise.all([rejected(ws + '/ws'), rejected(ws + '/ws/daemon')]);
+      const client = new WebSocket(ws + '/ws');
+      await once(client, 'open');
+      client.send(frame('mobile'));
+      client.send(JSON.stringify({ type: 'rpc_request', version, method: 'http_proxy', requestId: 'r' }));
+      expect((await once(client, 'close'))[0]).toBe(RELAY_CLOSE_CODES.INVALID_FRAME);
+    } finally { await relay.close(); }
+  }, 12_000);
+
+  it('times out abandoned RPCs, rejects malformed results and drains pending work on replacement', async () => {
+    const relay = await createRelayServer({ port: 0, daemonToken: 'daemon', clientTokens: ['mobile'], rpcTimeoutMs: 400 });
+    const address = await relay.start();
+    const url = address.replace('http:', 'ws:') + '/ws/daemon';
+    const call = () => fetch(address + '/api/v1/health', { headers: auth('mobile') });
+    const daemon = new WebSocket(url);
+    try {
+      await once(daemon, 'open');
+      daemon.send(frame('daemon', 'local-win'));
+      await vi.waitUntil(async () => (await relay.inject('/relay/health')).json().daemonConnected, wait);
+      expect((await call()).status).toBe(504);
+      const message = once(daemon, 'message');
+      const invalid = call();
+      const rpc = decodeRelayMessage(String((await message)[0]));
+      if (rpc.type !== 'rpc_request') throw new Error('Missing RPC');
+      expect(rpc.params).toEqual({ method: 'GET', path: '/api/v1/health' });
+      daemon.send(JSON.stringify({ type: 'rpc_response', version, requestId: rpc.requestId, response: { result: {} } }));
+      expect((await invalid).status).toBe(502);
+      const pending = call();
+      await once(daemon, 'message');
+      const replacement = new WebSocket(url);
+      await once(replacement, 'open');
+      replacement.send(frame('daemon', 'local-win'));
+      expect((await once(daemon, 'close'))[0]).toBe(RELAY_CLOSE_CODES.DAEMON_REPLACED);
+      expect((await pending).status).toBe(503);
+      expect((await relay.inject('/relay/health')).json().daemonConnected).toBe(true);
+      replacement.terminate();
+    } finally {
+      daemon.terminate();
+      await relay.close();
+    }
+  }, 10_000);
+});

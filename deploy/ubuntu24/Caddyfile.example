@@ -1,0 +1,10 @@
+# Replace the hostname. DNS-only (grey cloud) uses Caddy automatic HTTPS
+# with public ACME issuance (Let's Encrypt). Allow inbound TCP 80 and 443.
+desk.example.com {
+	# Cloudflare Proxied (orange cloud) with Full (strict):
+	# install the matching Origin CA certificate and key, then uncomment.
+	# tls /etc/caddy/desk.pem /etc/caddy/desk.key
+
+	# Preserve paths, Authorization and the WebSocket upgrades on both WS routes.
+	reverse_proxy 127.0.0.1:4790
+}
