@@ -5,6 +5,7 @@ export type AgentDeskErrorCode =
   | 'SCOPE_CONFLICT'
   | 'PERMISSION_DENIED'
   | 'PROVIDER_UNAVAILABLE'
+  | 'SECRET_NOT_FOUND'
   | 'WORKTREE_ERROR';
 
 export class AgentDeskError<Code extends AgentDeskErrorCode = AgentDeskErrorCode> extends Error {
@@ -49,7 +50,10 @@ export class ProviderUnavailableError extends AgentDeskError<'PROVIDER_UNAVAILAB
 }
 
 export class WorktreeError extends AgentDeskError<'WORKTREE_ERROR'> {
-  constructor(readonly path: string, message: string, options?: ErrorOptions) {
+  readonly conflictingFiles: readonly string[];
+
+  constructor(readonly path: string, message: string, options?: ErrorOptions & { conflictingFiles?: string[] }) {
     super('WORKTREE_ERROR', message, options);
+    this.conflictingFiles = options?.conflictingFiles ?? [];
   }
 }

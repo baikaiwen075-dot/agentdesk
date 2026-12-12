@@ -2,6 +2,9 @@ export const DEFAULT_DAEMON_PORT = 4789;
 export const DEFAULT_RELAY_PORT = 4790;
 /** The worktree manager resolves this directory name against the host drive or base path. */
 export const DEFAULT_WORKTREE_ROOT_NAME = 'ad-wt';
+export const UTF8_PROCESS_ENV = {
+  LANG: 'en_US.UTF-8', LC_ALL: 'C.UTF-8', PYTHONUTF8: '1', FORCE_COLOR: '0', NO_COLOR: '1',
+} as const;
 export const PROTOCOL_VERSION = '0.1.0';
 
 export const RISK_LEVELS = ['low', 'medium', 'high'] as const;
