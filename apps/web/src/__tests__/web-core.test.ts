@@ -188,6 +188,32 @@ describe('review and project workflows', () => {
       providerId: 'codex', autoReviewProviderId: 'other',
     });
   });
+
+  it('handles task_deleted frames cleanly and shows delete button only on non-active tasks', async () => {
+    const frame = push({ type: 'task_deleted', version, taskId: task.id });
+    expect(frame).toEqual({ type: 'task_deleted', version, taskId: task.id });
+    const failedTask: Task = { ...task, status: 'failed', canPrompt: false, canOpenTerminal: false };
+    const otherTask: Task = { ...task, id: 't2', status: 'completed', canPrompt: false, canOpenTerminal: false };
+    const withEvents: State = {
+      ...initialState, projectId: project.id, taskId: failedTask.id, tasks: [failedTask, otherTask],
+      events: { [failedTask.id]: [event] }, lastSeq: { [failedTask.id]: 1 }, eventOrder: [failedTask.id],
+    };
+    const after = reducer(withEvents, frame);
+    expect(after.tasks.map(t => t.id)).toEqual(['t2']);
+    expect(after.events[failedTask.id]).toBeUndefined();
+    expect(after.taskId).toBe('t2');
+    expect(render(createElement(TaskInspector, { task: failedTask, review: done }))).toContain('删除');
+    expect(render(createElement(TaskInspector, { task, review: done }))).not.toContain('>删除<');
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = createApi();
+    await api.deleteTask('t', true);
+    await api.deleteTask('t', false);
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      ['/api/v1/tasks/t?cleanup=1', 'DELETE'],
+      ['/api/v1/tasks/t', 'DELETE'],
+    ]);
+  });
 });
 
 describe('real-time workspace', () => {

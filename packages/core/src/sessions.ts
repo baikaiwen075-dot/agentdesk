@@ -14,6 +14,7 @@ import type { AgentDeskStore, DecisionChannel, StoredTask } from './store.js';
 export type AdapterFactory = (provider: ProviderManifest, options: AdapterOptions) => AgentAdapter;
 export type OrchestrationMessage =
   | { type: 'task_updated'; task: StoredTask }
+  | { type: 'task_deleted'; taskId: string }
   | { type: 'event_push'; event: AgentEvent; seq?: number }
   | { type: 'approval_request'; request: PermissionRequest }
   | { type: 'approval_decision'; decision: PermissionDecision };
@@ -106,6 +107,10 @@ export class AgentSessions {
 
   publishTask(task: StoredTask) {
     this.emit({ type: 'task_updated', task: this.taskView(task) });
+  }
+
+  publishTaskDeleted(taskId: string) {
+    this.emit({ type: 'task_deleted', taskId });
   }
 
   update(id: string, patch: Parameters<AgentDeskStore['updateTask']>[1]) {

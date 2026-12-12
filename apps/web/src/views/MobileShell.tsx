@@ -22,7 +22,7 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
       {tab === '审批' ? <Approvals mobile/> : <>
         {tab === '任务' && detail && task ? <>
           <button className="ghost self-start" onClick={() => inspect(false)}><ArrowLeft/>返回队列</button>
-          <TaskInspector key={task.id} task={task}/>
+          <TaskInspector key={task.id} task={task} deleted={() => inspect(false)}/>
         </> : <>
           <ProjectPicker register={register}/>
           {!project ? <Empty icon={FolderPlus} title="请先选择项目">

@@ -12,6 +12,7 @@ export type Push = { version: typeof PROTOCOL_VERSION } & (
   | { type: 'approval_request'; request: PermissionRequest }
   | { type: 'approval_decision'; decision: PermissionDecision }
   | { type: 'task_updated'; task: Task }
+  | { type: 'task_deleted'; taskId: string }
 );
 export type Connection = 'connecting' | 'online' | 'offline';
 
@@ -26,6 +27,10 @@ export function parseFrame(raw: string): Push {
     case 'approval_request': return { version, type: frame.type, request: PermissionRequestSchema.parse(frame.request) };
     case 'approval_decision': return { version, type: frame.type, decision: PermissionDecisionSchema.parse(frame.decision) };
     case 'task_updated': return { version, type: frame.type, task: StoredTaskSchema.parse(frame.task) };
+    case 'task_deleted': {
+      if (typeof frame.taskId !== 'string' || !frame.taskId.trim()) throw new Error('无效的任务 ID');
+      return { version, type: frame.type, taskId: frame.taskId };
+    }
     case 'error': throw new Error('WebSocket · ' + (frame.message || frame.code || '请求被拒绝'));
     default: throw new Error('无法识别实时消息');
   }

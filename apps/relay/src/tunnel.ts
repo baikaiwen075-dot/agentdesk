@@ -96,7 +96,7 @@ export class RelayTunnel {
             const result = HttpProxyResponseSchema.safeParse(frame.response.result);
             return finish(result.success ? result.data : badGateway);
           }
-          case 'operation_updated': case 'task_updated': case 'event_push': case 'approval_request': case 'approval_decision':
+          case 'operation_updated': case 'task_updated': case 'task_deleted': case 'event_push': case 'approval_request': case 'approval_decision':
             return this.broadcast(JSON.stringify(frame));
           default: throw new Error('Unexpected daemon frame');
         }

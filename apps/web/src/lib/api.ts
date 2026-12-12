@@ -163,6 +163,7 @@ export function createApi(token = '') {
     tasks: (filter: { projectId?: string; planId?: string } = {}) => request<Task[]>('/tasks' + query(filter)),
     dispatchTask: (data: NewTask) => request<Task>('/tasks', 'POST', data),
     task: (id: string) => request<Task>(taskPath(id)),
+    deleteTask: (id: string, cleanup = false) => request<void>(taskPath(id) + (cleanup ? '?cleanup=1' : ''), 'DELETE'),
     events: (id: string, filter: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
       request<TaskEvent[]>(taskPath(id) + '/events' + query({ ...filter, limit: filter.limit ?? 200 })),
     diff: (id: string) => request<Diff>(taskPath(id) + '/diff'),

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare } from 'lucide-react';
+import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare, Trash2 } from 'lucide-react';
 import type { AgentEvent } from '@agentdesk/shared';
 import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
@@ -93,7 +93,7 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
 }
 
 const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
-export function TaskInspector({ task, review }: { task: Task; review?: () => void }) {
+export function TaskInspector({ task, review, deleted }: { task: Task; review?: () => void; deleted?: () => void }) {
   const { api, refresh, notify } = useDesk();
   const [tab, setTab] = useState<typeof tabs[number]>('进度流');
   const { run, busy, error } = useAction();
@@ -118,20 +118,35 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
       <div className="row muted"><Bot/><code>{task.providerId}</code><span>·</span><code>{task.nodeId}</code>
         {task.branchName && <><GitBranch/><code className="truncate">{task.branchName}</code></>}
       </div>
-      {review && <div className="row flex-wrap actions">
-        <button disabled={!canOpenTerminal || busy} title={canOpenTerminal ? '查看终端命令' : '工作树尚未创建或已清理'}
-          onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
-          <TerminalSquare/>终端命令</button>
-        <button disabled={task.status !== 'reviewing' || busy} onClick={review}><FileSearch/>交叉审阅</button>
-        {active(task) && <button className="danger ml-auto" disabled={busy} onClick={() => {
+      <div className="row flex-wrap actions">
+        {review && <>
+          <button disabled={!canOpenTerminal || busy} title={canOpenTerminal ? '查看终端命令' : '工作树尚未创建或已清理'}
+            onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
+            <TerminalSquare/>终端命令</button>
+          <button disabled={task.status !== 'reviewing' || busy} onClick={review}><FileSearch/>交叉审阅</button>
+        </>}
+        {active(task) ? (review && <button className="danger ml-auto" disabled={busy} onClick={() => {
           if (confirm('确定取消任务「' + task.title + '」？')) void run(async () => {
             await api.cancel(task.id);
             await refresh();
             notify('任务已取消');
           });
-        }}><CircleStop/>取消</button>}
+        }}><CircleStop/>取消</button>) : <button className="danger ml-auto" disabled={busy} onClick={() => {
+          const cleanup = !!task.canOpenTerminal && task.status !== 'completed';
+          const warning = task.status === 'reviewing' && cleanup
+            ? '该任务包含尚未合并的代码改动，确定删除任务并丢弃其 Worktree 与任务分支？'
+            : cleanup
+              ? '确定删除任务「' + task.title + '」并清理其临时 Worktree？'
+              : '确定删除任务「' + task.title + '」的记录？';
+          if (confirm(warning)) void run(async () => {
+            await api.deleteTask(task.id, cleanup);
+            await refresh();
+            notify('已删除任务');
+            deleted?.();
+          });
+        }}><Trash2/>删除</button>}
         {busy && <Loading text="处理中"/>}
-      </div>}
+      </div>
     </div>
     <Tabs tabs={tabs} current={tab} onChange={setTab}/>
     <Notice error={error}/>

@@ -163,6 +163,41 @@ export class AgentDeskOrchestrator {
     if (!this.store.deleteProject(projectId)) throw new AgentDeskError('NOT_FOUND', 'Project not found');
   }
 
+  async deleteTask(taskId: string, opts: { cleanupWorktree?: boolean } = {}) {
+    const task = this.store.requireTask(taskId);
+    if (this.jobs.has(taskId) || this.merging.has(taskId)
+      || ['running', 'queued', 'planning', 'awaiting_approval'].includes(task.status)) {
+      throw invalid('Task is active; cancel it before deleting');
+    }
+    if (task.planId) {
+      const dependent = this.store.listTasks({ planId: task.planId })
+        .find((item) => item.id !== taskId && item.dependsOnTaskIds.includes(taskId)
+          && !['completed', 'failed', 'cancelled'].includes(item.status));
+      if (dependent) throw invalid('Task has active downstream dependencies: ' + dependent.title);
+    }
+    if (opts.cleanupWorktree && task.worktreePath && task.branchName) {
+      const project = this.store.requireProject(task.projectId);
+      const repo = await this.worktrees.inspectRepository(project.repoPath);
+      if (repo.isRepo && repo.hasCommits) {
+        const hasCheckout = existsSync(task.worktreePath);
+        const hasBranch = !!(await this.worktrees.branchTip(project.repoPath, task.branchName));
+        if (hasCheckout || hasBranch) {
+          await this.worktrees.removeWorktree(
+            { repoPath: project.repoPath, path: task.worktreePath, branch: task.branchName, baseCommit: '' },
+            {
+              markerId: task.id, deleteBranch: true, force: true, hooks: project.hooks,
+              killTree: killProcessTree, timeoutMs: this.options.hookTimeoutMs ?? this.options.timeoutMs,
+              idleTimeoutMs: this.options.idleTimeoutMs,
+            },
+          );
+        }
+      }
+    }
+    if (!this.store.deleteTask(taskId)) throw new AgentDeskError('NOT_FOUND', 'Task not found');
+    if (task.planId) this.store.refreshPlan(task.planId);
+    this.sessions.publishTaskDeleted(taskId);
+  }
+
   private async scratch<T>(action: (dir: string) => Promise<T>) {
     const root = this.options.runtimeDir ?? tmpdir();
     await mkdir(root, { recursive: true, mode: 0o700 });

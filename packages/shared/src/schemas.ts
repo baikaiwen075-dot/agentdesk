@@ -368,6 +368,7 @@ export const RelayMessageSchema = z.discriminatedUnion('type', [
   EventPushSchema,
   z.object({ type: z.literal('operation_updated'), version, operation: OperationProgressSchema }).strict(),
   z.object({ type: z.literal('task_updated'), version, task: StoredTaskSchema }).strict(),
+  z.object({ type: z.literal('task_deleted'), version, taskId: text }).strict(),
   z.object({ type: z.literal('approval_request'), version, request: PermissionRequestSchema }).strict(),
   RelayDecisionSchema,
 ]);

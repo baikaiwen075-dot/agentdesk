@@ -133,6 +133,12 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     return taskView(task);
   }, { dispatch: true });
   app.get('/tasks/:id', async (req) => taskView(store.requireTask(pathId(req))));
+  app.delete('/tasks/:id', async (req, reply) => {
+    empty.parse(req.body);
+    const { cleanup } = z.object({ cleanup: z.enum(['0', '1', 'true', 'false']).optional() }).strict().parse(req.query);
+    await orchestrator.deleteTask(pathId(req), { cleanupWorktree: cleanup === '1' || cleanup === 'true' });
+    return reply.code(204).send();
+  });
   app.get('/tasks/:id/events', async (req, reply) => {
     const task = store.requireTask(pathId(req));
     const { afterSeq, beforeSeq, limit } = z.object({

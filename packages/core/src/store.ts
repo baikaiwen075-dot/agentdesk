@@ -296,6 +296,7 @@ export class AgentDeskStore {
       t.mergedSourceCommit, t.mergedTargetCommit, t.reviewProviderId, id);
     return t;
   }
+  deleteTask(id: string) { return this.run('DELETE FROM tasks WHERE id=?', id).changes === 1; }
 
   createSession(input: Generated<StoredSession, 'id' | 'startedAt'>): StoredSession {
     const s = sessionSchema.parse({ ...input, id: input.id ?? randomUUID(), startedAt: input.startedAt ?? now() });

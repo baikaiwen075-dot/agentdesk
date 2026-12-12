@@ -632,6 +632,9 @@ describe('AgentDesk local daemon', () => {
       expect((await reopened.inject('/api/v1/approvals')).json()).toMatchObject({
         pending: [], history: [{ decision: { decision: 'deny' }, decidedVia: 'policy' }],
       });
+      expect((await reopened.inject({ method: 'DELETE', url: '/api/v1/tasks/' + task!.id + '?cleanup=1' })).statusCode).toBe(204);
+      expect(reopened.store.listTasks()).toEqual([]);
+      expect((await reopened.inject({ method: 'DELETE', url: '/api/v1/tasks/missing' })).statusCode).toBe(404);
     } finally { await reopened.close(); }
   }, 30_000);
 

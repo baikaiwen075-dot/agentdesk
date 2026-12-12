@@ -718,4 +718,29 @@ describe('AgentDeskOrchestrator', () => {
     expect(engine.canPromptTask(parent!.id)).toBe(false);
     expect(() => engine.sendFollowUpPrompt(parent!.id, 'second')).toThrow(/No active session/);
   }, 55_000);
+
+  it('deletes inactive tasks with optional worktree cleanup, broadcasts task_deleted, and blocks active or depended tasks', async () => {
+    const { engine, store, projectId, status } = setup();
+    const deletedIds: string[] = [];
+    const unsubscribe = engine.subscribe((m) => { if (m.type === 'task_deleted') deletedIds.push(m.taskId); });
+    const failed = await engine.dispatchSingleTask({ projectId, title: 'broken-task', providerId: mock.id, prompt: 'broken' });
+    await status(failed.id, 'failed');
+    const failedWorktree = store.requireTask(failed.id).worktreePath!;
+    expect(existsSync(failedWorktree)).toBe(true);
+    await engine.deleteTask(failed.id, { cleanupWorktree: true });
+    expect(store.getTask(failed.id)).toBeUndefined();
+    expect(existsSync(failedWorktree)).toBe(false);
+    expect(deletedIds).toEqual([failed.id]);
+
+    const plan = engine.createPlan({ projectId, objective: 'dep-delete', subtasks: [
+      subtask('base', ['base.txt']), subtask('leaf', ['leaf.txt'], ['base']),
+    ] });
+    const [base, leaf] = await engine.dispatchPlan(plan.id);
+    await status(leaf!.id, 'reviewing');
+    await expect(engine.deleteTask(base!.id)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    await engine.deleteTask(leaf!.id, { cleanupWorktree: true });
+    await engine.deleteTask(base!.id, { cleanupWorktree: true });
+    expect(store.listTasks({ planId: plan.id })).toEqual([]);
+    unsubscribe();
+  }, 45_000);
 });

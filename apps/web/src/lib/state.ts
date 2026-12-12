@@ -113,6 +113,22 @@ export function reducer(state: State, action: Action): State {
         ...state, tasks: upsert(state.tasks, action.task),
         taskId: state.taskId ?? (action.task.projectId === state.projectId ? action.task.id : undefined),
       };
+    case 'task_deleted': {
+      const events = { ...state.events };
+      const lastSeq = { ...state.lastSeq };
+      delete events[action.taskId];
+      delete lastSeq[action.taskId];
+      const next: State = {
+        ...state,
+        tasks: state.tasks.filter(t => t.id !== action.taskId),
+        pending: state.pending.filter(r => r.taskId !== action.taskId),
+        events,
+        lastSeq,
+        eventOrder: state.eventOrder.filter(id => id !== action.taskId),
+        taskId: state.taskId === action.taskId ? undefined : state.taskId,
+      };
+      return { ...next, taskId: selectedTask(next)?.id };
+    }
     case 'approval_request': return { ...state, pending: upsert(state.pending, action.request) };
     case 'approval_decision':
       return { ...state, pending: state.pending.filter(r => r.id !== action.decision.requestId) };
