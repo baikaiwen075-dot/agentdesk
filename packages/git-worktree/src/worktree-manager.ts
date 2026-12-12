@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, realpath } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, parse, resolve } from 'node:path';
@@ -90,6 +90,10 @@ async function mergeIntoCheckout(path: string, { worktree, strategy, commitMessa
   return (await git(path, ['rev-parse', 'HEAD'])).trimEnd();
 }
 
+function canonical(path: string): string {
+  return realpathSync.native(path);
+}
+
 export class WorktreeManager {
   readonly registerPrivateExcludes = registerPrivateExcludes;
   readonly unregisterPrivateExcludes = unregisterPrivateExcludes;
@@ -141,7 +145,7 @@ export class WorktreeManager {
   async createWorktree(opts: WorktreePathOptions & {
     baseBranch?: string; branchName?: string; hooks?: WorktreeHookConfig; extraEnv?: Record<string, string>;
   }): Promise<{ worktree: WorktreeInfo; allocatedPort: number }> {
-    const repoPath = await realpath(opts.repoPath);
+    const repoPath = canonical(opts.repoPath);
     const path = resolveWorktreePath(opts);
     const branch = opts.branchName ?? 'agentdesk/' + basename(path);
     const checkout = { path, repoPath, branch };
@@ -149,7 +153,9 @@ export class WorktreeManager {
     return withBranchLock(checkout, async () => {
       if (await branchTip(repoPath, branch)) throw new WorktreeError(path, 'Branch already exists: ' + branch);
       try {
-        await git(repoPath, ['worktree', 'add', '-b', branch, '--', path, opts.baseBranch ?? 'HEAD']);
+        await withFileLock(join(await commonGitDir(repoPath), 'agentdesk-worktree.lock'), async () => {
+          await git(repoPath, ['worktree', 'add', '-b', branch, '--', path, opts.baseBranch ?? 'HEAD']);
+        });
         const baseCommit = (await git(path, ['rev-parse', 'HEAD'])).trimEnd();
         const allocatedPort = await allocateFreePort();
         await runHooks('setup', opts.hooks, path, {

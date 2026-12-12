@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { onTestFinished } from 'vitest';
 
 export function temporaryDirectory(): string {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), 'ad-m1-'));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'ad-m1-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }));
   return root;
 }

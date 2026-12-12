@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { lstat, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync, realpathSync } from 'node:fs';
+import { lstat, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WorktreeError, type WorktreeInfo } from '@agentdesk/shared';
@@ -36,14 +36,14 @@ export async function listWorktrees(repoPath: string) {
 export async function findCheckout(trees: Awaited<ReturnType<typeof listWorktrees>>, path: string) {
   const exact = trees.find((tree) => relative(tree.path, path) === '');
   if (exact || !existsSync(path)) return exact;
-  const canonical = await realpath(path);
+  const canonical = realpathSync.native(path);
   return trees.find((tree) => relative(tree.path, canonical) === '');
 }
 
 async function directoryIdentity({ path, repoPath, branch }: Checkout): Promise<string> {
   const dir = await lstat(path, { bigint: true });
-  const canonical = await realpath(path);
-  const repo = relative(canonical, await realpath(repoPath));
+  const canonical = realpathSync.native(path);
+  const repo = relative(canonical, realpathSync.native(repoPath));
   if (!dir.isDirectory() || canonical === dirname(canonical)
     || !(isAbsolute(repo) || repo === '..' || repo.startsWith('..' + sep))) {
     throw new WorktreeError(path, 'Expected a linked worktree directory');
