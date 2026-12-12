@@ -1,0 +1,243 @@
+import { randomUUID } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
+import { HeadlessJsonAdapter, UniversalAcpAdapter, type AdapterOptions } from '@agentdesk/acp-runtime';
+import {
+  AgentDeskError, PermissionDeniedError, ProviderUnavailableError, PROTOCOL_VERSION,
+  type AgentAdapter, type AgentEvent, type CompiledWorkspaceConfig, type DataPolicy, type PermissionDecision,
+  type PermissionRequest, type Project, type ProviderManifest, type RoleProfile, type WorktreeInfo,
+} from '@agentdesk/shared';
+import { calculateUsageCostUsd } from './cost-calculator.js';
+import { PermissionGate } from './permission-gate.js';
+import type { AgentDeskStore, DecisionChannel, StoredTask } from './store.js';
+
+export type AdapterFactory = (provider: ProviderManifest, options: AdapterOptions) => AgentAdapter;
+export type OrchestrationMessage =
+  | { type: 'task_updated'; task: StoredTask }
+  | { type: 'event_push'; event: AgentEvent }
+  | { type: 'approval_request'; request: PermissionRequest }
+  | { type: 'approval_decision'; decision: PermissionDecision };
+
+export interface SessionOptions {
+  adapterFactory?: AdapterFactory;
+  approvalTimeoutMs?: number;
+  accountPolicies?: Readonly<Record<string, DataPolicy>>;
+}
+
+interface Turn {
+  task: StoredTask;
+  project: Project;
+  provider: ProviderManifest;
+  worktree: WorktreeInfo;
+  config: CompiledWorkspaceConfig;
+  profile: RoleProfile;
+  prompt: string;
+  signal: AbortSignal;
+  readOnly?: boolean;
+}
+
+type Listener = (message: OrchestrationMessage & { version: typeof PROTOCOL_VERSION }) => void;
+const now = () => new Date().toISOString();
+
+export class AgentSessions {
+  private readonly listeners = new Set<Listener>();
+  private readonly sessions = new Map<string, { adapter: AgentAdapter; id: string; queue?: string[] }>();
+  readonly gate: PermissionGate;
+
+  constructor(private readonly store: AgentDeskStore, private readonly options: SessionOptions) {
+    this.gate = new PermissionGate({
+      timeoutMs: options.approvalTimeoutMs,
+      onApprovalRequested: (request) => {
+        store.createApproval(request);
+        this.update(request.taskId, { status: 'awaiting_approval' });
+        this.emit({ type: 'approval_request', request });
+      },
+    });
+  }
+
+  subscribe(listener: Listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(message: OrchestrationMessage) {
+    for (const listener of this.listeners) {
+      try { listener({ ...message, version: PROTOCOL_VERSION }); }
+      catch { /* A disconnected observer cannot interrupt a task. */ }
+    }
+  }
+
+  update(id: string, patch: Parameters<AgentDeskStore['updateTask']>[1]) {
+    const task = this.store.updateTask(id, patch);
+    this.emit({ type: 'task_updated', task });
+    return task;
+  }
+
+  private push(event: AgentEvent) {
+    const stored = this.store.appendEvent(event);
+    this.emit({ type: 'event_push', event: stored.event });
+  }
+
+  private recordUsage(turn: Turn, event: Extract<AgentEvent, { kind: 'usage' }>, adapter: AgentAdapter) {
+    const { billingMode, pricingPer1MTokens } = turn.provider.defaults;
+    const estimatedCostUsd = billingMode === 'api' ? calculateUsageCostUsd(event.usage, pricingPer1MTokens) : undefined;
+    const stored = this.store.transaction(() => {
+      const stored = this.store.appendEvent(event);
+      this.store.recordUsage({
+        projectId: turn.project.id, taskId: event.taskId, sessionId: event.sessionId, providerId: turn.provider.id,
+        usage: event.usage, billingMode, estimatedCostUsd, recordedAt: event.timestamp,
+        source: adapter instanceof HeadlessJsonAdapter ? 'headless' : 'acp',
+      });
+      return stored;
+    });
+    this.emit({ type: 'event_push', event: stored.event });
+    return estimatedCostUsd;
+  }
+
+  diagnostic(taskId: string, message: string, level: 'info' | 'error' = 'info') {
+    this.push({ taskId, sessionId: 'orchestrator', timestamp: now(), kind: 'diagnostic', level, message });
+  }
+
+  decide(decision: PermissionDecision, via: DecisionChannel) {
+    const record = this.store.transaction(() => {
+      const saved = this.store.decideApproval(decision, via);
+      if (!this.gate.resolveDecision(decision)) throw new AgentDeskError('INVALID_STATE', 'Approval is no longer pending');
+      return saved;
+    });
+    this.emit({ type: 'approval_decision', decision });
+    return record;
+  }
+
+  private async permission(turn: Turn, request: PermissionRequest, signal: AbortSignal, budget = false) {
+    const { task, worktree, profile } = turn;
+    const policy = { ...profile.permissionPolicy };
+    if (turn.readOnly && request.action !== 'read_file') policy.low = policy.medium = policy.high = 'deny';
+    if (budget) policy.medium = 'ask';
+    const decision = await this.gate.requestPermission(request, {
+      roleProfile: { permissionPolicy: policy }, worktreePath: worktree.path, writeScope: task.writeScope, signal,
+    });
+    let record = this.store.getApproval(request.id);
+    if (!record) record = this.store.createApproval(request);
+    if (!record.decision) {
+      this.store.decideApproval(decision, 'policy');
+      this.emit({ type: 'approval_decision', decision });
+    }
+    if (!turn.signal.aborted && !this.gate.listPending().some((p) => p.taskId === task.id)
+      && this.store.requireTask(task.id).status === 'awaiting_approval') {
+      this.update(task.id, { status: turn.readOnly ? task.status : 'running' });
+    }
+    return decision;
+  }
+
+  followUp(taskId: string, prompt: string) {
+    const queue = this.sessions.get(taskId)?.queue;
+    if (!queue) throw new AgentDeskError('INVALID_STATE', 'No active execution session');
+    if (!prompt.trim()) throw new AgentDeskError('INVALID_INPUT', 'Empty prompt');
+    // ACP only supports one outstanding prompt per session. Drain subsequent turns in order.
+    queue.push(prompt);
+  }
+
+  async cancel(taskId: string) {
+    this.gate.cancelTaskPending(taskId);
+    const session = this.sessions.get(taskId);
+    if (session) await session.adapter.cancel(session.id);
+  }
+
+  async run(turn: Turn): Promise<string> {
+    const { task, provider, signal, project, worktree, config } = turn;
+    const taskId = task.id;
+    signal.throwIfAborted();
+    const handled = new Set<string>();
+    const waiting = new Set<Promise<PermissionDecision>>();
+    let budgetPause: Promise<void> | undefined;
+    let id: string;
+    const onPermissionRequest = (request: PermissionRequest, adapterSignal: AbortSignal = signal) => {
+      if (request.taskId !== taskId || request.sessionId !== id) throw new Error('Invalid permission identity');
+      handled.add(request.id);
+      const result = (async () => {
+        // Process preceding usage frames before authorizing the next tool.
+        await setImmediate();
+        await budgetPause;
+        return this.permission(turn, request, AbortSignal.any([signal, adapterSignal]));
+      })();
+      waiting.add(result);
+      const remove = () => waiting.delete(result);
+      void result.then(remove, remove);
+      return result;
+    };
+    let providerSessionId: string | undefined;
+    const options: AdapterOptions = {
+      manifest: provider, signal, onPermissionRequest, spawnOptions: { env: config.envOverrides },
+      onProviderSessionId: (value) => { providerSessionId = value; },
+    };
+    const adapter = this.options.adapterFactory?.(provider, options)
+      ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
+    try {
+      id = await adapter.startSession({
+        taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],
+      });
+    } catch (error) {
+      if (error instanceof AgentDeskError) throw error;
+      throw new ProviderUnavailableError(provider.id, 'Could not start provider ' + provider.id);
+    }
+
+    const queue = [turn.prompt];
+    const session = { adapter, id, queue: turn.readOnly ? undefined : queue };
+    this.sessions.set(taskId, session);
+    let exitCode = 1;
+    let saved = false;
+    try {
+      this.store.createSession({ id, taskId, providerId: provider.id, providerSessionId, nodeId: task.nodeId, worktreePath: worktree.path });
+      saved = true;
+      let response = '';
+      let cost = this.store.listUsageRecords({ taskId }).reduce((sum, r) =>
+        sum + (r.billingMode === 'api' ? r.estimatedCostUsd ?? 0 : 0), 0);
+      let approvedCost = task.budgetLimitUsd;
+      while (queue.length) {
+        signal.throwIfAborted();
+        for await (const event of adapter.prompt(id, queue.shift()!)) {
+          if (event.sessionId !== id || event.taskId !== taskId) throw new Error('Invalid event identity');
+          const estimatedCostUsd = event.kind === 'usage' ? this.recordUsage(turn, event, adapter) : undefined;
+          if (event.kind !== 'usage') this.push(event);
+          if (signal.aborted) continue;
+          if (event.kind === 'message' && turn.readOnly) response += event.text;
+          if (event.kind === 'status' && (event.status === 'failed' || event.status === 'cancelled')) {
+            throw new Error('Agent session ' + event.status);
+          }
+          // Some injected adapters expose only the stream and decidePermission().
+          if (event.kind === 'permission_request' && !handled.has(event.id)) {
+            const { kind: _, ...request } = event;
+            const decision = await onPermissionRequest(request, signal);
+            await adapter.decidePermission(id, decision);
+          }
+          if (estimatedCostUsd === undefined) continue;
+          cost += estimatedCostUsd;
+          if (approvedCost !== undefined && cost > approvedCost) {
+            const request: PermissionRequest = {
+              id: randomUUID(), taskId, sessionId: id, timestamp: now(), action: 'run_command', risk: 'medium',
+              description: `API cost $${cost} exceeds the approved budget $${approvedCost}. Continue this task?`,
+            };
+            this.push({ kind: 'permission_request', ...request });
+            budgetPause = this.permission(turn, request, signal, true).then((decision) => {
+              if (decision.decision !== 'allow') throw new PermissionDeniedError(request.id, 'Task budget exceeded');
+              approvedCost = cost;
+            });
+            await budgetPause;
+          }
+        }
+      }
+      signal.throwIfAborted();
+      exitCode = 0;
+      return response.trim();
+    } finally {
+      this.sessions.delete(taskId);
+      this.gate.cancelTaskPending(taskId);
+      try {
+        if (signal.aborted || exitCode !== 0) await adapter.cancel(id);
+        else await adapter.closeSession(id);
+      } finally {
+        await Promise.allSettled(waiting);
+        if (saved) this.store.endSession(id, signal.aborted ? 130 : exitCode);
+      }
+    }
+  }
+}

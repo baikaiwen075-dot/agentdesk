@@ -1,11 +1,12 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import {
-  McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, SkillAssetSchema,
+  AgentDeskError, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, SkillAssetSchema,
   type McpServerConfig, type RoleProfile, type RuleAsset, type SkillAsset,
 } from '@agentdesk/shared';
-import { isMissing } from './files.js';
+import { isMissing, writePrivateFile } from './files.js';
+import { validateComponent } from './projection.js';
 
 export interface AssetLibrary {
   readonly rules: ReadonlyMap<string, RuleAsset>;
@@ -13,6 +14,44 @@ export interface AssetLibrary {
   readonly mcpServers: ReadonlyMap<string, McpServerConfig>;
   readonly profiles: ReadonlyMap<string, RoleProfile>;
   readonly globalRuleIds: readonly string[];
+}
+
+export type WritableAssetGroup = 'rules' | 'mcps' | 'profiles';
+
+// Front matter and JSON can name an asset independently of the filename.
+function assetPath(root: string, group: WritableAssetGroup, id: string, create: boolean) {
+  try { validateComponent(id); }
+  catch { throw new AgentDeskError('INVALID_INPUT', 'Invalid asset ID'); }
+  const dir = resolve(root, group);
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new AgentDeskError('INVALID_STATE', 'Invalid asset directory');
+  const extension = group === 'rules' ? '.md' : '.json';
+  for (const entry of entries(dir)) {
+    if (!entry.isFile() || !entry.name.endsWith(extension)) continue;
+    const path = join(dir, entry.name);
+    const asset = group === 'rules' ? markdown(path, basename(path, extension))
+      : group === 'mcps' ? jsonAsset(path, McpServerConfigSchema) : jsonAsset(path, RoleProfileSchema);
+    if (asset.id === id) return path;
+  }
+  if (!create) throw new AgentDeskError('NOT_FOUND', 'Asset not found');
+  const path = join(dir, id + extension);
+  if (lstatSync(path, { throwIfNoEntry: false })) throw new AgentDeskError('INVALID_STATE', 'Asset path occupied');
+  return path;
+}
+
+export function saveAsset(root: string, group: WritableAssetGroup, id: string, input: unknown) {
+  const schema = { rules: RuleAssetSchema, mcps: McpServerConfigSchema, profiles: RoleProfileSchema }[group];
+  const asset = schema.parse(input);
+  if (asset.id !== id) throw new AgentDeskError('INVALID_INPUT', 'Asset ID mismatch');
+  const content = 'content' in asset
+    ? '---\n' + JSON.stringify({ id, name: asset.name }) + '\n---\n' + asset.content
+    : JSON.stringify(asset, null, 2) + '\n';
+  writePrivateFile(assetPath(root, group, id, true), content);
+  return asset;
+}
+
+export function deleteAsset(root: string, group: WritableAssetGroup, id: string) {
+  unlinkSync(assetPath(root, group, id, false));
 }
 
 function entries(dir: string) {

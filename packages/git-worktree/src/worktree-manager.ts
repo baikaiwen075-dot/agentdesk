@@ -96,6 +96,37 @@ export class WorktreeManager {
   readonly getDiff = getDiff;
   readonly listWorktrees = listWorktrees;
 
+  // Worktree-local refs survive daemon restarts and disappear with the checkout.
+  async markTaskBase(path: string): Promise<string> {
+    const base = (await git(path, ['rev-parse', 'HEAD'])).trimEnd();
+    await git(path, ['update-ref', 'refs/worktree/agentdesk-base', base]);
+    return base;
+  }
+
+  async taskBase(path: string): Promise<string> {
+    return (await git(path, ['rev-parse', '--verify', 'refs/worktree/agentdesk-base'])).trimEnd();
+  }
+
+  async checkpointWorktree(worktree: WorktreeInfo, message: string): Promise<void> {
+    const { path, branch, baseCommit } = worktree;
+    await withBranchLock(worktree, async () => {
+      if ((await git(path, ['branch', '--show-current'])).trimEnd() !== branch) {
+        throw new WorktreeError(path, 'Worktree branch has changed');
+      }
+      await getDiff(path, baseCommit);
+      const status = nulFields(await git(path, ['status', '--porcelain', '-z', '--no-renames']));
+      if (!status.length) return;
+      if (status.some((item) => !item.startsWith('??') && item[0] !== ' ' && item[1] !== ' ')) {
+        throw new WorktreeError(path, 'Resolve overlapping staged and unstaged changes before merging');
+      }
+      await git(path, ['add', '--all', '--', '.']);
+      if (await git(path, ['diff', '--cached', '--name-only', '-z'])) {
+        await git(path, ['commit', '-m', message]);
+      }
+      await ensureMergeReady(path);
+    });
+  }
+
   async checkGitHealth(repoPath: string) {
     const gitVersion = (await git(repoPath, ['--version'])).trimEnd();
     const isRepo = (await git(repoPath, ['rev-parse', '--is-inside-work-tree'], undefined, [128])).trimEnd() === 'true';

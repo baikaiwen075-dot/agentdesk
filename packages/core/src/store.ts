@@ -1,0 +1,323 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
+import { z } from 'zod';
+import {
+  AgentDeskError, AgentEventSchema, ApprovalRecordSchema, NodeDescriptorSchema, PermissionDecisionSchema,
+  PermissionRequestSchema, PlanSpecSchema, ProjectSchema, SessionRecordSchema, SubTaskSpecSchema,
+  TaskRecordSchema, UsageRecordSchema, type AgentEvent, type NodeDescriptor, type PermissionDecision,
+  type PermissionRequest, type PlanSpec, type Project,
+} from '@agentdesk/shared';
+
+const schema = `
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+  CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL, default_branch TEXT NOT NULL,
+    data_policy TEXT NOT NULL, worktree_root TEXT, hooks_json TEXT, created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+    objective TEXT NOT NULL, planner_provider_id TEXT, spec_json TEXT NOT NULL, status TEXT NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(id, project_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+    plan_id TEXT, parent_task_id TEXT REFERENCES tasks ON DELETE SET NULL,
+    title TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, provider_id TEXT, role_profile_id TEXT,
+    node_id TEXT NOT NULL, branch_name TEXT, worktree_path TEXT, write_scope_json TEXT NOT NULL,
+    verify_command TEXT, budget_limit_usd REAL, review_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    FOREIGN KEY(plan_id, project_id) REFERENCES plans(id, project_id) ON DELETE CASCADE, UNIQUE(id, project_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks ON DELETE CASCADE,
+    provider_id TEXT NOT NULL, provider_session_id TEXT, node_id TEXT NOT NULL, worktree_path TEXT NOT NULL,
+    started_at TEXT NOT NULL, ended_at TEXT, exit_code INTEGER, UNIQUE(id, task_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL, session_id TEXT NOT NULL, action TEXT NOT NULL, risk TEXT NOT NULL,
+    description TEXT NOT NULL, request_json TEXT NOT NULL, decision_json TEXT, decided_via TEXT,
+    created_at TEXT NOT NULL, decided_at TEXT,
+    FOREIGN KEY(session_id, task_id) REFERENCES sessions(id, task_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS usage_records (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL, model TEXT, billing_mode TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+    estimated_cost_usd REAL, source TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    FOREIGN KEY(task_id, project_id) REFERENCES tasks(id, project_id) ON DELETE CASCADE,
+    FOREIGN KEY(session_id, task_id) REFERENCES sessions(id, task_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY, os TEXT NOT NULL, arch TEXT NOT NULL, capabilities_json TEXT NOT NULL,
+    status TEXT NOT NULL, last_heartbeat_at TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS task_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks ON DELETE CASCADE,
+    session_id TEXT, kind TEXT NOT NULL, timestamp TEXT NOT NULL, event_json TEXT NOT NULL,
+    FOREIGN KEY(session_id, task_id) REFERENCES sessions(id, task_id) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS events_by_task ON task_events(task_id, seq);
+  CREATE INDEX IF NOT EXISTS tasks_by_plan ON tasks(plan_id);
+  CREATE INDEX IF NOT EXISTS sessions_by_task ON sessions(task_id);
+  CREATE INDEX IF NOT EXISTS approvals_by_task ON approvals(task_id);
+  CREATE INDEX IF NOT EXISTS usage_by_task ON usage_records(task_id);
+  CREATE INDEX IF NOT EXISTS usage_by_project ON usage_records(project_id);
+`;
+
+const timestamp = z.string().datetime({ offset: true });
+const text = z.string().regex(/\S/);
+export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
+  .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
+export const NewProjectSchema = ProjectSchema.extend({
+  id: text.optional(), createdAt: timestamp.optional(), defaultBranch: text.default('main'),
+  dataPolicy: ProjectSchema.shape.dataPolicy.default('private'),
+});
+const planSchema = z.object({
+  id: text, projectId: text, objective: text, plannerProviderId: text.optional(), spec: PlanSpecSchema,
+  status: z.enum(['draft', 'running', 'reviewing', 'completed', 'failed', 'cancelled']),
+  createdAt: timestamp, updatedAt: timestamp,
+});
+const taskSchema = TaskRecordSchema.extend({
+  planId: text.optional(), nodeId: SessionRecordSchema.shape.nodeId,
+  branchName: text.optional(), worktreePath: text.optional(), writeScope: SubTaskSpecSchema.shape.writeScope,
+  verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().nonnegative().finite().optional(),
+  reviewSummary: z.string().optional(),
+});
+const sessionSchema = SessionRecordSchema.extend({ exitCode: z.number().int().optional() });
+const viaSchema = z.enum(['desktop', 'mobile', 'api', 'policy']);
+const approvalSchema = ApprovalRecordSchema.innerType().extend({
+  decidedVia: viaSchema.optional(), createdAt: timestamp, decidedAt: timestamp.optional(),
+}).refine(({ request, decision }) => !decision || decision.requestId === request.id);
+const usageSchema = UsageRecordSchema.extend({
+  projectId: text, source: z.enum(['acp', 'headless', 'claude-jsonl', 'codex-jsonl']),
+});
+export type StoredPlan = z.infer<typeof planSchema>;
+export type StoredTask = z.infer<typeof taskSchema>;
+export type StoredSession = z.infer<typeof sessionSchema>;
+export type StoredApproval = z.infer<typeof approvalSchema>;
+export type StoredUsageRecord = z.infer<typeof usageSchema>;
+export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
+export interface StoredTaskEvent { seq: number; event: AgentEvent }
+export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
+type TaskPatch = Partial<Pick<StoredTask, 'status' | 'branchName' | 'worktreePath' | 'reviewSummary'>>;
+type Generated<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+type Row = Record<string, SQLOutputValue>;
+const now = () => new Date().toISOString();
+
+// SQL NULL corresponds to a missing optional property. Validate decoded rows at the repository boundary.
+function decode(row: Row): Record<string, unknown> {
+  const data: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (value === null) continue;
+    const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+    data[field] = key.endsWith('_json') || key === 'verify_command' ? JSON.parse(String(value)) : value;
+  }
+  return data;
+}
+
+export function required<T>(value: T | undefined, resource: string): T {
+  if (value === undefined) throw new AgentDeskError('NOT_FOUND', resource + ' not found');
+  return value;
+}
+
+export class AgentDeskStore {
+  private readonly db: DatabaseSync;
+
+  constructor(path = ':memory:') {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(path);
+    this.db.exec(schema);
+  }
+
+  close(): void { if (this.db.isOpen) this.db.close(); }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private run(sql: string, ...params: (SQLInputValue | undefined)[]) {
+    try {
+      return this.db.prepare(sql).run(...params.map((value) => value ?? null));
+    } catch (error) {
+      if (error instanceof Error && /UNIQUE constraint failed/.test(error.message)) {
+        throw new AgentDeskError('INVALID_STATE', 'Duplicate identifier', { cause: error });
+      }
+      if (error instanceof Error && /FOREIGN KEY constraint failed/.test(error.message)) {
+        throw new AgentDeskError('INVALID_INPUT', 'Invalid record reference', { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  private one<T>(parser: { parse(input: unknown): T }, sql: string, id: string): T | undefined {
+    const row = this.db.prepare(sql).get(id);
+    return row && parser.parse(decode(row));
+  }
+
+  private many<T>(parser: { parse(input: unknown): T }, sql: string, ...params: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...params).map((row) => parser.parse(decode(row)));
+  }
+
+  createProject(input: z.input<typeof NewProjectSchema>): Project {
+    const data = NewProjectSchema.parse(input);
+    const p = ProjectSchema.parse({ ...data, id: data.id ?? randomUUID(), createdAt: data.createdAt ?? now() });
+    this.run('INSERT INTO projects VALUES (?,?,?,?,?,?,?,?)', p.id, p.name, p.repoPath, p.defaultBranch,
+      p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks), p.createdAt);
+    return p;
+  }
+
+  updateProject(id: string, patch: Partial<Omit<Project, 'id' | 'createdAt'>>): Project {
+    const p = ProjectSchema.parse({ ...this.requireProject(id), ...patch });
+    this.run(`UPDATE projects SET name=?, repo_path=?, default_branch=?, data_policy=?, worktree_root=?,
+      hooks_json=? WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks), id);
+    return p;
+  }
+
+  getProject(id: string) { return this.one(ProjectSchema, 'SELECT * FROM projects WHERE id=?', id); }
+  requireProject(id: string) { return required(this.getProject(id), 'Project'); }
+  listProjects() { return this.many(ProjectSchema, 'SELECT * FROM projects ORDER BY rowid'); }
+  deleteProject(id: string) { return this.run('DELETE FROM projects WHERE id=?', id).changes === 1; }
+
+  createPlan(input: PlanSpec, plannerProviderId?: string): StoredPlan {
+    const spec = PlanSpecSchema.parse(input);
+    const time = now();
+    this.run('INSERT INTO plans VALUES (?,?,?,?,?,?,?,?)', spec.id, spec.projectId, spec.objective,
+      plannerProviderId, JSON.stringify(spec), 'draft', time, time);
+    return this.requirePlan(spec.id);
+  }
+
+  getPlan(id: string) { return this.one(planSchema, 'SELECT * FROM plans WHERE id=?', id); }
+  requirePlan(id: string) { return required(this.getPlan(id), 'Plan'); }
+  listPlans(projectId?: string) {
+    return this.many(planSchema, 'SELECT * FROM plans WHERE (? IS NULL OR project_id=?) ORDER BY rowid',
+      projectId ?? null, projectId ?? null);
+  }
+
+  updatePlanStatus(id: string, status: StoredPlan['status']): StoredPlan {
+    this.run('UPDATE plans SET status=?, updated_at=? WHERE id=?', planSchema.shape.status.parse(status), now(), id);
+    return this.requirePlan(id);
+  }
+
+  createTask(input: Generated<StoredTask, 'id' | 'createdAt' | 'updatedAt' | 'status' | 'writeScope' | 'nodeId'>): StoredTask {
+    const time = now();
+    const t = taskSchema.parse({
+      ...input, id: input.id ?? randomUUID(), createdAt: input.createdAt ?? time, updatedAt: input.updatedAt ?? time,
+      status: input.status ?? 'queued', nodeId: input.nodeId ?? 'local-win', writeScope: input.writeScope ?? [],
+    });
+    this.run('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      t.id, t.projectId, t.planId, t.parentTaskId, t.title, t.prompt, t.status, t.providerId, t.roleProfileId, t.nodeId,
+      t.branchName, t.worktreePath, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand),
+      t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt);
+    return t;
+  }
+
+  getTask(id: string) { return this.one(taskSchema, 'SELECT * FROM tasks WHERE id=?', id); }
+  requireTask(id: string) { return required(this.getTask(id), 'Task'); }
+  listTasks(filter: { projectId?: string; planId?: string } = {}) {
+    const { projectId = null, planId = null } = filter;
+    return this.many(taskSchema, `SELECT * FROM tasks WHERE (? IS NULL OR project_id=?)
+      AND (? IS NULL OR plan_id=?) ORDER BY rowid`, projectId, projectId, planId, planId);
+  }
+
+  updateTask(id: string, patch: TaskPatch): StoredTask {
+    const t = taskSchema.parse({ ...this.requireTask(id), ...patch, updatedAt: now() });
+    this.run('UPDATE tasks SET status=?, branch_name=?, worktree_path=?, review_summary=?, updated_at=? WHERE id=?',
+      t.status, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt, id);
+    return t;
+  }
+
+  createSession(input: Generated<StoredSession, 'id' | 'startedAt'>): StoredSession {
+    const s = sessionSchema.parse({ ...input, id: input.id ?? randomUUID(), startedAt: input.startedAt ?? now() });
+    this.run('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)', s.id, s.taskId, s.providerId, s.providerSessionId,
+      s.nodeId, s.worktreePath, s.startedAt, s.endedAt, s.exitCode);
+    return s;
+  }
+
+  getSession(id: string) { return this.one(sessionSchema, 'SELECT * FROM sessions WHERE id=?', id); }
+  listSessions(taskId: string) {
+    return this.many(sessionSchema, 'SELECT * FROM sessions WHERE task_id=? ORDER BY rowid', taskId);
+  }
+  endSession(id: string, exitCode: number): StoredSession {
+    this.run('UPDATE sessions SET ended_at=?, exit_code=? WHERE id=?', now(), exitCode, id);
+    return required(this.getSession(id), 'Session');
+  }
+
+  createApproval(input: PermissionRequest): StoredApproval {
+    const r = PermissionRequestSchema.parse(input);
+    this.run(`INSERT INTO approvals (id,task_id,session_id,action,risk,description,request_json,created_at)
+      VALUES (?,?,?,?,?,?,?,?)`, r.id, r.taskId, r.sessionId, r.action, r.risk, r.description, JSON.stringify(r), r.timestamp);
+    return { request: r, createdAt: r.timestamp };
+  }
+
+  getApproval(id: string) {
+    return this.one(approvalSchema, 'SELECT request_json,decision_json,decided_via,created_at,decided_at FROM approvals WHERE id=?', id);
+  }
+  listApprovals(taskId?: string) {
+    return this.many(approvalSchema, `SELECT request_json,decision_json,decided_via,created_at,decided_at
+      FROM approvals WHERE (? IS NULL OR task_id=?) ORDER BY rowid`, taskId ?? null, taskId ?? null);
+  }
+  decideApproval(input: PermissionDecision, via: z.infer<typeof viaSchema>): StoredApproval {
+    const d = PermissionDecisionSchema.parse(input);
+    const result = this.run(`UPDATE approvals SET decision_json=?, decided_via=?, decided_at=?
+      WHERE id=? AND decision_json IS NULL`, JSON.stringify(d), viaSchema.parse(via), d.decidedAt, d.requestId);
+    const record = required(this.getApproval(d.requestId), 'Approval');
+    if (!result.changes) throw new AgentDeskError('INVALID_STATE', 'Approval already decided');
+    return record;
+  }
+
+  recordUsage(input: Generated<StoredUsageRecord, 'id' | 'recordedAt' | 'source'>): StoredUsageRecord {
+    const r = usageSchema.parse({
+      ...input, id: input.id ?? randomUUID(), recordedAt: input.recordedAt ?? now(), source: input.source ?? 'acp',
+    });
+    const u = r.usage;
+    this.run('INSERT INTO usage_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', r.id, r.projectId, r.taskId,
+      r.sessionId, r.providerId, r.model, r.billingMode, u.inputTokens, u.outputTokens, u.cacheReadTokens,
+      u.cacheWriteTokens, r.estimatedCostUsd, r.source, r.recordedAt);
+    return r;
+  }
+
+  listUsageRecords(filter: UsageFilter = {}): StoredUsageRecord[] {
+    const { projectId = null, taskId = null, providerId = null } = filter;
+    const rows = this.db.prepare(`SELECT * FROM usage_records WHERE (? IS NULL OR project_id=?)
+      AND (? IS NULL OR task_id=?) AND (? IS NULL OR provider_id=?) ORDER BY rowid`)
+      .all(projectId, projectId, taskId, taskId, providerId, providerId);
+    return rows.map((row) => {
+      const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, ...rest } = decode(row);
+      return usageSchema.parse({ ...rest, usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } });
+    });
+  }
+
+  upsertNode(input: NodeDescriptor): NodeDescriptor {
+    const n = NodeDescriptorSchema.parse(input);
+    this.run(`INSERT INTO nodes VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET os=excluded.os, arch=excluded.arch,
+      capabilities_json=excluded.capabilities_json, status=excluded.status, last_heartbeat_at=excluded.last_heartbeat_at`,
+    n.id, n.os, n.arch, JSON.stringify(n.capabilities), n.status, n.lastHeartbeatAt);
+    return n;
+  }
+  getNode(id: string) { return this.one(NodeDescriptorSchema, 'SELECT * FROM nodes WHERE id=?', id); }
+  listNodes() { return this.many(NodeDescriptorSchema, 'SELECT * FROM nodes ORDER BY id'); }
+  deleteNode(id: string) { return this.run('DELETE FROM nodes WHERE id=?', id).changes === 1; }
+
+  appendEvent(input: AgentEvent): StoredTaskEvent {
+    const event = AgentEventSchema.parse(input);
+    const { lastInsertRowid } = this.run(`INSERT INTO task_events (task_id,session_id,kind,timestamp,event_json)
+      VALUES (?,?,?,?,?)`, event.taskId, event.sessionId === 'orchestrator' ? null : event.sessionId,
+    event.kind, event.timestamp, JSON.stringify(event));
+    return { seq: Number(lastInsertRowid), event };
+  }
+  listTaskEvents(taskId: string, afterSeq = 0, limit = -1): StoredTaskEvent[] {
+    return this.many(z.object({ seq: z.number(), event: AgentEventSchema }),
+      'SELECT seq,event_json FROM task_events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?', taskId, afterSeq, limit);
+  }
+}

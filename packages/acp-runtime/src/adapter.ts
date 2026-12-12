@@ -17,6 +17,8 @@ import { readLines, type Fields } from './wire.js';
 export interface AdapterOptions {
   manifest: ProviderManifest;
   spawnOptions?: SpawnOptions;
+  signal?: AbortSignal;
+  onProviderSessionId?: (id: string) => void;
   onPermissionRequest?: (
     request: PermissionRequest, signal: AbortSignal,
   ) => PermissionDecision | void | Promise<PermissionDecision | void>;
@@ -180,6 +182,8 @@ abstract class Adapter implements AgentAdapter {
 
 export class UniversalAcpAdapter extends Adapter {
   protected async connect(session: Session, spawnOptions: SessionSpawnOptions): Promise<Transport> {
+    const { signal } = this.options;
+    signal?.throwIfAborted();
     let sessionId: string | undefined;
     let lastUsage: string | undefined;
     const client = new AcpClient({
@@ -195,10 +199,14 @@ export class UniversalAcpAdapter extends Adapter {
       onPermissionRequest: async (params) => !sessionId || params.sessionId !== sessionId
         ? 'cancelled' : session.permission(params, this.options.onPermissionRequest),
     });
+    // Cancellation can arrive before startSession has returned a local session ID.
+    const abort = () => { void client.close().catch(() => undefined); };
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       await client.initialize();
       const remote = await client.newSession({ cwd: spawnOptions.cwd });
       sessionId = remote.sessionId;
+      this.options.onProviderSessionId?.(remote.sessionId);
       return {
         async prompt(prompt) {
           lastUsage = undefined;
@@ -213,6 +221,8 @@ export class UniversalAcpAdapter extends Adapter {
     } catch (error) {
       await client.close();
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', abort);
     }
   }
 }

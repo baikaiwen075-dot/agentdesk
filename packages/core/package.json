@@ -18,6 +18,7 @@
     "@agentdesk/acp-runtime": "workspace:*",
     "@agentdesk/config-compiler": "workspace:*",
     "@agentdesk/git-worktree": "workspace:*",
-    "@agentdesk/shared": "workspace:*"
+    "@agentdesk/shared": "workspace:*",
+    "zod": "^3.24.0"
   }
 }

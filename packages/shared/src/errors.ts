@@ -1,6 +1,9 @@
 import type { DataPolicy, ScopeConflict } from './schemas.js';
 
 export type AgentDeskErrorCode =
+  | 'NOT_FOUND'
+  | 'INVALID_INPUT'
+  | 'INVALID_STATE'
   | 'PRIVACY_POLICY_VIOLATION'
   | 'SCOPE_CONFLICT'
   | 'PERMISSION_DENIED'

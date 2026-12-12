@@ -1,1 +1,6 @@
 export * from './permission-gate.js';
+export * from './store.js';
+export * from './cost-calculator.js';
+export * from './orchestrator.js';
+export * from './plans.js';
+export type { AdapterFactory, OrchestrationMessage, SessionOptions } from './sessions.js';
