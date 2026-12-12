@@ -1,0 +1,30 @@
+appId: com.agentdesk.desktop
+productName: AgentDesk
+directories:
+  output: release
+files:
+  - dist/**
+  - assets/**
+  - package.json
+  - '!dist/__tests__/**'
+  - '!dist/**/*.map'
+extraResources:
+  - from: ../../providers
+    to: providers
+    filter: ['*.yaml']
+  - from: ../web/dist
+    to: web-dist
+beforeBuild: ./scripts/bundle.mjs
+win:
+  icon: assets/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AgentDesk

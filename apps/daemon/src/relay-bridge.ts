@@ -31,9 +31,9 @@ function cfAccessCredentials(cfAccessClientId?: string, cfAccessClientSecret?: s
   return { cfAccessClientId, cfAccessClientSecret };
 }
 
-export function relayFromEnv(): RelayBridgeOptions | undefined {
-  const { AGENTDESK_RELAY_URL: url, AGENTDESK_RELAY_TOKEN: token } = process.env;
-  const access = cfAccessCredentials(process.env.AGENTDESK_CF_ACCESS_CLIENT_ID, process.env.AGENTDESK_CF_ACCESS_CLIENT_SECRET);
+export function relayFromEnv(env: NodeJS.ProcessEnv = process.env): RelayBridgeOptions | undefined {
+  const { AGENTDESK_RELAY_URL: url, AGENTDESK_RELAY_TOKEN: token } = env;
+  const access = cfAccessCredentials(env.AGENTDESK_CF_ACCESS_CLIENT_ID, env.AGENTDESK_CF_ACCESS_CLIENT_SECRET);
   if (!url && !token && !access) return undefined;
   if (!url || !token) throw new Error('Set both AGENTDESK_RELAY_URL and AGENTDESK_RELAY_TOKEN');
   return { url, token, ...access };

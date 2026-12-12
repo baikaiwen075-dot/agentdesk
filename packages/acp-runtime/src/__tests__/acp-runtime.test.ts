@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import * as spawner from '../spawner.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentEventSchema, type AgentEvent, type PermissionDecision, type ProviderManifest } from '@agentdesk/shared';
@@ -92,6 +92,30 @@ describe('provider manifests and discovery', () => {
 });
 
 describe('safe executable and terminal resolution', () => {
+  it('prefers standalone Node under Electron and isolates fallback mode to the shim child', () => temporaryDir(async dir => {
+    const shim = join(dir, 'cli.cmd');
+    const script = join(dir, 'cli.cjs');
+    await writeFile(shim, '@node "%~dp0\\cli.cjs" %*');
+    await writeFile(script, 'process.stdout.write(process.env.ELECTRON_RUN_AS_NODE ?? "native")');
+    const empty = { PATH: dir, ProgramFiles: dir };
+    expect(spawner.resolveNodeExecutable(empty)).toEqual({ executable: process.execPath });
+    Object.defineProperty(process.versions, 'electron', { value: '45.7.0', configurable: true });
+    try {
+      const real = resolveExecutable(shim, { PATH: '"' + dirname(process.execPath) + '"' });
+      expect(real.executable).toBe(join(dirname(process.execPath), process.platform === 'win32' ? 'node.exe' : 'node'));
+      expect(real.runAsNode).toBeUndefined();
+      const fallback = resolveExecutable(shim, empty);
+      expect(fallback).toEqual({ executable: process.execPath, runAsNode: true, prefixArgs: [script], resolvedPath: shim });
+      for (const target of [fallback, real, resolveExecutable(process.execPath)]) {
+        const child = spawner.spawnResolved(target, target.prefixArgs.length ? [] : [script], { env: { ELECTRON_RUN_AS_NODE: '0' } });
+        let output = '';
+        child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+        expect((await once(child, 'close'))[0]).toBe(0);
+        expect(output).toBe(target.runAsNode ? '1' : 'native');
+      }
+    } finally { Reflect.deleteProperty(process.versions, 'electron'); }
+  }));
+
   it.each(['cmd', 'ps1'])('requires a Node shebang for extensionless %s targets', (ext) => temporaryDir(async (dir) => {
     const shim = join(dir, 'tsc.' + ext);
     const entry = join(dir, 'tsc');

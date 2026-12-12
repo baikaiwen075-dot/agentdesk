@@ -1,0 +1,26 @@
+{
+  "name": "@agentdesk/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AgentDesk Windows desktop shell (Electron + system tray + managed local daemon)",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bundle": "node ./scripts/bundle.mjs",
+    "start": "pnpm run bundle && electron .",
+    "pack:win": "pnpm run bundle && electron-builder --win --dir",
+    "dist:win": "pnpm run bundle && electron-builder --win nsis portable",
+    "clean": "node -e \"const fs=require('node:fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.rmSync('release',{recursive:true,force:true});\""
+  },
+  "dependencies": {
+    "@agentdesk/daemon": "workspace:*",
+    "@agentdesk/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.25.12"
+  }
+}

@@ -1,16 +1,26 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { accessSync, closeSync, constants, openSync, readFileSync, readSync, statSync } from 'node:fs';
-import { basename, delimiter, dirname, extname, join, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
+import { inheritedEnvironment, nodeShimRuntime, UTF8_PROCESS_ENV, type NodeExecutable } from '@agentdesk/shared';
 import { killWindowsTree, trackWindowsTree } from './windows-tree.js';
 
 const windows = process.platform === 'win32';
 
-export interface ResolvedExecutable {
-  executable: string;
+export interface ResolvedExecutable extends NodeExecutable {
   prefixArgs: string[];
   resolvedPath: string;
+}
+
+export function resolveNodeExecutable(env: NodeJS.ProcessEnv): NodeExecutable {
+  return nodeShimRuntime(env, process, (dir, name) => {
+    if (!isAbsolute(dir)) return;
+    const file = join(dir, name);
+    try {
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch { /* Ignore inaccessible PATH entries. */ }
+  });
 }
 
 export interface SpawnOptions {
@@ -88,7 +98,7 @@ export function resolveExecutable(command: string, env: NodeJS.ProcessEnv = proc
       const resolvedPath = resolve(dir.replace(/^"|"$/g, ''), command + suffix);
       if (!statSync(resolvedPath, { throwIfNoEntry: false })?.isFile()) continue;
       if (/\.(cmd|bat|ps1)$/i.test(resolvedPath)) {
-        return { executable: process.execPath, prefixArgs: [shimEntry(resolvedPath)], resolvedPath };
+        return { ...resolveNodeExecutable(env), prefixArgs: [shimEntry(resolvedPath)], resolvedPath };
       }
       if (windows) {
         if (!/\.exe$/i.test(resolvedPath) || /^cmd\.exe$/i.test(basename(resolvedPath))) {
@@ -107,8 +117,11 @@ export function spawnResolved(
   target: ResolvedExecutable, args: readonly string[], opts: SpawnOptions,
 ): ChildProcessWithoutNullStreams {
   const startedAt = Date.now();
+  const env = environment(opts.env);
+  if (target.runAsNode) env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(target.executable, [...target.prefixArgs, ...args], {
-    cwd: opts.cwd, env: environment(opts.env), stdio: 'pipe',
+    cwd: opts.cwd, env, stdio: 'pipe',
     shell: false, windowsHide: true, detached: !windows,
   });
   if (windows) trackWindowsTree(child, startedAt);

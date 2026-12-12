@@ -15,6 +15,21 @@ const read = (path: string) => readFileSync(path, 'utf8');
 const head = (path: string) => git(path, 'rev-parse', 'HEAD').trimEnd();
 const status = (path: string) => git(path, 'status', '--porcelain');
 
+it.runIf(process.platform === 'win32')('uses Node for Electron hook shims without affecting the following native hook', async () => {
+  const root = temporaryDirectory();
+  write(join(root, 'test.cmd'), '@node "%~dp0\\hook.cjs" %*');
+  write(join(root, 'test.ps1'), '& node "$basedir/hook.cjs" $args');
+  write(join(root, 'hook.cjs'), 'require("node:fs").appendFileSync("out", process.env.ELECTRON_RUN_AS_NODE ?? "native")');
+  Object.defineProperty(process.versions, 'electron', { value: '45.7.0', configurable: true });
+  try {
+    await runHooks('setup', { setup: [
+      { command: 'test.cmd', args: [] }, { command: process.execPath, args: ['hook.cjs'] },
+    ], cleanup: [] }, root, { PATH: root, ProgramFiles: root });
+    await runHooks('setup', { setup: [{ command: 'test.ps1', args: [] }], cleanup: [] }, root, { PATH: dirname(process.execPath) });
+    expect(read(join(root, 'out'))).toBe('1nativenative');
+  } finally { Reflect.deleteProperty(process.versions, 'electron'); }
+});
+
 describe('project repository registration', () => {
   it('inspects missing paths, plain files, empty folders, unborn branches and existing roots without writing', async () => {
     const root = temporaryDirectory();
