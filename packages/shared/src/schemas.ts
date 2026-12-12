@@ -71,6 +71,10 @@ export const TokenUsageSchema = z.object({
   outputTokens: count,
   cacheReadTokens: count.optional(),
   cacheWriteTokens: count.optional(),
+  contextUsed: count.optional(),
+  contextSize: count.optional(),
+  /** Increment since the previous cumulative USD reading in this session. */
+  directCostUsd: usd.optional(),
 }).strict();
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 
@@ -115,7 +119,10 @@ export type AgentEventKind = z.infer<typeof AgentEventKindSchema>;
 
 export const AgentEventSchema = z.discriminatedUnion('kind', [
   z.object({ ...eventContext, kind: z.literal('status'), status: TaskStatusSchema }).strict(),
-  z.object({ ...eventContext, kind: z.literal('message'), text: z.string() }).strict(),
+  z.object({
+    ...eventContext, kind: z.literal('message'), text: z.string(),
+    channel: z.enum(['output', 'thought', 'plan']).optional(),
+  }).strict(),
   z.object({
     ...eventContext, kind: z.literal('tool_call'), callId: text, name: text, input: jsonValue,
   }).strict(),

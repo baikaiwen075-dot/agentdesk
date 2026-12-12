@@ -14,6 +14,8 @@ configTargets:
   mcpFormat: gemini-json
 defaults:
   billingMode: api
+  # Estimate for Gemini 3.1 Pro Preview, standard prompts up to 200k tokens.
+  pricingPer1MTokens: { inputUsd: 2, outputUsd: 12, cacheReadUsd: 0.20 }
   dataPolicy: private
 probe:
   command: gemini

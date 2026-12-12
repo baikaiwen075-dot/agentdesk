@@ -1,6 +1,8 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { promisify } from 'node:util';
 import { readFileSync, statSync } from 'node:fs';
-import { delimiter, dirname, extname, resolve } from 'node:path';
+import { delimiter, dirname, extname, join, resolve } from 'node:path';
 import { inheritedEnvironment, UTF8_PROCESS_ENV, WorktreeError, type WorktreeHookConfig } from '@agentdesk/shared';
 
 function hookCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): string[] {
@@ -26,20 +28,66 @@ function hookCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): stri
   return [command];
 }
 
+export interface HookOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  idleTimeoutMs?: number;
+  /** The orchestrator supplies the native tree fallback for restricted Windows sessions. */
+  killTree?: (child: ChildProcess) => Promise<void>;
+}
+
+async function terminateHook(child: ChildProcess) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      await promisify(execFile)(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+        ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true, shell: false, timeout: 10_000,
+          env: { ...inheritedEnvironment(process.env), ...UTF8_PROCESS_ENV },
+        });
+    } catch { child.kill('SIGKILL'); }
+  } else {
+    try { process.kill(-child.pid, 'SIGKILL'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+  }
+}
+
 export async function runHooks(
   phase: keyof WorktreeHookConfig, hooks: WorktreeHookConfig | undefined, path: string, extraEnv?: NodeJS.ProcessEnv,
+  options: HookOptions = {},
 ): Promise<void> {
+  const { signal, timeoutMs, idleTimeoutMs = 600_000, killTree = terminateHook } = options;
+  signal?.throwIfAborted();
   const env = {
     ...inheritedEnvironment(process.env), AGENTDESK_WORKTREE_PATH: path, ...extraEnv,
     ...UTF8_PROCESS_ENV, GIT_TERMINAL_PROMPT: '0',
   };
   for (const hook of hooks?.[phase] ?? []) {
     const [command, ...prefix] = hookCommand(hook.command, path, env);
-    await new Promise<void>((done, fail) => {
-      const child = spawn(command!, [...prefix, ...hook.args], { cwd: path, env, stdio: 'ignore', shell: false, windowsHide: true });
-      const failed = (reason: string) => fail(new WorktreeError(path, `Worktree ${phase} hook failed: ${hook.command} (${reason})`));
-      child.once('error', (error) => failed(error.message));
-      child.once('close', (code, signal) => code === 0 ? done() : failed(signal ?? 'exit ' + code));
+    const child = spawn(command!, [...prefix, ...hook.args], {
+      cwd: path, env, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32',
     });
+    const closed = once(child, 'close');
+    let stop: Promise<void> | undefined;
+    const abort = () => { stop ??= killTree(child); };
+    const idle = setTimeout(abort, idleTimeoutMs);
+    const deadline = timeoutMs === undefined ? undefined : setTimeout(abort, timeoutMs);
+    child.stdout.on('data', () => idle.refresh());
+    child.stderr.on('data', () => idle.refresh());
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      const [code, reason] = await closed;
+      await stop;
+      signal?.throwIfAborted();
+      if (stop) throw new Error('timed out');
+      if (code !== 0) throw new Error(String(reason ?? 'exit ' + code));
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw new WorktreeError(path, 'Worktree ' + phase + ' hook failed: ' + hook.command + ' (' + String(cause) + ')', { cause });
+    } finally {
+      signal?.removeEventListener('abort', abort);
+      clearTimeout(idle);
+      clearTimeout(deadline);
+    }
   }
 }

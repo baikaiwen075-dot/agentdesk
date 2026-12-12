@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { WorktreeError } from '@agentdesk/shared';
 import { describe, expect, it, vi } from 'vitest';
-import { git as runGit } from '../git.js';
+import { git as runGit, withFileLock } from '../git.js';
 import { runHooks } from '../hooks.js';
 import { allocateFreePort, resolveWorktreePath, WorktreeManager } from '../index.js';
 import { git, gitFixture, temporaryDirectory, write } from './git-fixture.js';
@@ -41,6 +41,95 @@ describe('worktree paths and ports', () => {
 });
 
 describe('real Git worktrees', () => {
+  it('reclaims dead and old corrupt locks and serializes contenders behind a live owner', async () => {
+    const file = join(temporaryDirectory(), 'metadata.lock');
+    const dead = 2147483647;
+    expect(() => process.kill(dead, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    write(file, JSON.stringify({ pid: dead, createdAt: Date.now(), nonce: 'dead' }));
+    const start = Date.now();
+    await withFileLock(file, async () => {
+      expect(Date.now() - start).toBeLessThan(1000);
+      expect(JSON.parse(read(file))).toMatchObject({ pid: process.pid, nonce: expect.any(String), createdAt: expect.any(Number) });
+    });
+    write(file, '');
+    utimesSync(file, 1, 1);
+    const order: string[] = [];
+    await Promise.all([1, 2].map((n) => withFileLock(file, async () => {
+      const held = read(file);
+      order.push('start' + n);
+      await new Promise((done) => setTimeout(done, 60));
+      expect(read(file)).toBe(held);
+      order.push('end' + n);
+    })));
+    expect(order).toEqual(['start1', 'end1', 'start2', 'end2']);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('isolates two marker blocks from main and siblings and restores inherited and local ignores', async () => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const opted = join(root, 'user ignore');
+    write(opted, '/keep-private\n');
+    git(repoPath, 'config', 'core.excludesFile', opted);
+    const a = (await manager.createWorktree({ repoPath, worktreeRoot, taskId: 'a' })).worktree.path;
+    const b = (await manager.createWorktree({ repoPath, worktreeRoot, taskId: 'b' })).worktree.path;
+    const paths = [repoPath, a, b];
+    for (const path of paths) {
+      write(join(path, 'AGENTS.md'), 'local');
+      write(join(path, 'keep-private'), 'ignored');
+    }
+    const file = join(git(a, 'rev-parse', '--absolute-git-dir').trimEnd(), 'agentdesk-exclude');
+    await manager.registerPrivateExcludes(a, ['AGENTS.md'], 'one');
+    await manager.registerPrivateExcludes(a, ['.mcp.json'], 'two');
+    expect(paths.map(status)).toEqual(['?? AGENTS.md\n', '', '?? AGENTS.md\n']);
+    expect(read(file)).toContain('/keep-private');
+    await manager.unregisterPrivateExcludes(a, 'two');
+    expect(status(a)).toBe('');
+    await manager.unregisterPrivateExcludes(a, 'one');
+    expect(existsSync(file)).toBe(false);
+    expect(status(a)).toBe('?? AGENTS.md\n');
+    expect(git(a, 'config', '--get', 'core.excludesFile').trimEnd()).toBe(opted);
+    const prior = join(root, 'previous');
+    write(prior, '/keep-private');
+    git(a, 'config', '--worktree', 'core.excludesFile', prior);
+    await manager.registerPrivateExcludes(a, ['AGENTS.md'], 'local');
+    expect(status(a)).toBe('');
+    await manager.unregisterPrivateExcludes(a, 'local');
+    expect(git(a, 'config', '--worktree', '--get-all', 'core.excludesFile').trimEnd()).toBe(prior);
+    expect(read(prior)).toBe('/keep-private');
+  }, 20_000);
+
+  it('rejects deletion when the branch advances after merge or inside a cleanup hook', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const { worktree } = await manager.createWorktree({ repoPath, worktreeRoot, taskId: 'receipt' });
+    write(join(worktree.path, 'reviewed'), 'ok');
+    await manager.checkpointWorktree(worktree, 'reviewed');
+    const expectedCommit = head(worktree.path);
+    await manager.mergeWorktree({ repoPath, worktree, targetBranch: 'main', strategy: 'squash',
+      expectedSource: expectedCommit, commitMessage: 'squashed' });
+    const opts = { deleteBranch: true, expectedCommit };
+    await expect(manager.removeWorktree(worktree, { ...opts, hooks: { setup: [], cleanup: [
+      { command: 'git', args: ['commit', '--allow-empty', '-qm', 'unmerged'] },
+    ] } })).rejects.toThrow(/changed since merge/);
+    const extra = head(worktree.path);
+    expect(extra).not.toBe(expectedCommit);
+    await expect(manager.removeWorktree(worktree, opts)).rejects.toBeInstanceOf(WorktreeError);
+    expect(await manager.branchTip(repoPath, worktree.branch)).toBe(extra);
+    expect(existsSync(worktree.path)).toBe(true);
+  }, 25_000);
+
+  it('times out hanging setup and cleanup hooks without losing an existing checkout', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const opts = { repoPath, worktreeRoot, taskId: 'hang' };
+    const hang = { command: process.execPath, args: ['-e', 'setInterval(()=>{},10000)'] };
+    await expect(manager.createWorktree({ ...opts, hooks: { setup: [hang], cleanup: [] }, timeoutMs: 150 }))
+      .rejects.toThrow(/setup hook failed.*timed out/);
+    expect(await manager.listWorktrees(repoPath)).toHaveLength(1);
+    const { worktree } = await manager.createWorktree(opts);
+    await expect(manager.removeWorktree(worktree, { hooks: { setup: [], cleanup: [hang] }, idleTimeoutMs: 150 }))
+      .rejects.toThrow(/cleanup hook failed.*timed out/);
+    expect(head(worktree.path)).toBe(worktree.baseCommit);
+  }, 20_000);
+
   it.each(['.mcp.json', 'managed/removed file.json'])('rejects intermediate private history for %s but allows a clean squash', async (name) => {
     const { repoPath, worktreeRoot } = gitFixture();
     const { worktree } = await manager.createWorktree({ repoPath, worktreeRoot, taskId: 'history' });
@@ -128,9 +217,11 @@ describe('real Git worktrees', () => {
       expect(await manager.getDiff(worktree.path)).toEqual({ isClean: true, patch: '', files: [] });
       expect(read(join(worktree.path, '.gitignore'))).toBe('# Project excludes\n');
     }));
-    const blocks = read(exclude);
-    for (const id of ids) expect(blocks.split('# agentdesk:begin ' + id)).toHaveLength(2);
-    expect(blocks).toContain(original);
+    expect(read(exclude)).toBe(original);
+    for (const [i, { worktree }] of trees.entries()) {
+      const privateFile = git(worktree.path, 'config', '--worktree', '--get', 'core.excludesFile').trimEnd();
+      expect(read(privateFile).match(/^# agentdesk:begin .+$/gm)).toEqual(['# agentdesk:begin ' + ids[i]]);
+    }
 
     const [feature, conflict, integration] = trees.map((item) => item.worktree);
     const path = feature!.path;

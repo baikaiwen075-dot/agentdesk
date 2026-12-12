@@ -156,6 +156,24 @@ describe('Codex TOML', () => {
 });
 
 describe('provider configuration', () => {
+  it('recovers a dead compile lock immediately but leaves a live owner or new partial write alone', () => {
+    const opts = { ...workspaceFixture(), provider: manifests[1]! };
+    const file = join(opts.runtimeDir, '.agentdesk-compile.lock');
+    const dead = 2147483647;
+    expect(() => process.kill(dead, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    write(file, JSON.stringify({ pid: dead, createdAt: Date.now(), nonce: 'crashed' }));
+    const start = Date.now();
+    expect(compileWorkspaceConfig(opts).providerId).toBe('codex');
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(existsSync(file)).toBe(false);
+    for (const value of ['', JSON.stringify({ pid: process.pid, createdAt: 1, nonce: 'live' })]) {
+      write(file, value);
+      expect(() => compileWorkspaceConfig(opts)).toThrow(/lock is busy/);
+      expect(() => revokeWorkspaceConfig(opts.worktreePath, opts.runtimeDir)).toThrow(/lock is busy/);
+      expect(read(file)).toBe(value);
+    }
+  });
+
   it.each(manifests)('compiles $id with its shipped manifest and a readable directory link', (provider) => {
     const opts = { ...workspaceFixture(), provider };
     const result = compileWorkspaceConfig(opts);
@@ -207,9 +225,10 @@ describe('provider configuration', () => {
         break;
       case 'dsh-cordis-yaml': {
         expect(result.generatedFiles).toEqual([rulesFile]);
-        const home = join(opts.runtimeDir, 'dsh-home');
-        expect(envOverrides).toEqual({ DSH_HOME: home });
-        expect(parseYaml(read(join(home, 'cordis.patch.yml')))).toEqual([
+        const patch = join(opts.runtimeDir, 'dsh', 'cordis.patch.yml');
+        expect(envOverrides).not.toHaveProperty('DSH_HOME');
+        expect(result.extraArgs).toEqual(['--patch', patch]);
+        expect(parseYaml(read(patch))).toEqual([
           { id: 'mcp-github', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'github', transport: 'stdio', ...local } },
           { id: 'mcp-docs', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'docs', transport: 'streamable-http', ...remote } },
         ]);

@@ -19,8 +19,14 @@ export type OrchestrationMessage =
 
 export interface SessionOptions {
   adapterFactory?: AdapterFactory;
+  timeoutMs?: number;
+  idleTimeoutMs?: number;
   approvalTimeoutMs?: number;
   accountPolicies?: Readonly<Record<string, DataPolicy>>;
+}
+
+export class AgentTurnError extends Error {
+  constructor(readonly status: 'failed' | 'cancelled') { super('Agent session ' + status); }
 }
 
 interface Turn {
@@ -81,9 +87,11 @@ export class AgentSessions {
     this.emit({ type: 'event_push', event: stored.event });
   }
 
-  private recordUsage(turn: Turn, event: Extract<AgentEvent, { kind: 'usage' }>, adapter: AgentAdapter) {
+  private recordUsage(turn: Turn, event: Extract<AgentEvent, { kind: 'usage' }>, adapter: AgentAdapter, direct: boolean) {
     const { billingMode, pricingPer1MTokens } = turn.provider.defaults;
-    const estimatedCostUsd = billingMode === 'api' ? calculateUsageCostUsd(event.usage, pricingPer1MTokens) : undefined;
+    // A final token breakdown often follows the cumulative cost frame for the same turn.
+    const estimatedCostUsd = billingMode !== 'api' ? undefined
+      : direct ? event.usage.directCostUsd ?? 0 : calculateUsageCostUsd(event.usage, pricingPer1MTokens);
     const stored = this.store.transaction(() => {
       const stored = this.store.appendEvent(event);
       this.store.recordUsage({
@@ -97,7 +105,7 @@ export class AgentSessions {
     return estimatedCostUsd;
   }
 
-  diagnostic(taskId: string, message: string, level: 'info' | 'error' = 'info') {
+  diagnostic(taskId: string, message: string, level: 'info' | 'warning' | 'error' = 'info') {
     this.push({ taskId, sessionId: 'orchestrator', timestamp: now(), kind: 'diagnostic', level, message });
   }
 
@@ -158,6 +166,11 @@ export class AgentSessions {
     const handled = new Set<string>();
     const waiting = new Set<Promise<PermissionDecision>>();
     let budgetPause: Promise<boolean> | undefined;
+    const requiresCost = task.budgetLimitUsd !== undefined && provider.defaults.billingMode === 'api'
+      && !provider.defaults.pricingPer1MTokens;
+    const unpriced = 'Cannot enforce API budget for ' + provider.id + ' without pricingPer1MTokens or direct USD cost';
+    let direct = false;
+    if (requiresCost) this.diagnostic(taskId, unpriced, 'warning');
     let id: string;
     const onPermissionRequest = (request: PermissionRequest, adapterSignal: AbortSignal = signal) => {
       if (request.taskId !== taskId || request.sessionId !== id) throw new Error('Invalid permission identity');
@@ -169,6 +182,7 @@ export class AgentSessions {
         });
         // Process preceding usage frames before authorizing the next tool.
         await setImmediate();
+        if (requiresCost && !direct) return deny(unpriced);
         if (budgetPause && !await budgetPause) return deny('Task budget exceeded');
         const decision = await this.permission(turn, request, toolSignal);
         if (decision.decision !== 'allow') return decision;
@@ -189,6 +203,7 @@ export class AgentSessions {
     let providerSessionId: string | undefined;
     const options: AdapterOptions = {
       manifest: provider, signal, onPermissionRequest, spawnOptions: { env: config.envOverrides },
+      timeoutMs: this.options.timeoutMs, idleTimeoutMs: this.options.idleTimeoutMs, extraArgs: config.extraArgs,
       onProviderSessionId: (value) => { providerSessionId = value; },
     };
     const adapter = this.options.adapterFactory?.(provider, options)
@@ -215,15 +230,18 @@ export class AgentSessions {
         sum + (r.billingMode === 'api' ? r.estimatedCostUsd ?? 0 : 0), 0);
       let approvedCost = task.budgetLimitUsd;
       while (queue.length) {
+        direct = false;
         signal.throwIfAborted();
         for await (const event of adapter.prompt(id, queue.shift()!)) {
           if (event.sessionId !== id || event.taskId !== taskId) throw new Error('Invalid event identity');
-          const estimatedCostUsd = event.kind === 'usage' ? this.recordUsage(turn, event, adapter) : undefined;
+          if (event.kind === 'usage' && event.usage.directCostUsd !== undefined) direct = true;
+          const estimatedCostUsd = event.kind === 'usage' ? this.recordUsage(turn, event, adapter, direct) : undefined;
           if (event.kind !== 'usage') this.push(event);
           if (signal.aborted) continue;
-          if (event.kind === 'message' && turn.readOnly) response += event.text;
+          if (event.kind === 'message' && turn.readOnly && (!event.channel || event.channel === 'output')) response += event.text;
           if (event.kind === 'status' && (event.status === 'failed' || event.status === 'cancelled')) {
-            throw new Error('Agent session ' + event.status);
+            if (event.status === 'cancelled') exitCode = 130;
+            throw new AgentTurnError(event.status);
           }
           // Some injected adapters expose only the stream and decidePermission().
           if (event.kind === 'permission_request' && !handled.has(event.id)) {
@@ -245,6 +263,7 @@ export class AgentSessions {
             approvedCost = cost;
           }
         }
+        if (requiresCost && !direct && !signal.aborted) throw new Error(unpriced);
       }
       signal.throwIfAborted();
       exitCode = 0;

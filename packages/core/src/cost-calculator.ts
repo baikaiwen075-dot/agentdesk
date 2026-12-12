@@ -8,6 +8,7 @@ import type { StoredUsageRecord } from './store.js';
 export function calculateUsageCostUsd(
   usage: TokenUsage, pricing?: ProviderManifest['defaults']['pricingPer1MTokens'],
 ): number | undefined {
+  if (usage.directCostUsd !== undefined) return usage.directCostUsd;
   if (!pricing) return undefined;
   return (usage.inputTokens * pricing.inputUsd + usage.outputTokens * pricing.outputUsd
     + (usage.cacheReadTokens ?? 0) * (pricing.cacheReadUsd ?? pricing.inputUsd)

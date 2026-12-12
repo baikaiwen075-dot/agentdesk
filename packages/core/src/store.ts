@@ -125,7 +125,13 @@ export class AgentDeskStore {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     this.db.exec(schema);
-    this.transaction(() => this.migrateTasks());
+    this.transaction(() => {
+      this.migrateTasks();
+      const columns = new Set(this.db.prepare('PRAGMA table_info(usage_records)').all().map((row) => row.name));
+      if (!columns.has('context_used')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_used INTEGER');
+      if (!columns.has('context_size')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_size INTEGER');
+      if (!columns.has('direct_cost_usd')) this.db.exec('ALTER TABLE usage_records ADD COLUMN direct_cost_usd REAL');
+    });
   }
 
   private migrateTasks() {
@@ -355,9 +361,9 @@ export class AgentDeskStore {
       ...input, id: input.id ?? randomUUID(), recordedAt: input.recordedAt ?? now(), source: input.source ?? 'acp',
     });
     const u = r.usage;
-    this.run('INSERT INTO usage_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', r.id, r.projectId, r.taskId,
+    this.run('INSERT INTO usage_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', r.id, r.projectId, r.taskId,
       r.sessionId, r.providerId, r.model, r.billingMode, u.inputTokens, u.outputTokens, u.cacheReadTokens,
-      u.cacheWriteTokens, r.estimatedCostUsd, r.source, r.recordedAt);
+      u.cacheWriteTokens, r.estimatedCostUsd, r.source, r.recordedAt, u.contextUsed, u.contextSize, u.directCostUsd);
     return r;
   }
 
@@ -367,8 +373,10 @@ export class AgentDeskStore {
       AND (? IS NULL OR task_id=?) AND (? IS NULL OR provider_id=?) ORDER BY rowid`)
       .all(projectId, projectId, taskId, taskId, providerId, providerId);
     return rows.map((row) => {
-      const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, ...rest } = decode(row);
-      return usageSchema.parse({ ...rest, usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } });
+      const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, contextUsed, contextSize, directCostUsd, ...rest } = decode(row);
+      return usageSchema.parse({ ...rest, usage: {
+        inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, contextUsed, contextSize, directCostUsd,
+      } });
     });
   }
 

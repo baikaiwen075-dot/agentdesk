@@ -36,6 +36,14 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
   if (method === 'session/prompt') {
     let text = params.prompt[0].text;
     if (text.startsWith('Read-only planning')) {
+      send({
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Drafting { broken: json } before output' } } },
+      });
+      send({
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'plan', entries: [{ content: 'Step 1 { plan: noise }' }] } },
+      });
       const spec = { projectId: 'untrusted', subtasks: ['a', 'b'].map((name) => ({
         id: name, title: name, prompt: name, providerId: 'mock', writeScope: ['same'],
       })) };
@@ -45,6 +53,10 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
     }
     if (text.startsWith('Read-only code review')) {
       if (!text.includes('diff --git') || !text.includes('+written')) process.exit(4);
+      if (process.env.MOCK_REVIEW_STOP) {
+        reply(id, { stopReason: process.env.MOCK_REVIEW_STOP });
+        continue;
+      }
       message('Reviewed the unified diff');
       requestExternalRead(id);
       continue;
@@ -68,6 +80,15 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
       first = false;
     }
     if (text === 'no changes') { finish(id); continue; }
+    if (text.startsWith('stop:')) { reply(id, { stopReason: text.slice(5) }); continue; }
+    if (text === 'direct-cost') {
+      send({
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'usage_update', size: 16_384, used: 512, cost: { currency: 'USD', amount: 0.75 } } },
+      });
+      finish(id);
+      continue;
+    }
     if (text === 'broken') process.exit(3);
     if (text === 'dependent' && !existsSync('parent.txt')) process.exit(7);
     if (!/^[a-z]+$/.test(text)) process.exit(6);

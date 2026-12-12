@@ -1,14 +1,23 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
 
 const execute = promisify(execFile);
 const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
 
+interface Lifetime { startedAt: number; exitedAt?: number }
+const lifetimes = new WeakMap<ChildProcess, Lifetime>();
+
+export function trackWindowsTree(child: ChildProcess, startedAt: number): void {
+  const lifetime: Lifetime = { startedAt };
+  lifetimes.set(child, lifetime);
+  child.once('exit', () => { lifetime.exitedAt = Date.now(); });
+}
+
 // Some restricted Windows sessions cannot use taskkill's WMI query. Tool Help
-// still exposes parent IDs. This fixed script receives only a numeric PID.
+// retains parent IDs on surviving processes even after the parent has exited.
+// Bound direct descendants by the observed root lifetime to avoid PID reuse.
 const snapshot = String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -30,7 +39,7 @@ public static class AgentDeskTree {
   [DllImport("kernel32.dll")] static extern bool Process32FirstW(IntPtr handle, ref Entry entry);
   [DllImport("kernel32.dll")] static extern bool Process32NextW(IntPtr handle, ref Entry entry);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-  public static List<uint> Descendants(uint root) {
+  public static void Terminate(uint root, long start, long end) {
     var handle = CreateToolhelp32Snapshot(2, 0);
     if (handle == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
     var tree = new Dictionary<uint, List<uint>>();
@@ -43,62 +52,68 @@ public static class AgentDeskTree {
       } while (Process32NextW(handle, ref entry));
     } finally { CloseHandle(handle); }
     var started = new Dictionary<uint, DateTime>();
-    using (var parent = Process.GetProcessById((int)root)) started[root] = parent.StartTime;
+    started[root] = DateTimeOffset.FromUnixTimeMilliseconds(start).UtcDateTime;
+    var last = DateTimeOffset.FromUnixTimeMilliseconds(end + 1).UtcDateTime;
+    var processes = new List<Process>();
     var ids = new List<uint> { root };
+    if (end == 0) {
+      try {
+        var parent = Process.GetProcessById((int)root);
+        var pinned = parent.Handle;
+        if (parent.StartTime.ToUniversalTime() < started[root]) throw new Exception("Root PID changed");
+        started[root] = parent.StartTime.ToUniversalTime();
+        processes.Add(parent);
+      } catch (ArgumentException) { /* exited during snapshot */ }
+        catch (InvalidOperationException) { /* exited during snapshot */ }
+    }
     for (int i = 0; i < ids.Count; ++i) {
       if (!tree.ContainsKey(ids[i])) continue;
       foreach (var child in tree[ids[i]]) {
         if (started.ContainsKey(child)) continue;
         try {
-          using (var process = Process.GetProcessById((int)child)) {
-            // A stale parent PID can refer to a new, unrelated process.
-            if (process.StartTime < started[ids[i]]) continue;
-            started[child] = process.StartTime;
-            ids.Add(child);
-          }
+          var process = Process.GetProcessById((int)child);
+          // Retain a process handle through termination, not just a reusable PID.
+          var pinned = process.Handle;
+          var time = process.StartTime.ToUniversalTime();
+          if (time < started[ids[i]] || (i == 0 && end != 0 && time >= last)) continue;
+          started[child] = time;
+          ids.Add(child);
+          processes.Add(process);
         } catch (ArgumentException) { /* already exited */ }
           catch (InvalidOperationException) { /* already exited */ }
       }
     }
-    ids.RemoveAt(0);
-    return ids;
+    foreach (var process in processes) {
+      try {
+        if (!process.HasExited) process.Kill();
+        if (!process.WaitForExit(5000)) throw new Exception("Process termination timed out");
+      } catch (InvalidOperationException) { /* already exited */ }
+      finally { process.Dispose(); }
+    }
   }
 }
 '@
-[AgentDeskTree]::Descendants([uint32]$env:AGENTDESK_ROOT_PID)
+[AgentDeskTree]::Terminate([uint32]$env:AGENTDESK_ROOT_PID, [long]$env:AGENTDESK_START, [long]$env:AGENTDESK_END)
 `;
 
-export async function killWindowsTree(pid: number, exited: () => boolean): Promise<void> {
+export async function killWindowsTree(child: ChildProcess, pid: number, exited: () => boolean): Promise<void> {
   const opts = {
     shell: false as const, windowsHide: true, timeout: 10_000,
     env: { ...inheritedEnvironment(process.env), ...UTF8_PROCESS_ENV },
   };
-  try {
-    await execute(join(system32, 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], opts);
-    return;
-  } catch {
-    if (exited()) return;
-  }
-  const powershell = join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', snapshot], {
-    ...opts, env: { ...opts.env, AGENTDESK_ROOT_PID: String(pid) },
-  });
-  if (exited()) return;
-  const descendants = stdout.split(/\r?\n/).filter((line) => /^\d+$/.test(line)).map(Number);
-  for (const target of [pid, ...descendants]) {
-    try { process.kill(target, 'SIGKILL'); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-    }
-  }
-  const deadline = Date.now() + 5000;
-  for (const target of descendants) {
+  if (!exited()) {
     try {
-      while (process.kill(target, 0)) {
-        if (Date.now() >= deadline) throw new Error('Timed out waiting for descendant ' + target);
-        await delay(10);
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-    }
+      await execute(join(system32, 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], opts);
+      return;
+    } catch { /* Tool Help fallback below */ }
   }
+  const lifetime = lifetimes.get(child);
+  if (exited() && !lifetime) return;
+  const powershell = join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', snapshot], {
+    ...opts, env: {
+      ...opts.env, AGENTDESK_ROOT_PID: String(pid), AGENTDESK_START: String(lifetime?.startedAt ?? 0),
+      AGENTDESK_END: String(lifetime?.exitedAt ?? 0),
+    },
+  });
 }

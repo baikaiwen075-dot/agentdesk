@@ -257,7 +257,7 @@ describe('AgentDesk local daemon', () => {
           expect(app.store.listTaskEvents(id).some(({ event }) =>
             event.kind === 'message' && event.text === 'resolved MCP secret')).toBe(true);
           for (const name of ['.mcp.json', 'AGENTS.md', '.agents/skills/docs']) expect(existsSync(join(path, name))).toBe(false);
-          expect(readFileSync(exclude, 'utf8')).not.toContain(id);
+          expect(existsSync(exclude)).toBe(false);
           expect(readdirSync(join(root, 'runtime'))).toEqual([]);
           if (expected === 'reviewing') {
             expect((await app.orchestrator.getTaskDiff(id)).patch).toContain('+written');

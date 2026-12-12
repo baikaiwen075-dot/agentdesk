@@ -7,9 +7,9 @@ import { basename, dirname, join, parse, resolve } from 'node:path';
 import { AgentDeskError, DEFAULT_WORKTREE_ROOT_NAME, WorktreeError, type WorktreeHookConfig, type WorktreeInfo } from '@agentdesk/shared';
 import { branchTip, findCheckout, listWorktrees, removeCheckout, withBranchLock } from './checkout.js';
 import { checkTaskFiles, getDiff, hasUnmergedBase, mergeTree } from './diff.js';
-import { registerPrivateExcludes, unregisterPrivateExcludes, updateExcludes, validateMarker } from './excludes.js';
+import { registerPrivateExcludes, unregisterPrivateExcludes, validateMarker } from './excludes.js';
 import { commonGitDir, git, gitPath, nulFields, withFileLock } from './git.js';
-import { runHooks } from './hooks.js';
+import { runHooks, type HookOptions } from './hooks.js';
 
 interface WorktreePathOptions {
   repoPath: string;
@@ -117,6 +117,12 @@ function canonical(path: string): string {
   return realpathSync.native(path);
 }
 
+// All mutations of an existing task branch take the repository lock first.
+async function withMutationLock<T>(tree: WorktreeInfo, action: () => Promise<T>) {
+  const lock = join(await commonGitDir(tree.repoPath), 'agentdesk-merge.lock');
+  return withFileLock(lock, () => withBranchLock(tree, action));
+}
+
 export class WorktreeManager {
   readonly registerPrivateExcludes = registerPrivateExcludes;
   readonly unregisterPrivateExcludes = unregisterPrivateExcludes;
@@ -156,7 +162,7 @@ export class WorktreeManager {
 
   async checkpointWorktree(worktree: WorktreeInfo, message: string): Promise<void> {
     const { path, branch, baseCommit } = worktree;
-    await withBranchLock(worktree, async () => {
+    await withMutationLock(worktree, async () => {
       if ((await git(path, ['branch', '--show-current'])).trimEnd() !== branch) {
         throw new WorktreeError(path, 'Worktree branch has changed');
       }
@@ -185,15 +191,17 @@ export class WorktreeManager {
     return { gitVersion, isRepo, warnings };
   }
 
-  async createWorktree(opts: WorktreePathOptions & {
+  async createWorktree(opts: WorktreePathOptions & HookOptions & {
     baseBranch?: string; branchName?: string; hooks?: WorktreeHookConfig; extraEnv?: Record<string, string>;
   }): Promise<{ worktree: WorktreeInfo; allocatedPort: number }> {
+    opts.signal?.throwIfAborted();
     const repoPath = canonical(opts.repoPath);
     const path = resolveWorktreePath(opts);
     const branch = opts.branchName ?? 'agentdesk/' + basename(path);
     const checkout = { path, repoPath, branch };
     await mkdir(dirname(path), { recursive: true });
     return withBranchLock(checkout, async () => {
+      opts.signal?.throwIfAborted();
       if (await branchTip(repoPath, branch)) throw new WorktreeError(path, 'Branch already exists: ' + branch);
       try {
         await withFileLock(join(await commonGitDir(repoPath), 'agentdesk-worktree.lock'), async () => {
@@ -203,7 +211,7 @@ export class WorktreeManager {
         const allocatedPort = await allocateFreePort();
         await runHooks('setup', opts.hooks, path, {
           AGENTDESK_PORT: String(allocatedPort), AGENTDESK_TASK_ID: opts.taskId, ...opts.extraEnv,
-        });
+        }, opts);
         return { worktree: { ...checkout, baseCommit }, allocatedPort };
       } catch (cause) {
         if (cause instanceof WorktreeError && /a branch named .* already exists/i.test(cause.message)) throw cause;
@@ -226,10 +234,10 @@ export class WorktreeManager {
   async mergeWorktree(opts: MergeOptions): Promise<string> {
     const { repoPath, targetBranch, worktree } = opts;
     if (targetBranch === worktree.branch) throw new WorktreeError(repoPath, 'Source and target branches must differ');
-    for (const branch of [targetBranch, worktree.branch]) {
-      await git(repoPath, ['show-ref', '--verify', '--', 'refs/heads/' + branch]);
-    }
-    return withFileLock(join(await commonGitDir(repoPath), 'agentdesk-merge.lock'), async () => {
+    return withMutationLock({ ...worktree, repoPath }, async () => {
+      for (const branch of [targetBranch, worktree.branch]) {
+        await git(repoPath, ['show-ref', '--verify', '--', 'refs/heads/' + branch]);
+      }
       const checkout = (await this.listWorktrees(repoPath)).find((tree) => tree.branch === targetBranch);
       const path = checkout?.path ?? repoPath;
       await ensureMergeReady(path);
@@ -248,24 +256,43 @@ export class WorktreeManager {
     });
   }
 
-  async removeWorktree(worktree: WorktreeInfo, opts: {
+  async removeWorktree(worktree: WorktreeInfo, opts: HookOptions & {
     hooks?: WorktreeHookConfig; markerId?: string; deleteBranch?: boolean; force?: boolean;
+    expectedCommit?: string;
   } = {}): Promise<void> {
     const { repoPath, path, branch } = worktree;
     if (opts.markerId !== undefined) validateMarker(path, opts.markerId);
-    await withBranchLock(worktree, async () => {
+    await withMutationLock(worktree, async () => {
+      opts.signal?.throwIfAborted();
+      const checkTip = async () => {
+        const tip = await branchTip(repoPath, branch);
+        if (opts.expectedCommit !== undefined && tip !== opts.expectedCommit) {
+          throw new WorktreeError(path, 'Task branch has changed since merge. Refusing to delete ' + branch);
+        }
+        return tip;
+      };
       const trees = await listWorktrees(repoPath);
       const checkout = await findCheckout(trees, path);
       if (checkout && checkout === trees[0]) throw new WorktreeError(path, 'Cannot remove the primary checkout');
       if (checkout && checkout.branch !== branch) throw new WorktreeError(path, 'Worktree branch has changed');
       const present = checkout !== undefined && existsSync(path);
-      const exclude = opts.markerId !== undefined && await gitPath(present ? path : repoPath, 'info/exclude');
-      if (present) await runHooks('cleanup', opts.hooks, path);
+      if (opts.deleteBranch && opts.expectedCommit !== undefined) await checkTip();
+      if (present) await runHooks('cleanup', opts.hooks, path, undefined, opts);
+      opts.signal?.throwIfAborted();
+      if (opts.deleteBranch && opts.expectedCommit !== undefined) await checkTip();
+      // Git removes the private exclude and config along with the linked metadata.
       await removeCheckout(worktree, opts.force ?? false, present);
-      // Keep generated files ignored until Git has checked for user changes and removed the tree.
-      if (exclude) await updateExcludes(exclude, opts.markerId!);
       await git(repoPath, ['worktree', 'prune']);
-      if (opts.deleteBranch && await branchTip(repoPath, branch)) await git(repoPath, ['branch', '-D', '--', branch]);
+      if (opts.deleteBranch && await checkTip()) {
+        if (opts.expectedCommit === undefined) await git(repoPath, ['branch', '-D', '--', branch]);
+        else {
+          if ((await listWorktrees(repoPath)).some((tree) => tree.branch === branch)) {
+            throw new WorktreeError(path, 'Cannot delete a checked-out branch');
+          }
+          // Compare and delete atomically even against external Git writers that do not take our locks.
+          await git(repoPath, ['update-ref', '--no-deref', '-d', 'refs/heads/' + branch, opts.expectedCommit]);
+        }
+      }
     });
   }
 }

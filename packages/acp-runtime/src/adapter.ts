@@ -7,6 +7,7 @@ import {
   type TaskStatus,
 } from '@agentdesk/shared';
 import { AcpClient } from './acp-client.js';
+import { runWithTimeout, type ExecutionOptions } from './execution.js';
 import {
   agentEvent, extractUsage, normalizeAcpUpdate, normalizeHeadlessLine, normalizePermissionRequest, type EventContext,
 } from './normalizer.js';
@@ -14,10 +15,10 @@ import { probeProvider } from './probe.js';
 import { killProcessTree, spawnSafeProcess, type SpawnOptions } from './spawner.js';
 import { readLines, type Fields } from './wire.js';
 
-export interface AdapterOptions {
+export interface AdapterOptions extends ExecutionOptions {
   manifest: ProviderManifest;
   spawnOptions?: SpawnOptions;
-  signal?: AbortSignal;
+  extraArgs?: readonly string[];
   onProviderSessionId?: (id: string) => void;
   onPermissionRequest?: (
     request: PermissionRequest, signal: AbortSignal,
@@ -25,10 +26,10 @@ export interface AdapterOptions {
 }
 
 export type StartSessionOptions = Parameters<AgentAdapter['startSession']>[0];
-type SessionSpawnOptions = SpawnOptions & { cwd: string };
+type SessionSpawnOptions = SpawnOptions & { cwd: string; extraArgs: readonly string[] };
 
 interface Transport {
-  prompt(prompt: string): Promise<void>;
+  prompt(prompt: string): Promise<void | 'cancelled'>;
   close(cancel: boolean): Promise<void>;
 }
 
@@ -48,8 +49,8 @@ class Session {
     else if (event.kind === 'diagnostic' && this.diagnostics.length < 100) this.diagnostics.push(event);
   }
 
-  diagnostic(message: string): void {
-    this.emit(agentEvent(this.context, { kind: 'diagnostic', level: 'warning', message }));
+  diagnostic(message: string, level: 'warning' | 'error' = 'warning'): void {
+    this.emit(agentEvent(this.context, { kind: 'diagnostic', level, message }));
   }
 
   private status(status: TaskStatus): void {
@@ -94,21 +95,24 @@ class Session {
     this.pending.clear();
   }
 
-  async *run(transport: Transport, prompt: string): AsyncGenerator<AgentEvent> {
+  async *run(transport: Transport, prompt: string, signal?: AbortSignal): AsyncGenerator<AgentEvent> {
     if (this.stream || this.closing) throw new Error('Session busy or closed');
     const stream = this.stream = new Readable({ objectMode: true, read() {} });
     this.controller = new AbortController();
     this.status('running');
     for (const event of this.diagnostics.splice(0)) this.emit(event);
     let failure: unknown;
-    const finished = transport.prompt(prompt).catch((error: unknown) => {
-      if (!this.closing) {
+    let cancelled = false;
+    const finished = transport.prompt(prompt).then((result) => {
+      cancelled = result === 'cancelled';
+    }).catch((error: unknown) => {
+      if (!this.closing && !signal?.aborted) {
         failure = error;
-        this.diagnostic(String(error));
+        this.diagnostic(String(error), 'error');
       }
     }).finally(() => {
       this.abortPending();
-      this.status(this.closing ? 'cancelled' : failure ? 'failed' : 'completed');
+      this.status(this.closing || signal?.aborted || cancelled ? 'cancelled' : failure ? 'failed' : 'completed');
       this.controller = undefined;
       stream.push(null);
     });
@@ -143,10 +147,12 @@ abstract class Adapter implements AgentAdapter {
   protected abstract connect(session: Session, opts: SessionSpawnOptions): Promise<Transport>;
 
   async startSession(options: StartSessionOptions): Promise<string> {
+    this.options.signal?.throwIfAborted();
     assertDataPolicyCompatible(options.projectPolicy ?? 'private', this.manifest.defaults.dataPolicy, options.accountPolicy);
     const sessionId = randomUUID();
     const session = new Session({ taskId: options.taskId, sessionId });
     const transport = await this.connect(session, {
+      extraArgs: options.config.extraArgs ?? this.options.extraArgs ?? [],
       cwd: options.worktree.path, env: { ...this.options.spawnOptions?.env, ...options.config.envOverrides },
     });
     this.sessions.set(sessionId, { session, transport });
@@ -157,7 +163,7 @@ abstract class Adapter implements AgentAdapter {
     const entry = this.sessions.get(sessionId);
     if (!entry) throw new Error('Unknown session: ' + sessionId);
     try {
-      yield* entry.session.run(entry.transport, prompt);
+      yield* entry.session.run(entry.transport, prompt, this.options.signal);
     } finally {
       if (entry.session.closing) this.sessions.delete(sessionId);
     }
@@ -182,16 +188,18 @@ abstract class Adapter implements AgentAdapter {
 
 export class UniversalAcpAdapter extends Adapter {
   protected async connect(session: Session, spawnOptions: SessionSpawnOptions): Promise<Transport> {
-    const { signal } = this.options;
+    const { signal, timeoutMs, idleTimeoutMs } = this.options;
     signal?.throwIfAborted();
     let sessionId: string | undefined;
     let lastUsage: string | undefined;
+    const cursor = { cumulativeUsd: 0 };
     const client = new AcpClient({
-      ...this.manifest.acp, spawnOptions,
+      ...this.manifest.acp, args: [...this.manifest.acp.args, ...spawnOptions.extraArgs], spawnOptions,
+      signal, timeoutMs, idleTimeoutMs,
       onDiagnostic: (line) => session.diagnostic(line),
       onUpdate: (params) => {
         if (!sessionId || params.sessionId !== sessionId) return;
-        for (const event of normalizeAcpUpdate(params, session.context)) {
+        for (const event of normalizeAcpUpdate(params, session.context, cursor)) {
           if (event.kind === 'usage') lastUsage = JSON.stringify(event.usage);
           session.emit(event);
         }
@@ -211,9 +219,13 @@ export class UniversalAcpAdapter extends Adapter {
         async prompt(prompt) {
           lastUsage = undefined;
           const result = await client.prompt({ sessionId: remote.sessionId, prompt });
-          const usage = extractUsage(result);
+          const usage = extractUsage(result, cursor);
           if (usage && JSON.stringify(usage) !== lastUsage) {
             session.emit(agentEvent(session.context, { kind: 'usage', usage }));
+          }
+          if (result.stopReason === 'cancelled') return 'cancelled' as const;
+          if (result.stopReason !== undefined && result.stopReason !== 'end_turn') {
+            throw new Error('ACP prompt stopped: ' + String(result.stopReason));
           }
         },
         close: (cancel) => cancel ? client.cancel(remote) : client.close(),
@@ -234,37 +246,43 @@ export class HeadlessJsonAdapter extends Adapter {
     return probeProvider({ ...this.manifest, probe: { command, args: ['--version'] } });
   }
 
-  protected async connect(session: Session, opts: SpawnOptions): Promise<Transport> {
+  protected async connect(session: Session, opts: SessionSpawnOptions): Promise<Transport> {
     const command = this.manifest.headless;
     if (!command) throw new ProviderUnavailableError(this.manifest.id, 'No headless command configured');
     let child: ChildProcess | undefined;
+    const options = this.options;
+    const close = async () => { if (child) await killProcessTree(child); };
     return {
       async prompt(prompt) {
-        const proc = spawnSafeProcess(command.command, [...command.args, prompt], opts);
+        options.signal?.throwIfAborted();
+        const proc = spawnSafeProcess(command.command, [...command.args, ...opts.extraArgs, prompt], opts);
         child = proc;
         // One invocation is one turn. Claude's final aggregate supersedes the
         // provisional usage on assistant messages, including tool rounds.
         let usage: Extract<AgentEvent, { kind: 'usage' }> | undefined;
+        let failure: string | undefined;
         readLines(proc.stderr, (line) => session.diagnostic(line));
         readLines(proc.stdout, (line) => {
           for (const event of normalizeHeadlessLine(line, session.context)) {
             if (event.kind === 'usage') usage = event;
+            else if (event.kind === 'diagnostic' && event.level === 'error') failure ??= event.message;
             else session.emit(event);
           }
         });
         try {
-          await new Promise<void>((resolve, reject) => {
+          await runWithTimeout('Headless prompt', options, (activity) => new Promise<void>((resolve, reject) => {
+            proc.stdout.on('data', activity);
             proc.once('error', reject);
-            proc.once('close', (code, signal) => code === 0 ? resolve()
-              : reject(new Error('Headless process exited: ' + (signal ?? code))));
+            proc.once('close', (code, signal) => code === 0 && !failure ? resolve()
+              : reject(new Error(failure ?? 'Headless process exited: ' + (signal ?? code))));
             proc.stdin.end();
-          });
+          }), close);
         } finally {
           if (usage) session.emit(usage);
           child = undefined;
         }
       },
-      close: async () => { if (child) await killProcessTree(child); },
+      close,
     };
   }
 }

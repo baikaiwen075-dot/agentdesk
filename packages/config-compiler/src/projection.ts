@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, symlinkSync, unlinkSync,
+  lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from 'node:path';
-import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
+import { inheritedEnvironment, tryClaimLock, UTF8_PROCESS_ENV } from '@agentdesk/shared';
 import { writePrivateFile } from './files.js';
 
 type Content = { file: Buffer } | { link: string };
@@ -109,6 +109,18 @@ function trackedTargets(worktree: string, paths: string[]) {
   return result;
 }
 
+function lockRuntime(runtime: string) {
+  const release = tryClaimLock({
+    create: (key, value) => writeFileSync(key, value, { flag: 'wx', mode: 0o600 }),
+    read: (key) => readFileSync(key, 'utf8'),
+    modified: (key) => statSync(key).mtimeMs,
+    remove: unlinkSync,
+    checkOwner: (pid) => process.kill(pid, 0),
+  }, join(runtime, '.agentdesk-compile.lock'), { pid: process.pid, createdAt: Date.now(), nonce: randomUUID() });
+  if (!release) throw new Error('Workspace configuration lock is busy');
+  return release;
+}
+
 function receiptPath(worktree: string, runtime: string) {
   return join(runtime, '.agentdesk-' + digest(worktree).slice(0, 20) + '.json');
 }
@@ -119,8 +131,7 @@ export function applyProjections(
   if (inside(worktree, runtime)) throw new Error('The runtime directory must be outside the worktree');
   mkdirSync(runtime, { recursive: true, mode: 0o700 });
   const receipt = receiptPath(worktree, runtime);
-  const lock = join(runtime, '.agentdesk-compile.lock');
-  closeSync(openSync(lock, 'wx', 0o600));
+  const release = lockRuntime(runtime);
   try {
     // A digest outside the checkout distinguishes generated JSON from a user's own settings.
     const previous = readOwnership(receipt);
@@ -187,7 +198,7 @@ export function applyProjections(
     }
     return preserve ? instructions : undefined;
   } finally {
-    unlinkSync(lock);
+    release();
   }
 }
 
@@ -198,8 +209,7 @@ export function revokeWorkspaceConfig(worktreePath: string, runtimeDir: string):
   if (inside(worktree, runtime)) throw new Error('The runtime directory must be outside the worktree');
   const receipt = receiptPath(worktree, runtime);
   if (!lstatSync(receipt, { throwIfNoEntry: false })) return [];
-  const lock = join(runtime, '.agentdesk-compile.lock');
-  closeSync(openSync(lock, 'wx', 0o600));
+  const release = lockRuntime(runtime);
   try {
     const owned = readOwnership(receipt);
     const paths = [...owned.keys()].filter((key) => key.startsWith('worktree/')).map((key) => key.slice('worktree/'.length));
@@ -229,6 +239,6 @@ export function revokeWorkspaceConfig(worktreePath: string, runtimeDir: string):
     if (errors.length) throw new AggregateError(errors, 'Could not revoke all workspace projections');
     return retained;
   } finally {
-    unlinkSync(lock);
+    release();
   }
 }

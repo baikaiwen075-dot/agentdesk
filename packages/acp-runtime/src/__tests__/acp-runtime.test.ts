@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,7 @@ import { AgentEventSchema, type AgentEvent, type PermissionDecision, type Provid
 import {
   AcpClient, buildTerminalLaunchSpec, extractUsage, HeadlessJsonAdapter, loadProviderManifests,
   normalizeAcpUpdate, normalizeHeadlessLine, normalizePermissionRequest, probeAllProviders, probeProvider,
-  resolveExecutable, UniversalAcpAdapter,
+  killProcessTree, resolveExecutable, spawnSafeProcess, UniversalAcpAdapter,
 } from '../index.js';
 
 const providersDir = fileURLToPath(new URL('../../../../providers/', import.meta.url));
@@ -47,6 +48,11 @@ async function temporaryDir(run: (dir: string) => Promise<void>) {
 describe('provider manifests and discovery', () => {
   it('probes all six real provider commands even when CLIs are missing', async () => {
     const providers = await loadProviderManifests(providersDir);
+    for (const id of ['gemini-cli', 'deepseek-harness']) {
+      const price = providers.find((p) => p.id === id)?.defaults.pricingPer1MTokens;
+      expect(price?.inputUsd).toBeGreaterThan(0);
+      expect(price?.outputUsd).toBeGreaterThan(0);
+    }
     for (const provider of providers.filter((p) => ['antigravity-cli', 'claude-code', 'gemini-cli'].includes(p.id))) {
       expect(provider.headless?.args).toEqual(expect.arrayContaining(['--output-format', 'stream-json']));
     }
@@ -83,6 +89,39 @@ describe('provider manifests and discovery', () => {
 });
 
 describe('safe executable and terminal resolution', () => {
+  it.each(['cmd', 'ps1'])('requires a Node shebang for extensionless %s targets', (ext) => temporaryDir(async (dir) => {
+    const shim = join(dir, 'tsc.' + ext);
+    const entry = join(dir, 'tsc');
+    await writeFile(shim, ext === 'cmd' ? '@node "%~dp0\\tsc" %*' : '& "node$exe" "$basedir/tsc" $args');
+    await writeFile(entry, '#!/bin/sh\r\nnode something');
+    expect(() => resolveExecutable(shim)).toThrow(/shim/);
+    await writeFile(entry, '#!/usr/bin/env node\r\nconsole.log(1)');
+    expect(resolveExecutable(shim)).toMatchObject({ executable: process.execPath, prefixArgs: [entry] });
+    if (process.platform === 'win32') {
+      expect(resolveExecutable(join(cwd, 'node_modules/.bin/tsc.' + ext)).prefixArgs)
+        .toEqual([join(cwd, 'node_modules/typescript/bin/tsc')]);
+    }
+  }));
+
+  it.runIf(process.platform === 'win32')('reaps a grandchild after its parent exits immediately', () => temporaryDir(async (dir) => {
+    const file = join(dir, 'grandchild.pid');
+    const script = [
+      'const child = require("node:child_process").spawn(process.execPath, ["-e","setTimeout(()=>{},30000)"],',
+      '{stdio:"ignore", detached:true, shell:false, windowsHide:true, env:process.env});child.unref();',
+      'require("node:fs").writeFileSync(process.argv[1], String(child.pid)); process.exit(0);',
+    ].join('');
+    const parent = spawnSafeProcess(process.execPath, ['-e', script, file]);
+    expect((await once(parent, 'exit'))[0]).toBe(0);
+    const pid = Number(await readFile(file, 'utf8'));
+    try {
+      expect(process.kill(pid, 0)).toBe(true);
+      await killProcessTree(parent);
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    } finally {
+      try { process.kill(pid); } catch { /* already gone */ }
+    }
+  }), 15_000);
+
   it.each([
     ['cmd', '@node "%~dp0\\entry file.js" %*', 'js'],
     ['cmd', '"%_prog%" "%dp0%\\entry file.mjs" %*', 'mjs'],
@@ -135,6 +174,61 @@ describe('safe executable and terminal resolution', () => {
 });
 
 describe('stdio ACP', () => {
+  it('tracks context separately and charges only increases per session across turns', async () => {
+    const adapter = new UniversalAcpAdapter({ manifest });
+    for (let i = 0; i < 2; i++) {
+      const id = await adapter.startSession(start);
+      try {
+        for (const expected of [[0.25, 0, 0, 0.5], [0, 0, 0, 0]]) {
+          const events = await collect(adapter.prompt(id, 'meter'));
+          expect(events.filter((e) => e.kind === 'usage').map((e) => e.usage)).toEqual(expected.map((directCostUsd) => ({
+            inputTokens: 0, outputTokens: 0, contextSize: 8192, contextUsed: 123, directCostUsd,
+          })));
+        }
+      } finally { await adapter.closeSession(id); }
+    }
+    expect(extractUsage({ size: 80, used: 0, cost: { currency: 'EUR', amount: 3 } }))
+      .toEqual({ inputTokens: 0, outputTokens: 0, contextSize: 80, contextUsed: 0 });
+  }, 15_000);
+
+  it.each(['refusal', 'max_tokens', 'max_turn_requests', 'unknown', 'cancelled'])('propagates %s', async (reason) => {
+    const adapter = new UniversalAcpAdapter({ manifest });
+    const id = await adapter.startSession(start);
+    const events: AgentEvent[] = [];
+    try {
+      const run = async () => { for await (const event of adapter.prompt(id, 'stop:' + reason)) events.push(event); };
+      if (reason === 'cancelled') await run();
+      else {
+        await expect(run()).rejects.toThrow(reason);
+        expect(events).toContainEqual(expect.objectContaining({ kind: 'diagnostic', level: 'error', message: expect.stringContaining(reason) }));
+      }
+      expect(events.at(-1)).toMatchObject({ kind: 'status', status: reason === 'cancelled' ? 'cancelled' : 'failed' });
+    } finally { await adapter.closeSession(id); }
+  }, 12_000);
+
+  it('times out and closes a hung ACP client', async () => {
+    const client = new AcpClient({ ...manifest.acp });
+    try {
+      await client.initialize();
+      const remote = await client.newSession({ cwd });
+      await expect(client.prompt({ ...remote, prompt: 'hang', idleTimeoutMs: 100 })).rejects.toThrow(/timeout/);
+      await expect(client.initialize()).rejects.toThrow(/closed|exited/);
+    } finally { await client.close(); }
+  }, 12_000);
+
+  it.each([UniversalAcpAdapter, HeadlessJsonAdapter])('keeps DSH_HOME and forwards a literal task patch %#', async (Ctor) => {
+    const home = join(cwd, 'user home');
+    const extraArgs = ['--patch', join(cwd, 'task & private', 'cordis.patch.yml')];
+    const adapter = new Ctor({ manifest, spawnOptions: { env: { DSH_HOME: home } } });
+    const id = await adapter.startSession({ ...start, config: { ...start.config, extraArgs } });
+    try {
+      const events = await collect(adapter.prompt(id, 'patch'));
+      const expected = Ctor === UniversalAcpAdapter ? [home, ...extraArgs] : ['--json', ...extraArgs, 'patch'];
+      expect(events.find((e) => e.kind === 'message')?.text).toBe(JSON.stringify(expected));
+      if (Ctor === HeadlessJsonAdapter) expect(events.find((e) => e.kind === 'tool_call')?.input).toMatchObject({ DSH_HOME: home });
+    } finally { await adapter.closeSession(id); }
+  }, 12_000);
+
   it('advertises no filesystem or terminal handlers and isolates daemon credentials from the agent', async () => {
     for (const key of ['SECRET_DEMO', 'secret_other', 'RELAY_TOKEN', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET', 'DAEMON_AUTH_TOKEN']) {
       vi.stubEnv('AGENTDESK_' + key, 'fixture');
@@ -205,6 +299,7 @@ describe('stdio ACP', () => {
         }
       }
       expect(events.filter((e) => e.kind === 'message').map((e) => e.text)).toEqual([literal, '思考', '计划', 'waiting']);
+      expect(events.filter((e) => e.kind === 'message').map((e) => e.channel)).toEqual(['output', 'thought', 'plan', 'output']);
       expect(events.filter((e) => e.kind === 'diagnostic').map((e) => e.message)).toEqual(
         expect.arrayContaining(['诊断 stderr', 'noise on stdout']));
       expect(events.find((e) => e.kind === 'tool_call')).toMatchObject({ callId: 'tool-1', name: 'Edit file' });
@@ -279,6 +374,24 @@ describe('stdio ACP', () => {
 });
 
 describe('headless event formats and policy', () => {
+  it.each([{ is_error: true }, { type: 'error' }, { subtype: 'error' }, { status: 'failed' }])
+    ('rejects a terminal JSON failure on exit zero %j', async (flag) => {
+      const script = 'console.log(JSON.stringify(' + JSON.stringify({ type: 'result', message: 'terminal failure', ...flag }) + '))';
+      const headless = { command: process.execPath, args: ['-e', script] };
+      const adapter = new HeadlessJsonAdapter({ manifest: { ...manifest, headless } });
+      const id = await adapter.startSession(start);
+      try { await expect(collect(adapter.prompt(id, 'prompt'))).rejects.toThrow('terminal failure'); }
+      finally { await adapter.closeSession(id); }
+    }, 12_000);
+
+  it('stops a hung headless command at its deadline', async () => {
+    const headless = { command: process.execPath, args: ['-e', 'setInterval(()=>{},5000)'] };
+    const adapter = new HeadlessJsonAdapter({ manifest: { ...manifest, headless }, timeoutMs: 150 });
+    const id = await adapter.startSession(start);
+    try { await expect(collect(adapter.prompt(id, 'wait'))).rejects.toThrow('timed out'); }
+    finally { await adapter.closeSession(id); }
+  }, 12_000);
+
   it('passes a single literal argv through Node, preserves compiler env and reads Claude NDJSON', async () => {
     const adapter = new HeadlessJsonAdapter({ manifest, spawnOptions: { env: { LANG: 'unsafe' } } });
     const id = await adapter.startSession(start);

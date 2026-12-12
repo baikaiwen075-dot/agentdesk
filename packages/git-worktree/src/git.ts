@@ -1,10 +1,10 @@
 import { execFile, type ExecFileException } from 'node:child_process';
-import { closeSync, openSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { inheritedEnvironment, UTF8_PROCESS_ENV, WorktreeError } from '@agentdesk/shared';
+import { inheritedEnvironment, tryClaimLock, UTF8_PROCESS_ENV, WorktreeError } from '@agentdesk/shared';
 
 const exec = promisify(execFile);
 
@@ -44,18 +44,18 @@ export function nulFields(output: string): string[] {
 export async function withFileLock<T>(path: string, action: () => Promise<T>): Promise<T> {
   const deadline = Date.now() + 10_000;
   for (;;) {
-    try {
-      closeSync(openSync(path, 'wx', 0o600));
-      break;
-    } catch (error) {
-      if (!hasCode(error, 'EEXIST')) throw error;
-      if (Date.now() >= deadline) throw new WorktreeError(path, `Git metadata lock is busy: ${path}`);
-      await delay(25);
+    const release = tryClaimLock({
+      create: (key, value) => writeFileSync(key, value, { flag: 'wx', mode: 0o600 }),
+      read: (key) => readFileSync(key, 'utf8'),
+      modified: (key) => statSync(key).mtimeMs,
+      remove: unlinkSync,
+      checkOwner: (pid) => process.kill(pid, 0),
+    }, path, { pid: process.pid, createdAt: Date.now(), nonce: randomUUID() });
+    if (release) {
+      try { return await action(); }
+      finally { release(); }
     }
-  }
-  try {
-    return await action();
-  } finally {
-    await unlink(path);
+    if (Date.now() >= deadline) throw new WorktreeError(path, 'Git metadata lock is busy: ' + path);
+    await delay(25);
   }
 }

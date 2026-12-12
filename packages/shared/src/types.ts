@@ -23,6 +23,7 @@ export interface CompiledWorkspaceConfig {
   generatedFiles: readonly string[];
   mountedSkillDirs: readonly string[];
   envOverrides?: Record<string, string>;
+  extraArgs?: readonly string[];
   promptPrefix?: string;
 }
 

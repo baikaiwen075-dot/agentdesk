@@ -50,6 +50,7 @@ export function compileWorkspaceConfig(opts: CompileOptions): CompiledWorkspaceR
   const worktreePath = realpathSync(opts.worktreePath);
   const runtimeDir = runtimePath(opts.runtimeDir);
   const envOverrides: Record<string, string> = {};
+  let extraArgs: string[] | undefined;
   const generatedFiles: string[] = [];
   const mountedSkillDirs: string[] = [];
   const projections: Projection[] = [];
@@ -101,11 +102,11 @@ export function compileWorkspaceConfig(opts: CompileOptions): CompiledWorkspaceR
       for (const { id } of servers) {
         if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) throw new Error('Invalid DeepSeek MCP serverName: ' + id);
       }
-      file('runtime', 'dsh-home/cordis.patch.yml', stringifyYaml(servers.map(({ id, transport, ...config }) => ({
+      file('runtime', 'dsh/cordis.patch.yml', stringifyYaml(servers.map(({ id, transport, ...config }) => ({
         id: 'mcp-' + id, name: '@deepseek-ai/dsh-mcp-client',
         config: { serverName: id, transport: transport === 'stdio' ? 'stdio' : 'streamable-http', ...config },
       }))));
-      envOverrides.DSH_HOME = join(runtimeDir, 'dsh-home');
+      extraArgs = ['--patch', join(runtimeDir, 'dsh', 'cordis.patch.yml')];
       break;
     case 'muse-json':
       file('runtime', 'muse-config/muse/settings.json', json({
@@ -122,6 +123,6 @@ export function compileWorkspaceConfig(opts: CompileOptions): CompiledWorkspaceR
   const promptPrefix = applyProjections(worktreePath, runtimeDir, projections, rulesFile, instructions);
   if (!promptPrefix) generatedFiles.unshift(rulesFile);
   return {
-    providerId: provider.id, worktreePath, runtimeDir, generatedFiles, mountedSkillDirs, envOverrides, promptPrefix,
+    providerId: provider.id, worktreePath, runtimeDir, generatedFiles, mountedSkillDirs, envOverrides, extraArgs, promptPrefix,
   };
 }

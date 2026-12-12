@@ -14,6 +14,8 @@ configTargets:
   mcpFormat: dsh-cordis-yaml
 defaults:
   billingMode: api
+  # Estimate for DeepSeek V4 Pro at peak rates.
+  pricingPer1MTokens: { inputUsd: 1.32, outputUsd: 3.96, cacheReadUsd: 0.044 }
   dataPolicy: private
 probe:
   command: dsh

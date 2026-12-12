@@ -15,6 +15,18 @@ let grandchild;
 
 function prompt(id, params) {
   const value = params.prompt[0]?.text;
+  if (value === 'hang') return;
+  if (value.startsWith('stop:')) return reply(id, { stopReason: value.slice(5) });
+  if (value === 'patch') {
+    update('agent_message_chunk', { text: JSON.stringify([process.env.DSH_HOME, ...process.argv.slice(2)]) });
+    return reply(id, {});
+  }
+  if (value === 'meter') {
+    for (const amount of [0.25, 0.25, 0.125, 0.75]) {
+      update('usage_update', { size: 8192, used: 123, cost: { currency: 'USD', amount } });
+    }
+    return reply(id, { stopReason: 'end_turn' });
+  }
   if (params.prompt[0]?.type !== 'text' || typeof value !== 'string') throw new Error('Expected text prompt');
   process.stderr.write('诊断 stderr\r\n', 'utf8');
   process.stdout.write('noise on stdout\r\n', 'utf8');

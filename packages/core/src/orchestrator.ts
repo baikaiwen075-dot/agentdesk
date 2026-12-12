@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { z } from 'zod';
+import { killProcessTree } from '@agentdesk/acp-runtime';
 import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
 import { WorktreeManager } from '@agentdesk/git-worktree';
 import {
@@ -14,7 +15,7 @@ import {
   contractBrief, detectScopeConflicts, DispatchPlanSchema, DispatchTaskSchema, GeneratePlanSchema,
   MergeTaskSchema, parsePlannerResponse, plannerPrompt, preparePlan, type CreatePlanSchema,
 } from './plans.js';
-import { AgentSessions, type SessionOptions } from './sessions.js';
+import { AgentSessions, AgentTurnError, type SessionOptions } from './sessions.js';
 import {
   required, type AgentDeskStore, type DecisionChannel, type StoredPlan, type StoredTask,
 } from './store.js';
@@ -24,6 +25,8 @@ export interface OrchestratorOptions extends SessionOptions {
   store: AgentDeskStore;
   providers: readonly ProviderManifest[];
   worktreeManager?: WorktreeManager;
+  hookTimeoutMs?: number;
+  verifyTimeoutMs?: number;
   nodeId?: NodeDescriptor['id'];
   runtimeDir?: string;
   library?: AssetLibrary | (() => AssetLibrary);
@@ -254,8 +257,9 @@ export class AgentDeskOrchestrator {
   }
 
   private failure(task: StoredTask, signal: AbortSignal, error: unknown) {
-    if (!signal.aborted) this.sessions.diagnostic(task.id, errorMessage(error), 'error');
-    this.sessions.update(task.id, { status: signal.aborted ? 'cancelled' : 'failed' });
+    const cancelled = signal.aborted || (error instanceof AgentTurnError && error.status === 'cancelled');
+    if (!cancelled) this.sessions.diagnostic(task.id, errorMessage(error), 'error');
+    this.sessions.update(task.id, { status: cancelled ? 'cancelled' : 'failed' });
   }
 
   private launch(
@@ -280,6 +284,8 @@ export class AgentDeskOrchestrator {
     const { worktree, allocatedPort } = await this.worktrees.createWorktree({
       repoPath: project.repoPath, worktreeRoot: project.worktreeRoot, taskId: task.id,
       baseBranch: parents[0]?.branchName ?? project.defaultBranch, hooks: project.hooks,
+      signal, killTree: killProcessTree, timeoutMs: this.options.hookTimeoutMs ?? this.options.timeoutMs,
+      idleTimeoutMs: this.options.idleTimeoutMs,
     });
     this.sessions.update(task.id, { worktreePath: worktree.path, branchName: worktree.branch });
     signal.throwIfAborted();
@@ -312,7 +318,9 @@ export class AgentDeskOrchestrator {
     });
     signal.throwIfAborted();
     if (task.verifyCommand) {
-      const { code, output } = await verify(task.verifyCommand, worktree.path, signal);
+      const { code, output } = await verify(task.verifyCommand, worktree.path, {
+        signal, timeoutMs: this.options.verifyTimeoutMs ?? this.options.timeoutMs, idleTimeoutMs: this.options.idleTimeoutMs,
+      });
       const message = 'Verification exit ' + code + (output ? '\n' + output : '');
       if (code !== 0) throw new Error(message);
       this.sessions.diagnostic(task.id, message);
@@ -412,7 +420,11 @@ export class AgentDeskOrchestrator {
       const updated = this.sessions.update(taskId, { status: 'completed', mergedSourceCommit: source, mergedTargetCommit: commit });
       if (opts.cleanup) {
         try {
-          await this.worktrees.removeWorktree(worktree, { markerId: taskId, deleteBranch: true, hooks: project.hooks });
+          await this.worktrees.removeWorktree(worktree, {
+            markerId: taskId, deleteBranch: true, expectedCommit: updated.mergedSourceCommit, hooks: project.hooks,
+            killTree: killProcessTree, timeoutMs: this.options.hookTimeoutMs ?? this.options.timeoutMs,
+            idleTimeoutMs: this.options.idleTimeoutMs,
+          });
         } catch (error) {
           this.sessions.diagnostic(taskId, 'Merge succeeded but cleanup failed: ' + errorMessage(error), 'error');
           throw error;

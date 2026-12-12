@@ -1,9 +1,10 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { JsonValue } from '@agentdesk/shared';
+import { runWithTimeout, type ExecutionOptions } from './execution.js';
 import { killProcessTree, spawnSafeProcess, type SpawnOptions } from './spawner.js';
 import { fields, readLines, text, type Fields } from './wire.js';
 
-export interface AcpClientOptions {
+export interface AcpClientOptions extends ExecutionOptions {
   command: string;
   args?: readonly string[];
   spawnOptions?: SpawnOptions;
@@ -17,6 +18,8 @@ interface PendingRequest {
   resolve: (result: Fields) => void;
   reject: (error: Error) => void;
   timer?: NodeJS.Timeout;
+  activity?: () => void;
+  sessionId?: string;
 }
 
 export class AcpClient {
@@ -57,8 +60,10 @@ export class AcpClient {
     return { sessionId };
   }
 
-  prompt({ sessionId, prompt }: { sessionId: string; prompt: string }): Promise<Fields> {
-    return this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+  prompt({ sessionId, prompt, ...options }: ExecutionOptions & { sessionId: string; prompt: string }): Promise<Fields> {
+    return runWithTimeout('ACP prompt', { ...this.options, ...options }, (activity) =>
+      this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] }, activity),
+    () => this.cancel({ sessionId }));
   }
 
   async cancel({ sessionId }: { sessionId: string }): Promise<void> {
@@ -85,11 +90,11 @@ export class AcpClient {
     this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', 'utf8');
   }
 
-  private request(method: string, params: Fields): Promise<Fields> {
+  private request(method: string, params: Fields, activity?: () => void): Promise<Fields> {
     if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const pending: PendingRequest = { resolve, reject };
+      const pending: PendingRequest = { resolve, reject, activity, sessionId: text(params.sessionId) };
       if (method !== 'session/prompt') {
         pending.timer = setTimeout(() => {
           this.pending.delete(id);
@@ -103,6 +108,10 @@ export class AcpClient {
 
   private receive({ method, id, params, result, error }: Fields): void {
     if (typeof method === 'string') {
+      const sessionId = fields(params).sessionId;
+      for (const pending of this.pending.values()) {
+        if (sessionId === pending.sessionId) pending.activity?.();
+      }
       if (typeof id === 'number' || typeof id === 'string') {
         if (method === 'session/request_permission') {
           // Do not block the line reader while an operator is deciding.

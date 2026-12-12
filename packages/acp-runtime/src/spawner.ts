@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, extname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
-import { killWindowsTree } from './windows-tree.js';
+import { killWindowsTree, trackWindowsTree } from './windows-tree.js';
 
 const windows = process.platform === 'win32';
 
@@ -27,13 +27,23 @@ function environment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+function hasNodeShebang(path: string): boolean {
+  const fd = openSync(path, 'r');
+  try {
+    const header = Buffer.alloc(4096);
+    const bytes = readSync(fd, header);
+    return /^#![^\r\n]*\bnode(?:\.exe)?\b/i.test(header.toString('utf8', 0, bytes));
+  } finally { closeSync(fd); }
+}
+
 function shimEntry(file: string): string {
   // npm and pnpm quote the script relative to the wrapper. Never evaluate shim contents.
   const wrapper = readFileSync(file, 'utf8');
-  const match = /"(?:%~dp0[\\/]*|%dp0%[\\/]+|\$(?:basedir|PSScriptRoot)[\\/]+)([^"\r\n]+\.[cm]?js)"\s+(?:%\*|\$args|@args)/i.exec(wrapper);
+  const match = /"(?:%~dp0[\\/]*|%dp0%[\\/]+|\$(?:basedir|PSScriptRoot)[\\/]+)([^":\r\n]+)"\s+(?:%\*|\$args|@args)/i.exec(wrapper);
   if (match) {
     const entry = resolve(dirname(file), match[1]!.replace(/[\\/]/g, sep));
-    if (statSync(entry, { throwIfNoEntry: false })?.isFile()) return entry;
+    if (statSync(entry, { throwIfNoEntry: false })?.isFile()
+      && (/\.[cm]?js$/i.test(entry) || (!extname(entry) && hasNodeShebang(entry)))) return entry;
   }
   throw new Error('Unsupported or broken Node shim: ' + file);
 }
@@ -96,10 +106,13 @@ export function resolveExecutable(command: string, env: NodeJS.ProcessEnv = proc
 export function spawnResolved(
   target: ResolvedExecutable, args: readonly string[], opts: SpawnOptions,
 ): ChildProcessWithoutNullStreams {
-  return spawn(target.executable, [...target.prefixArgs, ...args], {
+  const startedAt = Date.now();
+  const child = spawn(target.executable, [...target.prefixArgs, ...args], {
     cwd: opts.cwd, env: environment(opts.env), stdio: 'pipe',
     shell: false, windowsHide: true, detached: !windows,
   });
+  if (windows) trackWindowsTree(child, startedAt);
+  return child;
 }
 
 export function spawnSafeProcess(
@@ -118,7 +131,17 @@ function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
   }
 }
 
-export async function killProcessTree(child: ChildProcess, graceMs = 500): Promise<void> {
+const stopping = new WeakMap<ChildProcess, Promise<void>>();
+
+export function killProcessTree(child: ChildProcess, graceMs = 500): Promise<void> {
+  const pending = stopping.get(child);
+  if (pending) return pending;
+  const result = terminate(child, graceMs);
+  stopping.set(child, result);
+  return result;
+}
+
+async function terminate(child: ChildProcess, graceMs: number): Promise<void> {
   const pid = child.pid;
   if (!pid) return;
   const exited = () => child.exitCode !== null || child.signalCode !== null;
@@ -126,10 +149,8 @@ export async function killProcessTree(child: ChildProcess, graceMs = 500): Promi
     child.once('exit', () => resolveExit());
   });
   if (windows) {
-    // taskkill must see the live root to discover descendants. Never kill the root first.
-    if (exited()) return;
     try {
-      await killWindowsTree(pid, exited);
+      await killWindowsTree(child, pid, exited);
     } catch (error) {
       if (!exited()) child.kill('SIGKILL');
       await done;

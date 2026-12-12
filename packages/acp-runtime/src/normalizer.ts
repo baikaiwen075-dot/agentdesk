@@ -11,7 +11,9 @@ export function agentEvent(context: EventContext, data: Fields): AgentEvent {
   return AgentEventSchema.parse({ ...context, timestamp: new Date().toISOString(), ...data });
 }
 
-export function extractUsage(value: unknown): TokenUsage | undefined {
+export interface UsageCursor { cumulativeUsd: number }
+
+export function extractUsage(value: unknown, cursor?: UsageCursor): TokenUsage | undefined {
   const data = fields(value);
   const u = fields(data.usage ?? data.stats ?? data.tokenUsage ?? data.token_usage ?? data);
   const inputTokens = u.inputTokens ?? u.input_tokens ?? u.input ?? u.prompt_tokens ?? u.promptTokenCount;
@@ -20,12 +22,24 @@ export function extractUsage(value: unknown): TokenUsage | undefined {
     ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? u.cached ?? u.cachedContentTokenCount;
   const cacheWriteTokens = u.cacheWriteTokens ?? u.cachedWriteTokens ?? u.cache_write_tokens
     ?? u.cached_write_tokens ?? u.cache_creation_input_tokens;
-  if ([inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].every((n) => n === undefined)) return;
+  const cost = fields(u.cost ?? data.cost);
+  const usd = text(cost.currency)?.toUpperCase() === 'USD' && typeof cost.amount === 'number'
+    && Number.isFinite(cost.amount) && cost.amount >= 0 ? cost.amount : undefined;
+  const previous = cursor?.cumulativeUsd ?? 0;
+  // Context occupancy is a gauge. A growing window does not imply billable input.
+  const contextUsed = u.used ?? data.used;
+  const contextSize = u.size ?? data.size;
+  if ([inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, contextUsed, contextSize, usd]
+    .every((n) => n === undefined)) return;
   const result = TokenUsageSchema.safeParse({
     inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0,
     ...(cacheReadTokens !== undefined && { cacheReadTokens }),
     ...(cacheWriteTokens !== undefined && { cacheWriteTokens }),
+    ...(contextUsed !== undefined && { contextUsed }),
+    ...(contextSize !== undefined && { contextSize }),
+    ...(usd !== undefined && { directCostUsd: Math.max(0, usd - previous) }),
   });
+  if (result.success && cursor && usd !== undefined) cursor.cumulativeUsd = Math.max(previous, usd);
   return result.success ? result.data : undefined;
 }
 
@@ -36,9 +50,9 @@ function contentText(value: unknown): string {
   return typeof block.text === 'string' ? block.text : text(block.content) ?? '';
 }
 
-function message(value: unknown): Fields[] {
+function message(value: unknown, channel: 'output' | 'thought' | 'plan' = 'output'): Fields[] {
   const body = contentText(value);
-  return body ? [{ kind: 'message', text: body }] : [];
+  return body ? [{ kind: 'message', text: body, channel }] : [];
 }
 
 function call(id: unknown, name: unknown, input: unknown): Fields {
@@ -49,7 +63,7 @@ function result(id: unknown, output: unknown, failed: boolean): Fields {
   return { kind: 'tool_result', callId: text(id) ?? 'unknown', output: output ?? null, isError: failed };
 }
 
-export function normalizeAcpUpdate(payload: unknown, context: EventContext): AgentEvent[] {
+export function normalizeAcpUpdate(payload: unknown, context: EventContext, cursor?: UsageCursor): AgentEvent[] {
   const params = fields(payload);
   const update = fields(params.update ?? params);
   const { sessionUpdate, toolCallId, status, content } = update;
@@ -57,10 +71,10 @@ export function normalizeAcpUpdate(payload: unknown, context: EventContext): Age
   switch (sessionUpdate) {
     case 'agent_message_chunk':
     case 'agent_thought_chunk':
-      events.push(...message(content ?? update.text));
+      events.push(...message(content ?? update.text, sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'output'));
       break;
     case 'plan':
-      if (Array.isArray(update.entries)) events.push(...message(update.entries));
+      if (Array.isArray(update.entries)) events.push(...message(update.entries, 'plan'));
       break;
     case 'tool_call':
       events.push(call(toolCallId, update.title ?? update.kind, update.rawInput));
@@ -73,7 +87,7 @@ export function normalizeAcpUpdate(payload: unknown, context: EventContext): Age
       }
       break;
   }
-  const usage = extractUsage(sessionUpdate === 'usage_update' || sessionUpdate === 'usage' ? update : update.usage);
+  const usage = extractUsage(sessionUpdate === 'usage_update' || sessionUpdate === 'usage' ? update : update.usage, cursor);
   if (usage) events.push({ kind: 'usage', usage });
   return events.map((event) => agentEvent(context, event));
 }
@@ -83,10 +97,11 @@ function headlessBlock(block: Fields): Fields[] {
     case 'text':
     case 'text_delta':
     case 'agent_message':
-    case 'reasoning':
       return message(block.text);
+    case 'reasoning':
+      return message(block.text, 'thought');
     case 'thinking':
-      return message(block.thinking);
+      return message(block.thinking, 'thought');
     case 'tool_use':
       return [call(block.id ?? block.tool_id, block.name ?? block.tool_name, block.input ?? block.parameters)];
     case 'tool_result':
@@ -132,17 +147,14 @@ export function normalizeHeadlessLine(line: string, context: EventContext): Agen
     case 'message':
       if (data.role !== 'user') events.push(...message(data.content ?? data.text));
       break;
-    case 'error':
-    case 'turn.failed':
-      events.push({ kind: 'diagnostic', level: 'error', message: text(data.message) ?? text(fields(data.error).message) ?? line });
-      break;
-    case 'result':
-      if (data.is_error === true || data.status === 'error') {
-        events.push({ kind: 'diagnostic', level: 'error', message: text(data.result) ?? line });
-      }
-      break;
     default:
       events.push(...headlessBlock(data));
+  }
+  // Tool failures are recoverable by the agent. Only top-level terminal frames end the turn.
+  if (data.type !== 'tool_result' && (data.is_error === true || data.type === 'error' || data.type === 'turn.failed'
+    || data.subtype === 'error' || data.status === 'failed' || data.status === 'error')) {
+    events.push({ kind: 'diagnostic', level: 'error',
+      message: text(data.message) ?? text(fields(data.error).message) ?? text(data.result) ?? line });
   }
   const usage = extractUsage(data.usage ?? data.stats ?? (data.type === 'usage' ? data : undefined))
     ?? extractUsage(msg.usage) ?? extractUsage(fields(data.event).usage);

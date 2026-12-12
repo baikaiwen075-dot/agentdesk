@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, posix, win32 } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, posix, relative, resolve, win32 } from 'node:path';
 import { WorktreeError } from '@agentdesk/shared';
-import { gitPath, hasCode, withFileLock } from './git.js';
+import { commonGitDir, git, gitPath, hasCode, withFileLock } from './git.js';
 
 function literalPattern(input: string): string {
   const path = input.replaceAll('\\', '/');
@@ -19,17 +20,21 @@ export function validateMarker(file: string, markerId: string): void {
   if (!markerId.trim() || /[\x00-\x1f\x7f]/.test(markerId)) throw new WorktreeError(file, 'Invalid exclude marker ID');
 }
 
-export async function updateExcludes(file: string, markerId: string, paths?: readonly string[]): Promise<void> {
+async function readExcludes(file: string): Promise<string> {
+  return readFile(file, 'utf8').catch((error: unknown) => {
+    if (hasCode(error, 'ENOENT')) return '';
+    throw error;
+  });
+}
+
+async function updateExcludes(file: string, markerId: string, paths?: readonly string[]): Promise<void> {
   validateMarker(file, markerId);
   const patterns = paths && [...new Set(paths.map(literalPattern))].sort();
   const begin = '# agentdesk:begin ' + markerId;
   const end = '# agentdesk:end ' + markerId;
   await mkdir(dirname(file), { recursive: true });
   await withFileLock(file + '.agentdesk.lock', async () => {
-    const original = await readFile(file, 'utf8').catch((error: unknown) => {
-      if (hasCode(error, 'ENOENT')) return '';
-      throw error;
-    });
+    const original = await readExcludes(file);
     const eol = original.includes('\r\n') ? '\r\n' : '\n';
     const lines: string[] = original.match(/[^\n]*\n|[^\n]+$/g) ?? [];
     const content = lines.map((line) => line.replace(/\r?\n$/, ''));
@@ -61,8 +66,51 @@ export async function updateExcludes(file: string, markerId: string, paths?: rea
   });
 }
 
+async function configureExcludes(path: string, markerId: string, paths?: readonly string[]) {
+  validateMarker(path, markerId);
+  paths?.forEach(literalPattern);
+  const common = await commonGitDir(path);
+  const dir = resolve(path, (await git(path, ['rev-parse', '--git-dir'])).trimEnd());
+  if (!relative(common, dir)) return updateExcludes(await gitPath(path, 'info/exclude'), markerId, paths);
+
+  // Linked checkouts share info/exclude. Serialize the one-time extension
+  // change with worktree creation and keep each override in config.worktree.
+  const file = join(dir, 'agentdesk-exclude');
+  await withFileLock(join(common, 'agentdesk-worktree.lock'), async () => {
+    const enabled = await git(path, ['config', '--local', '--bool', '--get', 'extensions.worktreeConfig'], undefined, [1]);
+    if (enabled.trim() !== 'true') {
+      if (!paths) return;
+      await git(path, ['config', '--local', 'extensions.worktreeConfig', 'true']);
+    }
+    const key = 'core.excludesFile';
+    const current = await git(path, ['config', '--worktree', '--get-all', key], undefined, [1]);
+    const installed = current.split(/\r?\n/).includes(file);
+    if (!installed) {
+      if (!paths) return;
+      const configured = await git(path, ['config', '--path', '--get', key], undefined, [1]);
+      const configHome = process.env.XDG_CONFIG_HOME || join(process.env.HOME || homedir(), '.config');
+      const inherited = configured ? configured.replace(/\r?\n$/, '') : join(configHome, 'git', 'ignore');
+      const seed = inherited ? await readExcludes(resolve(path, inherited)) : '';
+      await writeFile(file, seed, { flag: 'wx', mode: 0o600 });
+    }
+    try {
+      await updateExcludes(file, markerId, paths);
+      if (!installed) {
+        // Appending lets us restore a previous per-worktree setting verbatim.
+        await git(path, ['config', '--worktree', '--add', key, file]);
+      } else if (!paths && !/^# agentdesk:begin /m.test(await readExcludes(file))) {
+        await git(path, ['config', '--worktree', '--fixed-value', '--unset-all', key, file]);
+        await rm(file, { force: true });
+      }
+    } catch (error) {
+      if (!installed) await rm(file, { force: true });
+      throw error;
+    }
+  });
+}
+
 export async function registerPrivateExcludes(path: string, paths: readonly string[], markerId: string): Promise<void> {
-  await updateExcludes(await gitPath(path, 'info/exclude'), markerId, paths);
+  await configureExcludes(path, markerId, paths);
   // The generated files and exclude block may be revoked before review. Keep their
   // names (never contents) in worktree-local metadata until Git removes the checkout.
   if (paths.length) {
@@ -72,5 +120,5 @@ export async function registerPrivateExcludes(path: string, paths: readonly stri
 }
 
 export async function unregisterPrivateExcludes(path: string, markerId: string): Promise<void> {
-  await updateExcludes(await gitPath(path, 'info/exclude'), markerId);
+  await configureExcludes(path, markerId);
 }

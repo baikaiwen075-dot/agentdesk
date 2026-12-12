@@ -138,7 +138,10 @@ describe('AgentDeskOrchestrator', () => {
     expect(store.requireTask(middle!.id).status).toBe('completed');
     await expect(engine.mergeTask(b!.id, { strategy })).rejects.toMatchObject({ code: 'INVALID_STATE' });
     expect(git(repoPath, 'rev-parse', 'main')).toBe(before);
-    const merged = await engine.mergeTask(a!.id, { strategy, cleanup: strategy === 'squash' });
+    const merged = await engine.mergeTask(a!.id, {
+      strategy, cleanup: strategy === 'squash',
+      ...(strategy === 'squash' ? { commitMessage: 'squashed ' + a!.title } : {}),
+    });
     if (strategy === 'merge') {
       const path = merged.task.worktreePath!;
       git(path, 'commit', '--allow-empty', '-qm', 'unreviewed new commit');
@@ -194,6 +197,10 @@ describe('AgentDeskOrchestrator', () => {
     await expect(engine.generatePlanWithPlanner({ ...base, plannerProviderId: contributor.id }))
       .rejects.toBeInstanceOf(PrivacyPolicyViolationError);
     const plan = await engine.generatePlanWithPlanner({ ...base, plannerProviderId: mock.id });
+    const plannerTask = store.listTasks({ projectId })[0]!;
+    const plannerEvents = store.listTaskEvents(plannerTask.id).map((entry) => entry.event);
+    expect(plannerEvents).toContainEqual(expect.objectContaining({ kind: 'message', channel: 'thought', text: expect.stringContaining('{ broken: json }') }));
+    expect(plannerEvents).toContainEqual(expect.objectContaining({ kind: 'message', channel: 'plan' }));
     expect(store.listApprovals()).toMatchObject([{
       request: { action: 'read_file', risk: 'medium' }, decision: { decision: 'deny', decidedBy: 'policy:deny' },
     }]);
@@ -251,7 +258,7 @@ describe('AgentDeskOrchestrator', () => {
     expect(git(repoPath, 'status', '--porcelain')).toBe('');
     expect(git(repoPath, 'ls-files')).not.toContain('AGENTS.md');
     const exclude = resolve(repoPath, git(repoPath, 'rev-parse', '--git-path', 'info/exclude').trim());
-    expect(readFileSync(exclude, 'utf8')).not.toContain('agentdesk:begin');
+    expect(existsSync(exclude)).toBe(false);
     const summary = summarizeUsage(store.listUsageRecords());
     expect(summary).toMatchObject({ apiUsage: { inputTokens: 300 }, subscriptionUsage: { inputTokens: 100 } });
     expect(summary.estimatedApiCostUsd).toBeCloseTo(0.00093, 8);
@@ -414,4 +421,103 @@ describe('AgentDeskOrchestrator', () => {
     expect(store.listTaskEvents(fail.id).some(({ event }) =>
       event.kind === 'diagnostic' && event.message.includes('Verification exit 7'))).toBe(true);
   }, 50_000);
+
+  it('enforces direct ACP cost budgets and fails closed on unpriced API providers', async () => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const store = new AgentDeskStore();
+    const { id: projectId } = store.createProject({ name: 'unpriced', repoPath, worktreeRoot });
+    const unpriced: typeof mock = { ...mock, id: 'unpriced-api', defaults: { dataPolicy: 'private', billingMode: 'api' } };
+    const engine = new AgentDeskOrchestrator({
+      store, providers: [unpriced], runtimeDir: join(root, 'runtime'),
+      adapterFactory: (_, options) => new UniversalAcpAdapter(options),
+    });
+    try {
+      const metered = await engine.dispatchSingleTask({
+        projectId, title: 'metered', providerId: unpriced.id, prompt: 'direct-cost', budgetLimitUsd: 0.5,
+      });
+      const budget = await vi.waitUntil(() => engine.permissionGate.listPending()[0], timeout);
+      expect(budget?.description).toMatch(/budget/i);
+      engine.decideApproval(decision(budget!.id, 'allow'), 'desktop');
+      await vi.waitFor(() => expect(store.requireTask(metered.id).status).toBe('completed'), timeout);
+      const records = store.listUsageRecords({ taskId: metered.id });
+      expect(records[0]).toMatchObject({
+        estimatedCostUsd: 0.75,
+        usage: { contextSize: 16_384, contextUsed: 512, directCostUsd: 0.75 },
+      });
+      expect(records.reduce((sum, r) => sum + (r.estimatedCostUsd ?? 0), 0)).toBeCloseTo(0.75, 8);
+
+      const missing = await engine.dispatchSingleTask({
+        projectId, title: 'missing-price', providerId: unpriced.id, prompt: 'no changes', budgetLimitUsd: 0.5,
+      });
+      await vi.waitFor(() => expect(store.requireTask(missing.id).status).toBe('failed'), timeout);
+      const diagnostics = store.listTaskEvents(missing.id).map((entry) => entry.event);
+      expect(diagnostics).toContainEqual(expect.objectContaining({
+        kind: 'diagnostic', level: 'warning', message: expect.stringMatching(/pricingPer1MTokens|direct USD cost/i),
+      }));
+    } finally { await engine.close(); store.close(); }
+  }, 30_000);
+
+  it('maps ACP stopReason to task state and keeps reviewing intact when cross-review refuses', async () => {
+    const { engine, projectId, store, status } = setup();
+    const refused = await engine.dispatchSingleTask({ projectId, title: 'refused', providerId: mock.id, prompt: 'stop:refusal' });
+    await status(refused.id, 'failed');
+    expect(store.listTaskEvents(refused.id).some(({ event }) =>
+      event.kind === 'diagnostic' && event.level === 'error' && event.message.includes('refusal'))).toBe(true);
+
+    const cancelled = await engine.dispatchSingleTask({ projectId, title: 'cancelled', providerId: mock.id, prompt: 'stop:cancelled' });
+    await status(cancelled.id, 'cancelled');
+    expect(store.listSessions(cancelled.id)[0]?.exitCode).toBe(130);
+
+    const ready = await engine.dispatchSingleTask({ projectId, title: 'ready', providerId: mock.id, prompt: 'ready', writeScope: ['ready.txt'] });
+    await status(ready.id, 'reviewing');
+    vi.stubEnv('MOCK_REVIEW_STOP', 'refusal');
+    try {
+      await expect(engine.runCrossReview(ready.id, reviewer.id)).rejects.toThrow();
+      expect(store.requireTask(ready.id).status).toBe('reviewing');
+    } finally { vi.unstubAllEnvs(); }
+  }, 35_000);
+
+  it('cancels hanging setup hooks and cancels or times out hanging verification commands', async () => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const store = new AgentDeskStore();
+    const startedFile = join(root, 'hook-started');
+    const hangHook = {
+      command: process.execPath,
+      args: ['-e', 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(()=>{},10000);', startedFile],
+    };
+    const hooked = store.createProject({ name: 'hooked', repoPath, worktreeRoot, hooks: { setup: [hangHook], cleanup: [] } });
+    const plain = store.createProject({ name: 'plain', repoPath, worktreeRoot });
+    const engine = new AgentDeskOrchestrator({
+      store, providers: [mock], runtimeDir: join(root, 'runtime'), verifyTimeoutMs: 400,
+      adapterFactory: (_, options) => new UniversalAcpAdapter(options),
+    });
+    try {
+      const hookTask = await engine.dispatchSingleTask({ projectId: hooked.id, title: 'hook-cancel', providerId: mock.id, prompt: 'no changes' });
+      await vi.waitUntil(() => existsSync(startedFile), timeout);
+      const hookPid = Number(readFileSync(startedFile, 'utf8'));
+      await engine.cancelTask(hookTask.id);
+      expect(store.requireTask(hookTask.id).status).toBe('cancelled');
+      expect(() => process.kill(hookPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+
+      const verifyStarted = join(root, 'verify-started');
+      const verifyCancel = await engine.dispatchSingleTask({
+        projectId: plain.id, title: 'verify-cancel', providerId: mock.id, prompt: 'no changes',
+        verifyCommand: [process.execPath, '-e',
+          'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(()=>{},10000);', verifyStarted],
+      });
+      await vi.waitUntil(() => existsSync(verifyStarted), timeout);
+      const verifyPid = Number(readFileSync(verifyStarted, 'utf8'));
+      await engine.cancelTask(verifyCancel.id);
+      expect(store.requireTask(verifyCancel.id).status).toBe('cancelled');
+      expect(() => process.kill(verifyPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+
+      const verifyTimeout = await engine.dispatchSingleTask({
+        projectId: plain.id, title: 'verify-timeout', providerId: mock.id, prompt: 'no changes',
+        verifyCommand: [process.execPath, '-e', 'setInterval(()=>{},10000);'],
+      });
+      await vi.waitFor(() => expect(store.requireTask(verifyTimeout.id).status).toBe('failed'), timeout);
+      expect(store.listTaskEvents(verifyTimeout.id).some(({ event }) =>
+        event.kind === 'diagnostic' && event.level === 'error' && /timed out/i.test(event.message))).toBe(true);
+    } finally { await engine.close(); store.close(); }
+  }, 45_000);
 });
