@@ -84,6 +84,9 @@ export const PermissionRequestSchema = z.object({
   action: PermissionActionTypeSchema,
   risk: RiskLevelSchema,
   description: text,
+  targetPath: text.optional(),
+  additionalPaths: z.array(text).optional(),
+  command: text.optional(),
 }).strict();
 export type PermissionRequest = z.infer<typeof PermissionRequestSchema>;
 

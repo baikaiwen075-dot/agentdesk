@@ -189,6 +189,15 @@ importers:
         specifier: ^2.7.0
         version: 2.9.1
 
+  packages/acp-runtime:
+    dependencies:
+      '@agentdesk/shared':
+        specifier: workspace:*
+        version: link:../shared
+      yaml:
+        specifier: ^2.7.0
+        version: 2.9.1
+
   packages/config-compiler:
     dependencies:
       '@agentdesk/shared':
@@ -201,6 +210,21 @@ importers:
       '@agentdesk/git-worktree':
         specifier: workspace:*
         version: link:../git-worktree
+
+  packages/core:
+    dependencies:
+      '@agentdesk/acp-runtime':
+        specifier: workspace:*
+        version: link:../acp-runtime
+      '@agentdesk/config-compiler':
+        specifier: workspace:*
+        version: link:../config-compiler
+      '@agentdesk/git-worktree':
+        specifier: workspace:*
+        version: link:../git-worktree
+      '@agentdesk/shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/git-worktree:
     dependencies:

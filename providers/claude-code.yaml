@@ -8,7 +8,7 @@ acp:
   args: []
 headless:
   command: claude
-  args: ['--print']
+  args: ['--print', '--verbose', '--output-format', stream-json]
 configTargets:
   rulesFile: CLAUDE.md
   skillsDir: .claude/skills

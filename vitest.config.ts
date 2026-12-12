@@ -6,6 +6,9 @@ export default defineConfig({
     alias: {
       '@agentdesk/shared': fileURLToPath(new URL('./packages/shared/src/index.ts', import.meta.url)),
       '@agentdesk/git-worktree': fileURLToPath(new URL('./packages/git-worktree/src/index.ts', import.meta.url)),
+      '@agentdesk/config-compiler': fileURLToPath(new URL('./packages/config-compiler/src/index.ts', import.meta.url)),
+      '@agentdesk/acp-runtime': fileURLToPath(new URL('./packages/acp-runtime/src/index.ts', import.meta.url)),
+      '@agentdesk/core': fileURLToPath(new URL('./packages/core/src/index.ts', import.meta.url)),
     },
   },
   test: {

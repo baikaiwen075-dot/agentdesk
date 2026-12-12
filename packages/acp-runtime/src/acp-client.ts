@@ -1,0 +1,146 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { JsonValue } from '@agentdesk/shared';
+import { killProcessTree, spawnSafeProcess, type SpawnOptions } from './spawner.js';
+import { fields, readLines, text, type Fields } from './wire.js';
+
+export interface AcpClientOptions {
+  command: string;
+  args?: readonly string[];
+  spawnOptions?: SpawnOptions;
+  onDiagnostic?: (message: string) => void;
+  onUpdate?: (params: Fields) => void;
+  onPermissionRequest?: (params: Fields) => Promise<'allow' | 'deny' | 'cancelled'>;
+  handshakeTimeoutMs?: number;
+}
+
+interface PendingRequest {
+  resolve: (result: Fields) => void;
+  reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
+}
+
+export class AcpClient {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly pending = new Map<number, PendingRequest>();
+  private nextId = 1;
+  private failure?: Error;
+  private closing?: Promise<void>;
+
+  constructor(private readonly options: AcpClientOptions) {
+    const child = this.child = spawnSafeProcess(options.command, options.args, options.spawnOptions);
+    child.once('error', (error) => this.fail(error));
+    child.stdin.on('error', (error) => this.fail(error));
+    child.once('exit', (code, signal) => this.fail(new Error('ACP process exited: ' + (signal ?? code))));
+    readLines(child.stderr, (line) => options.onDiagnostic?.(line));
+    readLines(child.stdout, (line) => {
+      try {
+        const msg = fields(JSON.parse(line));
+        if (msg.jsonrpc !== '2.0') options.onDiagnostic?.(line);
+        else this.receive(msg);
+      } catch (error) {
+        options.onDiagnostic?.(error instanceof SyntaxError ? line : String(error));
+      }
+    });
+  }
+
+  initialize(): Promise<Fields> {
+    return this.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
+    });
+  }
+
+  async newSession({ cwd, mcpServers = [] }: { cwd: string; mcpServers?: readonly JsonValue[] }) {
+    const result = await this.request('session/new', { cwd, mcpServers });
+    const sessionId = text(result.sessionId);
+    if (!sessionId) throw new Error('Missing ACP sessionId');
+    return { sessionId };
+  }
+
+  prompt({ sessionId, prompt }: { sessionId: string; prompt: string }): Promise<Fields> {
+    return this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+  }
+
+  async cancel({ sessionId }: { sessionId: string }): Promise<void> {
+    if (!this.failure) this.send({ method: 'session/cancel', params: { sessionId } });
+    await this.close();
+  }
+
+  close(): Promise<void> {
+    this.fail(new Error('ACP client closed'));
+    return this.closing ??= killProcessTree(this.child);
+  }
+
+  private fail(error: Error): void {
+    this.failure ??= error;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+  }
+
+  private send(message: Fields): void {
+    if (this.failure) return;
+    this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', 'utf8');
+  }
+
+  private request(method: string, params: Fields): Promise<Fields> {
+    if (this.failure) return Promise.reject(this.failure);
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const pending: PendingRequest = { resolve, reject };
+      if (method !== 'session/prompt') {
+        pending.timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error('ACP handshake timed out: ' + method));
+        }, this.options.handshakeTimeoutMs ?? 30_000);
+      }
+      this.pending.set(id, pending);
+      this.send({ id, method, params });
+    });
+  }
+
+  private receive({ method, id, params, result, error }: Fields): void {
+    if (typeof method === 'string') {
+      if (typeof id === 'number' || typeof id === 'string') {
+        if (method === 'session/request_permission') {
+          // Do not block the line reader while an operator is deciding.
+          void this.replyPermission(id, fields(params));
+        } else {
+          this.send({ id, error: { code: -32601, message: 'Method not found' } });
+        }
+      } else if (method === 'session/update') {
+        this.options.onUpdate?.(fields(params));
+      }
+      return;
+    }
+    if (typeof id !== 'number') return;
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    if (error !== undefined) pending.reject(new Error(text(fields(error).message) ?? 'ACP request failed'));
+    else if (result === undefined) pending.reject(new Error('Invalid ACP response'));
+    else pending.resolve(fields(result));
+  }
+
+  private async replyPermission(id: string | number, params: Fields): Promise<void> {
+    let optionId: string | undefined;
+    try {
+      const decision = await this.options.onPermissionRequest?.(params);
+      if (decision === 'allow' || decision === 'deny') {
+        const options = Array.isArray(params.options) ? params.options.map(fields) : [];
+        const prefix = decision === 'allow' ? 'allow' : 'reject';
+        for (const suffix of ['_once', '_always']) {
+          optionId = text(options.find((o) => o.kind === prefix + suffix)?.optionId);
+          if (optionId) break;
+        }
+      }
+    } catch (error) {
+      this.options.onDiagnostic?.('Permission handler failed: ' + String(error));
+    }
+    const outcome = optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' };
+    this.send({ id, result: { outcome } });
+  }
+}

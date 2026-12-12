@@ -1,5 +1,5 @@
 import type {
-  AgentEvent, PermissionDecision, ProviderManifest, TokenUsage,
+  AgentEvent, DataPolicy, PermissionDecision, ProviderManifest, TokenUsage,
 } from './schemas.js';
 
 export interface ProbeResult {
@@ -22,6 +22,7 @@ export interface CompiledWorkspaceConfig {
   /** Paths relative to the worktree, for registration in its Git exclude file. */
   generatedFiles: readonly string[];
   mountedSkillDirs: readonly string[];
+  envOverrides?: Record<string, string>;
 }
 
 export interface AgentAdapter {
@@ -31,6 +32,8 @@ export interface AgentAdapter {
     taskId: string;
     worktree: WorktreeInfo;
     config: CompiledWorkspaceConfig;
+    projectPolicy?: DataPolicy;
+    accountPolicy?: DataPolicy;
   }): Promise<string>;
   prompt(sessionId: string, prompt: string): AsyncIterable<AgentEvent>;
   decidePermission(sessionId: string, decision: PermissionDecision): Promise<void>;

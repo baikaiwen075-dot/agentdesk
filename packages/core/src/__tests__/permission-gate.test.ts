@@ -1,0 +1,210 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+import { UniversalAcpAdapter } from '@agentdesk/acp-runtime';
+import {
+  ApprovalRecordSchema, RelayMessageSchema, PROTOCOL_VERSION,
+  type AgentEvent, type PermissionDecision, type PermissionRequest, type ProviderManifest,
+} from '@agentdesk/shared';
+import { PermissionGate, type PermissionContext } from '../index.js';
+
+const context: PermissionContext = {
+  roleProfile: { permissionPolicy: { low: 'allow', medium: 'ask', high: 'deny' } },
+  worktreePath: process.cwd(), writeScope: ['src', 'tests/a.ts'],
+};
+const permissive: PermissionContext = {
+  ...context, roleProfile: { permissionPolicy: { low: 'allow', medium: 'allow', high: 'allow' } },
+};
+
+function request(changes: Partial<PermissionRequest> = {}): PermissionRequest {
+  return {
+    id: randomUUID(), taskId: 'task', sessionId: 'session', timestamp: new Date().toISOString(),
+    action: 'write_file', risk: 'low', description: 'Edit file', ...changes,
+  };
+}
+
+function decide(requestId: string, decision: 'allow' | 'deny'): PermissionDecision {
+  return { requestId, decision, decidedBy: 'mobile:operator', decidedAt: new Date().toISOString() };
+}
+
+describe('PermissionGate', () => {
+  it('auto-allows low-risk reads and scoped relative or absolute writes and audits the original request', async () => {
+    const onApprovalRequested = vi.fn();
+    const gate = new PermissionGate({ onApprovalRequested });
+    for (const input of [
+      request({ action: 'read_file', targetPath: 'docs/info.md' }),
+      request({ targetPath: 'src\\folder\\a.ts' }),
+      request({ targetPath: './src/file.ts' }),
+      request({ targetPath: join(context.worktreePath, 'tests/a.ts') }),
+    ]) {
+      const decision = await gate.requestPermission(input, context);
+      expect(decision).toMatchObject({ requestId: input.id, decision: 'allow', decidedBy: 'policy:auto' });
+    }
+    expect(onApprovalRequested).not.toHaveBeenCalled();
+    expect(gate.listPending()).toEqual([]);
+    expect(gate.listHistory('task').map((record) => ApprovalRecordSchema.parse(record))).toHaveLength(4);
+    expect(gate.listHistory('other')).toEqual([]);
+  });
+
+  it.each(['allow', 'deny'] as const)('suspends and accepts one remote %s', async (value) => {
+    const onApprovalRequested = vi.fn();
+    const gate = new PermissionGate({ onApprovalRequested });
+    const input = request({ action: 'run_command', command: 'git status', risk: 'medium' });
+    const result = gate.requestPermission(input, context);
+    expect(onApprovalRequested).toHaveBeenCalledWith(input);
+    expect(gate.listPending()).toEqual([input]);
+    expect(gate.listHistory()).toEqual([{ request: input }]);
+    const envelope = { version: PROTOCOL_VERSION, type: 'approval_request', request: input };
+    expect(RelayMessageSchema.parse(envelope)).toEqual(envelope);
+    gate.listPending()[0]!.description = 'modified';
+    expect(gate.resolveDecision(decide('unrelated', value))).toBe(false);
+    const decision = decide(input.id, value);
+    expect(gate.resolveDecision(decision)).toBe(true);
+    expect(await result).toEqual(decision);
+    expect(gate.resolveDecision(decision)).toBe(false);
+    expect(gate.listPending()).toEqual([]);
+    expect(gate.listHistory()).toEqual([{ request: input, decision }]);
+    await expect(gate.requestPermission(input, context)).rejects.toThrow(/Duplicate/);
+  });
+
+  it('cancels only the requested task and fails closed on timeout and notification failure', async () => {
+    const gate = new PermissionGate({ timeoutMs: 50 });
+    const pending = [request(), request(), request({ taskId: 'other' })].map((req) => gate.requestPermission(req, context));
+    expect(gate.cancelTaskPending('task')).toBe(2);
+    expect(gate.listPending()).toHaveLength(1);
+    const decisions = await Promise.all(pending);
+    expect(decisions.map((d) => d.decidedBy)).toEqual(['policy:cancelled', 'policy:cancelled', 'policy:timeout']);
+    expect(decisions.every((d) => d.decision === 'deny')).toBe(true);
+    expect(gate.listPending()).toEqual([]);
+    const failed = new PermissionGate({ onApprovalRequested: async () => { throw new Error('offline'); } });
+    expect(await failed.requestPermission(request(), context)).toMatchObject({ decision: 'deny', decidedBy: 'policy:error' });
+  });
+
+  it.each([
+    'rm -rf ./build', 'RM -fr file', 'rm -r -f temp', 'rm --recursive --force build',
+    'git push --force origin main', 'git push origin main -f', 'git push -f', 'git reset --hard',
+    'format C:', 'DEL /F /S /Q file.txt', 'echo ok && git push --force', 'cat ~/.aws/credentials',
+  ])('always blocks %s even under an allow-all policy', async (command) => {
+    const gate = new PermissionGate();
+    const input = request({ action: 'run_command', command });
+    expect(await gate.requestPermission(input, permissive)).toMatchObject({ decision: 'deny', decidedBy: 'policy:deny' });
+    expect(gate.listPending()).toEqual([]);
+    expect(gate.listHistory()[0]?.request.command).toBe(command);
+  });
+
+  it.each([
+    '~/.ssh/id_ed25519', 'C:\\Users\\user\\.AWS\\credentials', '/home/user/.gnupg/config',
+    'C:\\user\\auth.json', '~\\secrets.enc', '../out', 'src\\..\\..\\out', 'src/.. /out', '\\\\host\\share\\test',
+  ])('rejects unsafe reads and writes to %s', async (targetPath) => {
+    const gate = new PermissionGate();
+    for (const action of ['read_file', 'write_file'] as const) {
+      expect(await gate.requestPermission(request({ action, targetPath }), permissive)).toMatchObject({ decision: 'deny' });
+    }
+    expect(gate.listPending()).toEqual([]);
+  });
+
+  it('rejects a write through a junction or symlink to a directory outside the worktree', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agentdesk-guard-'));
+    try {
+      const worktreePath = join(dir, 'repo');
+      const host = join(dir, 'host');
+      await mkdir(worktreePath);
+      await mkdir(host);
+      await symlink(host, join(worktreePath, 'src'), process.platform === 'win32' ? 'junction' : 'dir');
+      const gate = new PermissionGate();
+      const result = await gate.requestPermission(request({ targetPath: 'src/new.txt' }), { ...permissive, worktreePath });
+      expect(result.decision).toBe('deny');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it('never auto-allows missing paths, prefix collisions, extra locations or out-of-scope deletes', async () => {
+    const gate = new PermissionGate();
+    for (const input of [
+      request(), request({ targetPath: 'src-other/file' }), request({ targetPath: 'src/../docs/a' }),
+      request({ action: 'delete_file', targetPath: 'tests/a.ts.bak' }),
+      request({ targetPath: 'src/file', additionalPaths: ['docs/other'] }),
+      request({ targetPath: 'docs/file', risk: 'high' }),
+    ]) {
+      const pending = gate.requestPermission(input, permissive);
+      expect(gate.listPending()).toEqual([{ ...input, risk: input.risk === 'high' ? 'high' : 'medium' }]);
+      gate.resolveDecision(decide(input.id, 'deny'));
+      expect((await pending).decision).toBe('deny');
+    }
+  });
+
+  it('honors role denial at the effective risk, even after a scope escalation', async () => {
+    const gate = new PermissionGate();
+    expect((await gate.requestPermission(request({ targetPath: 'src/a', risk: 'high' }), context)).decision).toBe('deny');
+    const result = await gate.requestPermission(request({ targetPath: 'docs/a' }), {
+      ...context, roleProfile: { permissionPolicy: { low: 'allow', medium: 'deny', high: 'deny' } },
+    });
+    expect(result.decision).toBe('deny');
+    expect(gate.listHistory()[1]?.request.risk).toBe('medium');
+    expect(gate.listPending()).toEqual([]);
+  });
+});
+
+describe('MockAcpAgent → UniversalAcpAdapter → PermissionGate', () => {
+  const mock = fileURLToPath(new URL('../../../acp-runtime/src/__tests__/fixtures/mock-acp-agent.mjs', import.meta.url));
+  const manifest: ProviderManifest = {
+    id: 'mock', displayName: 'Mock', tier: 'L1', headless: null,
+    acp: { transport: 'stdio', command: process.execPath, args: [mock] },
+    defaults: { billingMode: 'api', dataPolicy: 'private' },
+    configTargets: { rulesFile: 'AGENTS.md', skillsDir: '.agents/skills', mcpFormat: 'codex-toml' },
+  };
+  const cwd = context.worktreePath;
+  const start = {
+    taskId: 'task', worktree: { path: cwd, repoPath: cwd, branch: 'test', baseCommit: 'abc' },
+    config: { providerId: 'mock', worktreePath: cwd, generatedFiles: [], mountedSkillDirs: [] },
+  };
+
+  it('allows a scoped edit, pauses a multi-file edit, then blocks force push through the same wire', async () => {
+    const gate = new PermissionGate();
+    const adapter = new UniversalAcpAdapter({
+      manifest, onPermissionRequest: (req, signal) => gate.requestPermission(req, { ...context, signal }),
+    });
+    const id = await adapter.startSession(start);
+    try {
+      const results: unknown[] = [];
+      for (const value of ['edit', 'outside', 'danger']) {
+        for await (const event of adapter.prompt(id, value)) {
+          if (value === 'outside' && event.kind === 'message' && event.text === 'waiting') {
+            const [pending] = gate.listPending();
+            expect(pending).toMatchObject({
+              sessionId: id, taskId: 'task', risk: 'medium', targetPath: 'src/app.ts', additionalPaths: ['docs/other.ts'],
+            });
+            expect(gate.resolveDecision(decide(pending!.id, 'allow'))).toBe(true);
+          }
+          if (event.kind === 'tool_result') results.push(event.output);
+        }
+      }
+      expect(results).toEqual(['yes', 'yes', 'no']);
+      expect(gate.listHistory().map((r) => r.decision?.decidedBy)).toEqual(['policy:auto', 'mobile:operator', 'policy:deny']);
+      expect(gate.listHistory()[2]?.request.command).toBe('git push --force');
+    } finally { await adapter.closeSession(id); }
+  });
+
+  it('cancelling the adapter also releases a suspended approval', async () => {
+    const gate = new PermissionGate();
+    const adapter = new UniversalAcpAdapter({
+      manifest, onPermissionRequest: (req, signal) => gate.requestPermission(req, { ...context, signal }),
+    });
+    const id = await adapter.startSession(start);
+    try {
+      const events: AgentEvent[] = [];
+      for await (const event of adapter.prompt(id, 'outside')) {
+        events.push(event);
+        if (event.kind === 'message' && event.text === 'waiting') {
+          expect(gate.listPending()).toHaveLength(1);
+          await adapter.cancel(id);
+        }
+      }
+      expect(events.at(-1)).toMatchObject({ kind: 'status', status: 'cancelled' });
+      expect(gate.listPending()).toEqual([]);
+      expect(gate.listHistory()[0]?.decision).toMatchObject({ decision: 'deny', decidedBy: 'policy:cancelled' });
+    } finally { await adapter.closeSession(id); }
+  });
+});

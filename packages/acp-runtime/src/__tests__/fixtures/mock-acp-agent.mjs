@@ -1,0 +1,80 @@
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+const sessionId = 'provider-session';
+const send = (body) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\r\n', 'utf8');
+const reply = (id, result) => send({ id, result });
+const update = (sessionUpdate, details) => send({
+  method: 'session/update', params: { sessionId, update: { sessionUpdate, ...details } },
+});
+const usage = { input_tokens: 23, output_tokens: 7, cache_read_tokens: 4, cachedWriteTokens: 2 };
+const lines = createInterface({ input: process.stdin.setEncoding('utf8'), crlfDelay: Infinity });
+const toolCallId = 'tool-1';
+let pending;
+let grandchild;
+
+function prompt(id, params) {
+  const value = params.prompt[0]?.text;
+  if (params.prompt[0]?.type !== 'text' || typeof value !== 'string') throw new Error('Expected text prompt');
+  process.stderr.write('诊断 stderr\r\n', 'utf8');
+  process.stdout.write('noise on stdout\r\n', 'utf8');
+  if (process.argv.includes('--tree') && !grandchild) {
+    grandchild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      shell: false, windowsHide: true, stdio: 'ignore', env: process.env,
+    });
+    process.stderr.write('tree ' + process.pid + ' ' + grandchild.pid + '\r\n');
+  }
+  update('agent_message_chunk', { content: { type: 'text', text: value } });
+  update('agent_thought_chunk', { content: { type: 'text', text: '思考' } });
+  update('plan', { entries: [{ content: '计划', status: 'in_progress' }] });
+  const tool = { toolCallId, title: 'Edit file', kind: 'edit', rawInput: { file_path: 'src/app.ts' } };
+  if (value === 'outside') {
+    tool.locations = [{ path: 'docs/other.ts' }];
+  } else if (value === 'danger') {
+    Object.assign(tool, { title: 'Run', kind: 'execute', rawInput: { command: ['git', 'push', '--force'] } });
+  }
+  update('tool_call', tool);
+  pending = id;
+  send({
+    id: 'permission-1', method: 'session/request_permission',
+    params: {
+      sessionId, toolCall: tool,
+      options: [
+        { optionId: 'persist', name: 'Always', kind: 'allow_always' },
+        { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'no', name: 'Deny', kind: 'reject_once' },
+      ],
+    },
+  });
+  update('agent_message_chunk', { content: { type: 'text', text: 'waiting' } });
+}
+
+for await (const line of lines) {
+  const { jsonrpc, id, method, params, result } = JSON.parse(line);
+  if (jsonrpc !== '2.0') throw new Error('Invalid JSON-RPC');
+  if (method === 'initialize') {
+    const { fs, terminal } = params.clientCapabilities;
+    if (params.protocolVersion !== 1 || !fs.readTextFile || !fs.writeTextFile || !terminal) {
+      throw new Error('Invalid capabilities');
+    }
+    reply(id, { protocolVersion: 1, agentCapabilities: {} });
+  } else if (method === 'session/new') {
+    if (process.cwd() !== params.cwd || !Array.isArray(params.mcpServers)) throw new Error('Invalid new session');
+    reply(id, { sessionId });
+  } else if (method === 'session/prompt' && params.sessionId === sessionId) {
+    if (params.prompt[0].text === 'exit') process.exit(3);
+    prompt(id, params);
+  } else if (method === 'session/cancel' && params.sessionId === sessionId) {
+    if (pending) reply(pending, { stopReason: 'cancelled' });
+    pending = undefined;
+  } else if (id === 'permission-1' && pending) {
+    const { outcome, optionId } = result.outcome;
+    const output = outcome === 'selected' ? optionId : 'cancelled';
+    update('tool_call_update', { toolCallId, rawOutput: output, status: output === 'yes' ? 'completed' : 'failed' });
+    if (!process.argv.includes('--final-only')) update('usage_update', { usage });
+    reply(pending, { stopReason: 'end_turn', usage: { inputTokens: 23, outputTokens: 7, cachedReadTokens: 4, cacheWriteTokens: 2 } });
+    pending = undefined;
+  } else {
+    send({ id, error: { code: -32601, message: 'Invalid method' } });
+  }
+}

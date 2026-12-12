@@ -7,7 +7,7 @@ acp:
   args: ['--acp']
 headless:
   command: gemini
-  args: ['--prompt']
+  args: ['--output-format', stream-json, '--prompt']
 configTargets:
   rulesFile: GEMINI.md
   skillsDir: .agents/skills

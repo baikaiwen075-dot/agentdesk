@@ -1,0 +1,194 @@
+import { randomUUID } from 'node:crypto';
+import {
+  AgentEventSchema, PermissionRequestSchema, TokenUsageSchema,
+  type AgentEvent, type PermissionActionType, type PermissionRequest, type RiskLevel, type TokenUsage,
+} from '@agentdesk/shared';
+import { fields, text, type Fields } from './wire.js';
+
+export type EventContext = Pick<AgentEvent, 'taskId' | 'sessionId'>;
+
+export function agentEvent(context: EventContext, data: Fields): AgentEvent {
+  return AgentEventSchema.parse({ ...context, timestamp: new Date().toISOString(), ...data });
+}
+
+export function extractUsage(value: unknown): TokenUsage | undefined {
+  const data = fields(value);
+  const u = fields(data.usage ?? data.stats ?? data.tokenUsage ?? data.token_usage ?? data);
+  const inputTokens = u.inputTokens ?? u.input_tokens ?? u.input ?? u.prompt_tokens ?? u.promptTokenCount;
+  const outputTokens = u.outputTokens ?? u.output_tokens ?? u.output ?? u.completion_tokens ?? u.candidatesTokenCount;
+  const cacheReadTokens = u.cacheReadTokens ?? u.cachedReadTokens ?? u.cache_read_tokens ?? u.cached_read_tokens
+    ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? u.cached ?? u.cachedContentTokenCount;
+  const cacheWriteTokens = u.cacheWriteTokens ?? u.cachedWriteTokens ?? u.cache_write_tokens
+    ?? u.cached_write_tokens ?? u.cache_creation_input_tokens;
+  if ([inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].every((n) => n === undefined)) return;
+  const result = TokenUsageSchema.safeParse({
+    inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0,
+    ...(cacheReadTokens !== undefined && { cacheReadTokens }),
+    ...(cacheWriteTokens !== undefined && { cacheWriteTokens }),
+  });
+  return result.success ? result.data : undefined;
+}
+
+function contentText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(contentText).filter(Boolean).join('\n');
+  const block = fields(value);
+  return typeof block.text === 'string' ? block.text : text(block.content) ?? '';
+}
+
+function message(value: unknown): Fields[] {
+  const body = contentText(value);
+  return body ? [{ kind: 'message', text: body }] : [];
+}
+
+function call(id: unknown, name: unknown, input: unknown): Fields {
+  return { kind: 'tool_call', callId: text(id) ?? 'unknown', name: text(name) ?? 'tool', input: input ?? null };
+}
+
+function result(id: unknown, output: unknown, failed: boolean): Fields {
+  return { kind: 'tool_result', callId: text(id) ?? 'unknown', output: output ?? null, isError: failed };
+}
+
+export function normalizeAcpUpdate(payload: unknown, context: EventContext): AgentEvent[] {
+  const params = fields(payload);
+  const update = fields(params.update ?? params);
+  const { sessionUpdate, toolCallId, status, content } = update;
+  const events: Fields[] = [];
+  switch (sessionUpdate) {
+    case 'agent_message_chunk':
+    case 'agent_thought_chunk':
+      events.push(...message(content ?? update.text));
+      break;
+    case 'plan':
+      if (Array.isArray(update.entries)) events.push(...message(update.entries));
+      break;
+    case 'tool_call':
+      events.push(call(toolCallId, update.title ?? update.kind, update.rawInput));
+      break;
+    case 'tool_call_update':
+    case 'tool_result':
+      if (sessionUpdate === 'tool_result' || status === 'completed' || status === 'failed'
+        || update.rawOutput !== undefined || update.output !== undefined) {
+        events.push(result(toolCallId, update.rawOutput ?? update.output ?? content, status === 'failed' || update.isError === true));
+      }
+      break;
+  }
+  const usage = extractUsage(sessionUpdate === 'usage_update' || sessionUpdate === 'usage' ? update : update.usage);
+  if (usage) events.push({ kind: 'usage', usage });
+  return events.map((event) => agentEvent(context, event));
+}
+
+function headlessBlock(block: Fields): Fields[] {
+  switch (block.type) {
+    case 'text':
+    case 'text_delta':
+    case 'agent_message':
+    case 'reasoning':
+      return message(block.text);
+    case 'thinking':
+      return message(block.thinking);
+    case 'tool_use':
+      return [call(block.id ?? block.tool_id, block.name ?? block.tool_name, block.input ?? block.parameters)];
+    case 'tool_result':
+      return [result(block.tool_use_id ?? block.tool_id, block.content ?? block.output,
+        block.is_error === true || block.status === 'error' || block.status === 'failed')];
+    default:
+      return [];
+  }
+}
+
+export function normalizeHeadlessLine(line: string, context: EventContext): AgentEvent[] {
+  let data: Fields;
+  try {
+    data = fields(JSON.parse(line));
+  } catch {
+    return line.trim() ? [agentEvent(context, { kind: 'diagnostic', level: 'warning', message: line })] : [];
+  }
+  const events: Fields[] = [];
+  const msg = fields(data.message);
+  const item = fields(data.item);
+  switch (data.type) {
+    case 'assistant':
+    case 'user':
+      if (Array.isArray(msg.content)) {
+        for (const value of msg.content) {
+          const block = fields(value);
+          if (data.type === 'assistant' || block.type === 'tool_result') events.push(...headlessBlock(block));
+        }
+      } else if (data.type === 'assistant') events.push(...message(msg.content));
+      break;
+    case 'stream_event':
+      events.push(...headlessBlock(fields(fields(data.event).delta)));
+      break;
+    case 'item.started':
+    case 'item.completed':
+      if (['command_execution', 'file_change', 'mcp_tool_call', 'web_search'].includes(String(item.type))) {
+        events.push(data.type === 'item.started'
+          ? call(item.id, item.tool ?? item.type, item.command ?? item.arguments ?? item.changes ?? item.query)
+          : result(item.id, item.aggregated_output ?? item.result ?? item.changes ?? item,
+            item.status === 'failed' || (typeof item.exit_code === 'number' && item.exit_code !== 0)));
+      } else if (data.type === 'item.completed') events.push(...headlessBlock(item));
+      break;
+    case 'message':
+      if (data.role !== 'user') events.push(...message(data.content ?? data.text));
+      break;
+    case 'error':
+    case 'turn.failed':
+      events.push({ kind: 'diagnostic', level: 'error', message: text(data.message) ?? text(fields(data.error).message) ?? line });
+      break;
+    case 'result':
+      if (data.is_error === true || data.status === 'error') {
+        events.push({ kind: 'diagnostic', level: 'error', message: text(data.result) ?? line });
+      }
+      break;
+    default:
+      events.push(...headlessBlock(data));
+  }
+  const usage = extractUsage(data.usage ?? data.stats ?? (data.type === 'usage' ? data : undefined))
+    ?? extractUsage(msg.usage) ?? extractUsage(fields(data.event).usage);
+  if (usage) events.push({ kind: 'usage', usage });
+  return events.map((event) => agentEvent(context, event));
+}
+
+const actions: Record<string, [PermissionActionType, RiskLevel]> = {
+  read: ['read_file', 'low'], search: ['read_file', 'low'], read_file: ['read_file', 'low'],
+  edit: ['write_file', 'low'], write: ['write_file', 'low'], write_file: ['write_file', 'low'],
+  move: ['write_file', 'medium'], delete: ['delete_file', 'high'], delete_file: ['delete_file', 'high'],
+  execute: ['run_command', 'medium'], run_command: ['run_command', 'medium'],
+  fetch: ['network', 'medium'], git_commit: ['git_commit', 'medium'], git_push: ['git_push', 'high'],
+};
+
+function inferKind(title: string): string {
+  if (/^(?:read|view)(?:[ _-]?file)?\b/i.test(title)) return 'read';
+  if (/^(?:delete|remove)(?:[ _-]?file)?\b/i.test(title)) return 'delete';
+  if (/^(?:write|edit|create|update)(?:[ _-]?file)?\b/i.test(title)) return 'edit';
+  if (/^(?:bash|shell|execute|run|git|rm|format|del)\b/i.test(title)) return 'execute';
+  return 'other';
+}
+
+export function normalizePermissionRequest(payload: unknown, context: EventContext): PermissionRequest {
+  const tool = fields(fields(payload).toolCall);
+  const input = fields(tool.rawInput);
+  const kind = text(tool.kind) ?? inferKind(text(tool.title) ?? '');
+  const fileTool = /^(?:edit|move|read|write|delete|read_file|write_file|delete_file)$/.test(kind);
+  const locations = Array.isArray(tool.locations) ? tool.locations.map((loc) => fields(loc).path) : [];
+  const paths = [...new Set([
+    input.path, input.file_path, input.filePath, input.targetPath, input.target_path,
+    input.source, input.destination, input.oldPath, input.newPath,
+    fileTool ? text(tool.rawInput) : undefined,
+    ...(Array.isArray(input.paths) ? input.paths : []), ...locations,
+  ].map(text).filter((path): path is string => path !== undefined))];
+  const cmd = input.command ?? input.cmd ?? (kind === 'execute' || kind === 'run_command' ? tool.rawInput : undefined);
+  const args = Array.isArray(input.args) ? input.args : [];
+  const argv = Array.isArray(cmd) ? cmd : text(cmd) ? [cmd] : [];
+  const command = argv.length ? text([...argv, ...args].filter((c) => typeof c === 'string').join(' ')) : undefined;
+  const fallback: PermissionActionType = command ? 'run_command' : paths.length ? 'write_file' : 'mcp_call';
+  const [action, risk] = Object.hasOwn(actions, kind) ? actions[kind]! : [fallback, 'medium'];
+  return PermissionRequestSchema.parse({
+    ...context, timestamp: new Date().toISOString(), id: randomUUID(), action, risk,
+    description: text(tool.title) ?? command ?? (kind || 'Tool permission'),
+    ...(paths.length && { targetPath: paths[0] }),
+    ...(paths.length > 1 && { additionalPaths: paths.slice(1) }),
+    ...(command && { command }),
+  });
+}
