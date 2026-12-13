@@ -14,7 +14,7 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
   const { state, project, task } = useDesk();
   const main = useRef<HTMLElement>(null);
   const [tab, select] = useState('审批');
-  const [detail, inspect] = useState<{ projectId: string; id: string; raceId?: string }>();
+  const [detail, inspect] = useState<{ projectId: string; id: string; raceId?: string; report?: boolean }>();
   const showingTask = detail && task && detail.projectId === project?.id &&
     (detail.id === task.id || (detail.raceId === task.raceId && !!task.raceId && !!task.mergedTargetCommit));
   const detailTask = tab === '任务' && showingTask ? task : undefined;
@@ -29,11 +29,11 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
     </header>
     <main className="mobile-main" ref={main} key={[project?.id, tab, detailTask?.id].join('/')}>
       {tab === 'MCP' ? <section className="panel scroll"><McpServers/></section> : tab === '审批' ? <Approvals mobile/> : <>
-        {detailTask ? <TaskInspector task={detailTask} mobileScroll={main}/> : <>
+        {detailTask ? <TaskInspector task={detailTask} mobileScroll={main} reviewRequest={detail?.report ? detail : undefined}/> : <>
           <ProjectPicker register={register}/>
           {!project ? <Empty icon={FolderPlus} title="请先选择项目">
             <button className="primary" onClick={register}>注册项目</button>
-          </Empty> : tab === '任务' ? <TaskQueue open={({ id, raceId }) => inspect({ id, projectId: project.id, raceId })}/> :
+          </Empty> : tab === '任务' ? <TaskQueue open={({ id, raceId }, report) => inspect({ id, projectId: project.id, raceId, report })}/> :
             <section className="panel scroll p-4">
               <h2 className="mb-4"><Plus/>快速派单</h2>
               <QuickTaskForm done={({ id, raceId }) => { select('任务'); inspect({ id, projectId: project.id, raceId }); }}/>

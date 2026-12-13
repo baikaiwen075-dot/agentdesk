@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare, Trash2 } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare, Trash2, Wrench } from 'lucide-react';
 import type { AgentEvent } from '@agentdesk/shared';
 import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
+import { summarizeReviewFindings } from '../lib/reviewFix';
 import { active, statusText, tokens } from '../lib/state';
 import { DiffViewer } from './DiffViewer';
+import { ReviewFixModal } from './ReviewFixModal';
 import { TaskBadges } from './TaskBadges';
 import { clock, Loading, Modal, Notice, number, Status, Tabs } from './ui';
 
@@ -22,7 +24,7 @@ function eventDetails(event: AgentEvent) {
 
 type InspectorProps = { task: Task; mobileScroll?: RefObject<HTMLElement | null> };
 
-function Timeline({ task, mobileScroll }: InspectorProps) {
+function Timeline({ task, mobileScroll, children }: InspectorProps & { children?: ReactNode }) {
   const { state, eventError, refresh } = useDesk();
   const events = state.events[task.id];
   const ref = useRef<HTMLDivElement>(null);
@@ -37,7 +39,7 @@ function Timeline({ task, mobileScroll }: InspectorProps) {
   }, [scroll]);
   useEffect(() => {
     if (following.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [events, scroll]);
+  }, [events, scroll, task.reviewSummary]);
   const rows: AgentEvent[] = [];
   for (const event of events ?? []) {
     const last = rows.at(-1);
@@ -45,18 +47,78 @@ function Timeline({ task, mobileScroll }: InspectorProps) {
       last.text += event.text;
     } else rows.push({ ...event });
   }
+  const reviewed = rows.findLastIndex(event => event.kind === 'diagnostic' && event.message === 'Cross-review complete');
   return <div ref={ref} className="scroll timeline grow">
     <Notice error={eventError} retry={refresh}/>
     <div className="entry"><div className="row"><b>任务指令</b><time>{clock(task.createdAt)}</time></div><pre>{task.prompt}</pre></div>
     {events && events.length >= 600 && <small>显示最近 600 条事件</small>}
     {rows.map((event, i) => {
       const { title, text, tone } = eventDetails(event);
-      return <div key={i} className={'entry ' + tone}>
-        <div className="row"><b>{title}</b><time>{clock(event.timestamp)}</time></div>
-        <pre className={event.kind.startsWith('tool') ? 'code-box' : ''}>{text}</pre>
-      </div>;
+      return <Fragment key={i}>
+        <div className={'entry ' + tone}>
+          <div className="row"><b>{title}</b><time>{clock(event.timestamp)}</time></div>
+          <pre className={event.kind.startsWith('tool') ? 'code-box' : ''}>{text}</pre>
+        </div>
+        {i === reviewed && children}
+      </Fragment>;
     })}
+    {reviewed < 0 && children}
     {active(task) && <div className="row cyan"><Activity/>{statusText[task.status]}</div>}
+  </div>;
+}
+
+type Findings = ReturnType<typeof summarizeReviewFindings>;
+const levels = { high: '高危', medium: '中危', low: '低危' };
+
+function FindingList({ items }: Pick<Findings, 'items'>) {
+  if (!items.length) return null;
+  return <ul className="finding-list">
+    {items.map(({ level, title }, index) => <li key={index}>
+      <span className={'pill ' + level}>{levels[level]}</span><span>{title}</span>
+    </li>)}
+  </ul>;
+}
+
+function ReviewReport({ task, findings, review }: { task: Task; findings: Findings; review?: () => void }) {
+  const { project } = useDesk();
+  const { run, busy, error } = useAction();
+  const [copied, setCopied] = useState(false);
+  const [fixing, setFixing] = useState<Task>();
+  const close = () => setFixing(undefined);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const unparsed = findings.verdict === 'NEEDS_FIX' && !findings.high && !findings.medium;
+  return <div className="scroll grow review-tab">
+    <section className="box stack">
+      <div className="row flex-wrap">
+        <TaskBadges task={task} findings={findings} race={false}/>
+        <span className="muted">审阅方 <code>{task.reviewProviderId ?? '未记录'}</code></span>
+      </div>
+      <div className="row flex-wrap">
+        <span className="pill high">高危 {unparsed ? '—' : findings.high}</span>
+        <span className="pill medium">中危 {unparsed ? '—' : findings.medium}</span>
+        <span className="pill low">低危 {findings.low}</span>
+      </div>
+      {unparsed && <small>未能提取中高危问题的具体数量，请查看审阅原文。</small>}
+      <div className="row flex-wrap review-actions">
+        <button type="button" disabled={busy} onClick={() => run(async () => {
+          if (!navigator.clipboard) throw new Error('剪贴板不可用，请手动复制审阅原文');
+          await navigator.clipboard.writeText(task.reviewSummary ?? '');
+          setCopied(true);
+        })}><Copy/>{copied ? '已复制' : '复制审阅意见'}</button>
+        {task.status === 'reviewing' && review &&
+          <button type="button" className="primary" onClick={review}><FileSearch/>去审阅与合并修复</button>}
+        {task.status === 'completed' && project &&
+          <button type="button" className="primary" onClick={() => setFixing(task)}><Wrench/>按审阅意见新建修复任务</button>}
+      </div>
+      <Notice error={error}/>
+    </section>
+    {!!findings.items.length && <section><h3>问题速览</h3><FindingList items={findings.items}/></section>}
+    <section><h3>审阅原文</h3><pre>{task.reviewSummary}</pre></section>
+    {fixing && project && <ReviewFixModal task={fixing} project={project} close={close} done={close}/>}
   </div>;
 }
 
@@ -103,11 +165,22 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
 }
 
 const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
-export function TaskInspector({ task, review, mobileScroll }: InspectorProps & { review?: () => void }) {
+const reviewTabs = ['进度流', '实时 Diff', '审阅报告', '契约与信息'] as const;
+export function TaskInspector({ task, review, mobileScroll, reviewRequest }: InspectorProps & {
+  review?: () => void; reviewRequest?: { id: string };
+}) {
   const { api, refresh, notify, tasks } = useDesk();
   const mobile = !!mobileScroll;
   const hasPeers = !!task.raceId && tasks.some(t => t.raceId === task.raceId && t.id !== task.id);
-  const [tab, setTab] = useState<typeof tabs[number]>('进度流');
+  const findings = useMemo(() => summarizeReviewFindings(task.reviewSummary, task.reviewSeverity),
+    [task.reviewSummary, task.reviewSeverity]);
+  const [selected, setTab] = useState<typeof reviewTabs[number]>(reviewRequest?.id === task.id ? '审阅报告' : '进度流');
+  // A new queue click can target the already mounted inspector. Keep its draft intact.
+  useEffect(() => {
+    if (reviewRequest?.id === task.id) setTab('审阅报告');
+  }, [reviewRequest, task.id]);
+  const tab = selected === '审阅报告' && !task.reviewSummary ? '进度流' : selected;
+  const inspectReview = () => changeTab('审阅报告');
   const head = useRef<HTMLDivElement>(null);
   const { run, busy, error } = useAction();
   const [terminal, setTerminal] = useState<Terminal>();
@@ -139,7 +212,7 @@ export function TaskInspector({ task, review, mobileScroll }: InspectorProps & {
   return <section className="panel inspector">
     <div ref={head} className="task-head stack">
       <div className="row"><Status status={task.status}/><h2 className="truncate" title={task.title}>{task.title}</h2></div>
-      <TaskBadges task={task}/>
+      <TaskBadges task={task} findings={findings} onInspectReview={inspectReview}/>
       <div className="row muted"><Bot/><code>{task.providerId}</code><span>·</span><code>{task.nodeId}</code>
         {task.branchName && <><GitBranch/><code className="truncate">{task.branchName}</code></>}
       </div>
@@ -175,11 +248,20 @@ export function TaskInspector({ task, review, mobileScroll }: InspectorProps & {
         {busy && <Loading text="处理中"/>}
       </div>
     </div>
-    <Tabs tabs={tabs} current={tab} onChange={changeTab}/>
+    <Tabs tabs={task.reviewSummary ? reviewTabs : tabs} current={tab} onChange={changeTab}/>
     <Notice error={error}/>
-    {tab === '进度流' ? <Timeline task={task} mobileScroll={mobileScroll}/>
-      : tab === '实时 Diff' ? <DiffViewer task={task} mobile={mobile}/> : <Contract task={task}/>}
-    {(mobile ? canPrompt : review) && <div className="composer">
+    {tab === '进度流' && <Timeline task={task} mobileScroll={mobileScroll}>
+      {task.reviewSummary && findings.verdict === 'NEEDS_FIX' && <section className="review-callout">
+        <h3>{task.reviewProviderId ? '审阅方 ' + task.reviewProviderId : '交叉审阅'} {findings.high && findings.medium
+          ? `发现 ${findings.high} 项高危、${findings.medium} 项中危问题` : findings.headline + '问题'}</h3>
+        <FindingList items={findings.items.slice(0, 3)}/>
+        <button type="button" onClick={inspectReview}>查看全部审阅意见 →</button>
+      </section>}
+    </Timeline>}
+    {tab === '实时 Diff' && <DiffViewer task={task} mobile={mobile}/>}
+    {tab === '审阅报告' && <ReviewReport task={task} findings={findings} review={review}/>}
+    {tab === '契约与信息' && <Contract task={task}/>}
+    {(mobile || tab === '审阅报告' ? canPrompt : review) && <div className="composer">
       <textarea rows={mobile ? 1 : 2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
         title={promptHint} placeholder={promptHint} onKeyDown={e => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {

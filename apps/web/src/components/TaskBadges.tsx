@@ -1,16 +1,28 @@
+import { useMemo } from 'react';
 import type { Task } from '../lib/api';
-import { parseReviewVerdictTag } from '../lib/reviewFix';
+import { summarizeReviewFindings } from '../lib/reviewFix';
 
-export function TaskBadges({ task, compact = false, race = true }: { task: Task; compact?: boolean; race?: boolean }) {
-  const tag = parseReviewVerdictTag(task.reviewSummary);
-  const pass = tag ? tag === 'PASS' : task.reviewSeverity === 'pass';
-  const flagged = tag ? tag === 'NEEDS_FIX' : task.reviewSeverity === 'high_or_medium';
+type BadgeProps = {
+  task: Task; compact?: boolean; race?: boolean;
+  findings?: ReturnType<typeof summarizeReviewFindings>; onInspectReview?: () => void;
+};
+
+export function TaskBadges({ task, compact = false, race = true, findings, onInspectReview }: BadgeProps) {
+  const report = useMemo(() => findings ?? summarizeReviewFindings(task.reviewSummary, task.reviewSeverity),
+    [findings, task.reviewSummary, task.reviewSeverity]);
   if (!(race && task.raceId) && !task.autoReviewLoop && !task.reviewSummary) return null;
+  const pass = report.verdict === 'PASS';
+  const flagged = report.verdict === 'NEEDS_FIX';
+  const tone = pass ? 'emerald' : flagged ? 'rose' : 'amber';
+  const short = pass ? '绿灯' : !flagged ? '结论待确认' : task.status === 'reviewing' ? '待修复'
+    : report.high ? '有高危项' : report.medium ? '有中危项' : '审阅有问题';
   return <span className="task-badges row flex-wrap">
     {race && task.raceId && <span className="pill cyan">赛马</span>}
     {task.autoReviewLoop && <span className="pill violet">Auto-Loop 第 {task.autoReviewRound ?? 0} 轮</span>}
-    {task.reviewSummary && (pass ? <span className="pill emerald">{compact ? '绿灯' : '绿灯 PASS'}</span>
-      : flagged ? <span className="pill rose">{compact ? '待修复' : '发现中高危 · 需修复'}</span>
-      : <span className="pill amber">结论待确认</span>)}
+    {task.reviewSummary && (onInspectReview
+      ? <button type="button" className={'pill badge-btn ' + tone} onClick={onInspectReview} title="查看审阅报告"
+        aria-label={compact ? short + ' · 查看「' + task.title + '」的审阅报告' : undefined}>
+        {compact ? short : report.label}</button>
+      : <span className={'pill ' + tone}>{compact ? short : report.headline}</span>)}
   </span>;
 }

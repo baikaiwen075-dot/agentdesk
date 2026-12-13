@@ -60,9 +60,10 @@ export function MissionControlView({ register, dispatchTask, plan, review }: {
 }) {
   const { task, project, loading, state, syncError, refresh } = useDesk();
   const [retry, setRetry] = useState(false);
+  const [reviewRequest, requestReview] = useState<{ id: string }>();
   return <div className="workbench">
-    <TaskQueue/>
-    {task ? <TaskInspector key={task.id} task={task} review={review}/> :
+    <TaskQueue open={(t, report) => requestReview(report ? { id: t.id } : undefined)}/>
+    {task ? <TaskInspector key={task.id} task={task} review={review} reviewRequest={reviewRequest}/> :
       <section className="panel flex flex-col min-h-0">
         <div className="panel-head"><h2><Workflow/>任务工作台</h2>{project && <span className="pill"><GitBranch/>{project.defaultBranch}</span>}</div>
         <div className="welcome scroll">

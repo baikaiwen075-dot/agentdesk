@@ -19,14 +19,16 @@ import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
 import { RaceComparePanel } from '../components/RaceComparePanel';
 import { MobileShell } from '../views/MobileShell';
 import { PlanStudioView } from '../views/PlanStudioView';
-import { ReviewFixModal, ReviewMergeView } from '../views/ReviewMergeView';
+import { ReviewMergeView } from '../views/ReviewMergeView';
+import { ReviewFixModal } from '../components/ReviewFixModal';
+import { TaskBadges } from '../components/TaskBadges';
 import { TaskInspector } from '../components/TaskInspector';
 import { TaskQueue } from '../components/TaskQueue';
 import { Tabs } from '../components/ui';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
-import { dispatchReviewFix, parseReviewVerdictTag, reviewFixDraft, reviewFixScope, reviseFromReview } from '../lib/reviewFix';
+import { dispatchReviewFix, parseReviewVerdictTag, reviewFixDraft, reviewFixScope, reviseFromReview, summarizeReviewFindings } from '../lib/reviewFix';
 import {
   blocked, detectScopeConflicts, groupTasks, initialState, joinEvents, parseDiff, pendingCount, projectTasks,
   reducer, selectedProject, selectedTask, type State,
@@ -246,6 +248,53 @@ describe('MCP connection and import', () => {
   });
 });
 
+describe('review findings', () => {
+  it('counts each finding once across both sections, preserving titles in priority order', () => {
+    const report = summarizeReviewFindings([
+      '### 发现的问题', '1. 【低危】提示不清晰', '#### 2. **高** · 缺少校验', '- 根因：高风险输入',
+      '* **中危**：重复请求', '- 中–高：令牌泄漏', '### 潜在风险与兼容性', '- 高危：未来可能不兼容',
+      '### 安全审查', '- 高危：权限绕过', '> - 高危：引用', '```diff', '- 高危：示例', '```',
+      '### 审阅结论', '- 高危和中危问题必须修复', '[VERDICT: NEEDS_FIX]',
+    ].join('\r\n'));
+    expect(report).toMatchObject({ high: 3, medium: 1, low: 1, label: '发现 3 高 1 中 · 点击查看' });
+    expect(report.items).toEqual([
+      { level: 'high', title: '缺少校验' }, { level: 'high', title: '令牌泄漏' }, { level: 'high', title: '权限绕过' },
+      { level: 'medium', title: '重复请求' }, { level: 'low', title: '提示不清晰' },
+    ]);
+  });
+
+  it('handles mixed and parenthesized Antigravity labels without inferring high severity from prose', () => {
+    const report = summarizeReviewFindings([
+      '### 发现的问题', '#### 1. **[Medium (Visual Bug)]** 翅膀位置偏移', '- 文件：`pelican-bike.html`',
+      '#### 2. **车轮错位**（Low–Medium）', '#### 3. 脚踏板闪烁', '- **Severity**: Low-Medium',
+      '### 安全审查', '- 未发现高危或中危问题', '- No High or Critical findings', '[VERDICT: NEEDS_FIX]',
+    ].join('\n'));
+    expect(report).toMatchObject({ high: 0, medium: 3, low: 0, label: '发现 3 项中危 · 点击查看' });
+    expect(report.items.map(item => item.title)).toEqual(['翅膀位置偏移', '车轮错位', '脚踏板闪烁']);
+  });
+
+  it('supports English headings, older unsectioned lists and explicit verdicts', () => {
+    expect(summarizeReviewFindings('### Findings\n- High: incorrect result\n### Security Review\n* Critical: bad key\n1. Low: typo'))
+      .toMatchObject({ high: 2, medium: 0, low: 1, label: '发现 2 项高危 · 点击查看' });
+    expect(summarizeReviewFindings('- **Medium**: layout')).toMatchObject({ medium: 1, verdict: 'NEEDS_FIX' });
+    expect(summarizeReviewFindings('### 发现的问题\n- 未发现高危问题\n- High: none\n### 安全审查\n无中高危\n[VERDICT: PASS]', 'high_or_medium'))
+      .toMatchObject({ high: 0, medium: 0, low: 0, items: [], label: '绿灯 · 无中高危' });
+    expect(summarizeReviewFindings('[VERDICT: NEEDS_FIX]', 'pass').label).toBe('发现中高危 · 点击查看');
+    expect(summarizeReviewFindings('参见附件', 'high_or_medium').label).toBe('发现中高危 · 点击查看');
+    expect(summarizeReviewFindings('未发现问题', 'pass').label).toBe('绿灯 · 无中高危');
+    expect(summarizeReviewFindings().label).toBe('结论待确认 · 点击查看');
+  });
+
+  it('keeps spaced ranges together, and does not count severity headings with zero findings', () => {
+    const report = summarizeReviewFindings([
+      '### 发现的问题', '#### 1. Medium (Visual Bug)', '- Low - Medium: jitter', '- **严重程度**：【中危】边界错误',
+      '### 安全审查', '- 高危（High）：未发现', '- Critical: 0', '- 未发现【高危】漏洞',
+    ].join('\n'));
+    expect(report).toMatchObject({ high: 0, medium: 3, low: 0 });
+    expect(report.items.map(item => item.title)).toEqual(['Visual Bug', 'jitter', '边界错误']);
+  });
+});
+
 describe('review and project workflows', () => {
   function provider(id: string, dataPolicy: Project['dataPolicy'] = 'private'): ProviderManifest {
     return {
@@ -261,6 +310,10 @@ describe('review and project workflows', () => {
     reviewSummary: '### 发现的问题\n高 · src/a.ts 第 3 行\n修复空值处理。',
   };
   const done = () => undefined;
+  const flagged: Task = {
+    ...reviewed, autoReviewLoop: true, autoReviewRound: 2, reviewSeverity: 'high_or_medium',
+    reviewSummary: '### 发现的问题\n- 低危：提示不清晰\n- 中危：重复请求\n- Medium: stale state\n- Low: typo\n### 安全审查\n未发现问题',
+  };
   function render(child: ReactNode, tasks: Task[] = [reviewed], current: Project = configured) {
     function Workspace() {
       const desk = useDeskModel('');
@@ -273,7 +326,20 @@ describe('review and project workflows', () => {
     return renderToStaticMarkup(createElement(Workspace));
   }
 
-  describe('mobile task reading', () => {
+  it('offers an interactive verdict only with a handler and uses historical labels on completed rows', () => {
+    const badge = render(createElement(TaskBadges, { task: flagged, onInspectReview: done }));
+    expect(badge).toMatch(/<button type="button" class="pill badge-btn rose"[^>]*>发现 2 项中危 · 点击查看<\/button>/);
+    const queue = render(createElement(TaskQueue), [flagged, { ...flagged, id: 'done', status: 'completed' }]);
+    expect(queue).toContain('待修复');
+    expect(queue).toContain('有中危项');
+    expect(queue).not.toMatch(/badge-btn|点击查看/);
+    const withInspector = render(createElement(TaskQueue, { open: done }), [flagged]);
+    expect(withInspector).toMatch(/class="task-select".*<\/button><span class="task-badges .*<button type="button" class="pill badge-btn rose"/);
+    const opaque = { ...flagged, status: 'completed', reviewSummary: '[VERDICT: NEEDS_FIX]' } satisfies Task;
+    expect(render(createElement(TaskBadges, { task: opaque, compact: true }))).toContain('审阅有问题');
+  });
+
+  describe('task reading', () => {
     const completed: Task = { ...reviewed, status: 'completed', worktreePath: 'worktree', canPrompt: false };
     const file = { path: 'pelican-bike.html', status: 'M', additions: 1, deletions: 0 };
     const patch = 'diff --git a/pelican-bike.html b/pelican-bike.html\n@@ -0,0 +1 @@\n+' + 'x'.repeat(400);
@@ -283,9 +349,9 @@ describe('review and project workflows', () => {
     // state update before producing the final markup, without mocking useState.
     type Control = {
       children?: ReactNode; className?: string; onClick?: () => void;
-      open?: (task: Task) => void; onChange?: (tab: string) => void;
+      open?: (task: Task, report?: boolean) => void; onChange?: (tab: string) => void; onInspectReview?: () => void;
     };
-    type Find = (selector: string | typeof TaskQueue | typeof Tabs) => Control;
+    type Find = (selector: string | typeof TaskQueue | typeof TaskBadges | typeof Tabs) => Control;
     function interact(view: () => ReactNode, ...steps: ((find: Find) => void)[]) {
       function Step() {
         const tree = view();
@@ -307,6 +373,50 @@ describe('review and project workflows', () => {
       expect(steps).toHaveLength(0);
       return html;
     }
+
+    it('previews three findings and opens the full report via the verdict, callout or tab', () => {
+      const view = () => TaskInspector({ task: flagged, review: done });
+      const progress = interact(view);
+      expect(progress).toMatch(/进度流.*实时 Diff.*审阅报告.*契约与信息/);
+      expect(progress).toContain('class="review-callout"');
+      expect(progress).toContain('审阅方 other 发现 2 项中危问题');
+      expect(progress).toContain('查看全部审阅意见 →');
+      expect(progress).toContain('重复请求');
+      expect(progress).not.toContain('typo');
+      for (const report of [
+        interact(view, find => find(TaskBadges).onInspectReview!()),
+        interact(view, find => find('button').onClick!()),
+        interact(view, find => find(Tabs).onChange!('审阅报告')),
+      ]) {
+        expect(report).toContain('aria-pressed="true">审阅报告');
+        expect(report).toContain('class="finding-list"');
+        expect(report).toContain('class="pill medium">中危</span>');
+        for (const text of ['高危 0', '中危 2', '低危 2', 'Auto-Loop 第 2 轮', '复制审阅意见', '去审阅与合并修复', flagged.reviewSummary!]) {
+          expect(report).toContain(text);
+        }
+        expect(report).not.toMatch(/review-callout|按审阅意见新建修复任务/);
+      }
+    });
+
+    it('keeps three tabs before review, omits the warning for PASS and offers a new task after completion', () => {
+      expect(interact(() => TaskInspector({ task }))).not.toMatch(/审阅报告|review-callout|badge-btn/);
+      const pass = interact(() => TaskInspector({ task: { ...flagged, reviewSummary: '[VERDICT: PASS]' } }));
+      expect(pass).toContain('绿灯 · 无中高危');
+      expect(pass).not.toContain('review-callout');
+      for (const mobileScroll of [undefined, createRef<HTMLElement>()]) {
+        const html = interact(() => TaskInspector({ task: completed, mobileScroll }), find => find(TaskBadges).onInspectReview!());
+        expect(html).toContain('按审阅意见新建修复任务');
+        expect(html).toContain('复制审阅意见');
+        expect(html).not.toContain('去审阅与合并修复');
+      }
+      for (const mergedTargetCommit of [undefined, 'merged']) {
+        const source = { ...completed, mergedTargetCommit, writeScope: [], canOpenTerminal: false };
+        const modal = render(createElement(ReviewFixModal, { task: source, project, close: done, done }), [source]);
+        expect(modal).toContain('确认派发修复');
+        expect(modal).toContain('原工作树已清理');
+        expect(modal).not.toMatch(/任务已更新|确认合并|Squash|确认原地修复|class="primary" disabled/);
+      }
+    });
 
     it('toggles wrap and its pressed state together without changing the patch or desktop default', () => {
       const view = () => DiffViewer({ task: completed, resource, mobile: true });
@@ -337,6 +447,9 @@ describe('review and project workflows', () => {
       expect(html).toMatch(/<header[^>]*>.*返回队列.*<\/header><main class="mobile-main"><section class="panel inspector">/);
       for (const text of ['进度流', '实时 Diff', '契约与信息', '任务指令', 'timeline']) expect(html).toContain(text);
       expect(html).not.toContain('composer');
+      const report = interact(shell, tasks, find => find(TaskQueue).open!(completed, true));
+      expect(report).toContain('aria-pressed="true">审阅报告');
+      expect(report).toContain('按审阅意见新建修复任务');
       const back = interact(shell, tasks, open, find => find('ghost back').onClick!());
       expect(back).toContain('任务队列');
       expect(back).not.toContain('返回队列');
@@ -391,7 +504,7 @@ describe('review and project workflows', () => {
     const tasks = [c, a, b];
     const html = render(createElement(ReviewMergeView, { done }), tasks);
     for (const text of ['同场赛马对比', 'CLI codex', 'CLI other', 'CLI review', '验证 · 通过', 'Auto-Loop 第 1 轮',
-      '绿灯 PASS', '发现中高危', '待修复', 'Token 总量', 'USD', '切换查看', '采纳此方案合并并清理落选方案']) {
+      '绿灯 · 无中高危', '发现中高危', '待修复', 'Token 总量', 'USD', '切换查看', '采纳此方案合并并清理落选方案']) {
       expect(html).toContain(text);
     }
     expect(html).toMatch(/type="checkbox"[^>]*checked[^>]*\/>合并后自动清理落选方案 Worktree 与记录/);
