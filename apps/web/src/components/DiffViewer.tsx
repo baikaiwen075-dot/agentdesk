@@ -1,14 +1,14 @@
 import { useMemo, useState } from 'react';
-import { FileCode2, Files, GitCompareArrows, RefreshCw } from 'lucide-react';
+import { FileCode2, Files, GitCompareArrows, RefreshCw, WrapText } from 'lucide-react';
 import type { Task } from '../lib/api';
 import { useDesk, useResource } from '../lib/desk';
 import { active, parseDiff } from '../lib/state';
 import { Empty, Loading, Notice } from './ui';
 
-export function Patch({ patch, snippet = false }: { patch: string; snippet?: boolean }) {
+export function Patch({ patch, snippet = false, wrap = false }: { patch: string; snippet?: boolean; wrap?: boolean }) {
   const lines = useMemo(() => parseDiff(patch), [patch]);
   const [limit, setLimit] = useState(snippet ? 14 : 1500);
-  return <div className="patch mono">
+  return <div className={wrap ? 'patch mono wrap' : 'patch mono'}>
     {lines.slice(0, limit).map((line, i) => <div className={'diff-line ' + line.kind} key={i}>
       {!snippet && <><span>{line.old}</span><span>{line.next}</span></>}{line.text}
     </div>)}
@@ -24,8 +24,11 @@ export function useTaskDiff(task?: Task) {
   return useResource(key, () => api.diff(id), revision, polling ? 4000 : 0);
 }
 
-export function DiffViewer({ task, resource }: { task: Task; resource?: ReturnType<typeof useTaskDiff> }) {
+export function DiffViewer({ task, resource, mobile = false }: {
+  task: Task; resource?: ReturnType<typeof useTaskDiff>; mobile?: boolean;
+}) {
   const [file, select] = useState('');
+  const [wrap, setWrap] = useState(mobile);
   const local = useTaskDiff(resource ? undefined : task);
   const { data, error, loading, reload } = resource ?? local;
   const index = data?.files.findIndex(f => f.path === file) ?? -1;
@@ -33,11 +36,14 @@ export function DiffViewer({ task, resource }: { task: Task; resource?: ReturnTy
   const selected = useMemo(() => index < 0 ? patch : patch.split(/(?=^diff --git )/m)[index] ?? patch, [patch, index]);
   if (!task.worktreePath || task.canOpenTerminal === false) return <Empty icon={GitCompareArrows} title="暂无 Worktree"/>;
   return <div className="diff-view">
-    <div className="row px-4 py-2 border-b border-slate-800">
+    <div className="diff-toolbar row px-4 py-2 border-b border-slate-800">
       <Files/>{data ? data.files.length + ' 个文件' : 'Worktree Diff'}
       <div className="grow"/>
-      {loading && <Loading/>}
-      <button className="icon" disabled={loading} aria-label="刷新 Diff" onClick={reload}><RefreshCw/></button>
+      {loading && <Loading text={mobile ? '' : undefined}/>}
+      {mobile && <button type="button" className="wrap-toggle" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
+        <WrapText/>自动换行
+      </button>}
+      <button type="button" className="icon" disabled={loading} aria-label="刷新 Diff" onClick={reload}><RefreshCw/></button>
     </div>
     <Notice error={error} retry={reload}/>
     {data && (data.isClean ? <Empty icon={GitCompareArrows} title="工作区没有改动"/> :
@@ -49,7 +55,7 @@ export function DiffViewer({ task, resource }: { task: Task; resource?: ReturnTy
             <span className="ml-auto emerald">+{f.additions}</span><span className="rose">−{f.deletions}</span>
           </button>)}
         </div>
-        <Patch key={file} patch={selected}/>
+        <Patch key={file} patch={selected} wrap={wrap}/>
       </>)}
   </div>;
 }

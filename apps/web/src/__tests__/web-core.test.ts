@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react';
+import { Children, createElement, createRef, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -6,6 +6,7 @@ import {
   PROTOCOL_VERSION as version, type AgentEvent, type NodeDescriptor, type PermissionRequest, type Project, type ProviderManifest,
 } from '@agentdesk/shared';
 import { App } from '../App';
+import { DiffViewer } from '../components/DiffViewer';
 import { McpModal } from '../components/McpModal';
 import { AssetHubView } from '../views/AssetHubView';
 import {
@@ -16,9 +17,12 @@ import { AutoReviewSelect, executionOptions } from '../components/TaskFields';
 import { ProjectModal, RepositoryHint } from '../components/ProjectModal';
 import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
 import { RaceComparePanel } from '../components/RaceComparePanel';
+import { MobileShell } from '../views/MobileShell';
 import { PlanStudioView } from '../views/PlanStudioView';
 import { ReviewFixModal, ReviewMergeView } from '../views/ReviewMergeView';
 import { TaskInspector } from '../components/TaskInspector';
+import { TaskQueue } from '../components/TaskQueue';
+import { Tabs } from '../components/ui';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
@@ -268,6 +272,91 @@ describe('review and project workflows', () => {
     }
     return renderToStaticMarkup(createElement(Workspace));
   }
+
+  describe('mobile task reading', () => {
+    const completed: Task = { ...reviewed, status: 'completed', worktreePath: 'worktree', canPrompt: false };
+    const file = { path: 'pelican-bike.html', status: 'M', additions: 1, deletions: 0 };
+    const patch = 'diff --git a/pelican-bike.html b/pelican-bike.html\n@@ -0,0 +1 @@\n+' + 'x'.repeat(400);
+    const resource = { loading: false, reload: done, data: { files: [file], patch, isClean: false } };
+
+    // The suite runs in Node. Invoke one control per server render so React applies its
+    // state update before producing the final markup, without mocking useState.
+    type Control = {
+      children?: ReactNode; className?: string; onClick?: () => void;
+      open?: (task: Task) => void; onChange?: (tab: string) => void;
+    };
+    type Find = (selector: string | typeof TaskQueue | typeof Tabs) => Control;
+    function interact(view: () => ReactNode, ...steps: ((find: Find) => void)[]) {
+      function Step() {
+        const tree = view();
+        const step = steps.shift();
+        if (!step) return tree;
+        const controls = new Map<unknown, Control>();
+        function collect(children: ReactNode) {
+          Children.forEach(children, child => {
+            if (!isValidElement<Control>(child)) return;
+            controls.set(child.props.className ?? child.type, child.props);
+            collect(child.props.children);
+          });
+        }
+        collect(tree);
+        step(selector => controls.get(selector)!);
+        return tree;
+      }
+      const html = render(createElement(Step), [completed]);
+      expect(steps).toHaveLength(0);
+      return html;
+    }
+
+    it('toggles wrap and its pressed state together without changing the patch or desktop default', () => {
+      const view = () => DiffViewer({ task: completed, resource, mobile: true });
+      const toggle = (find: Find) => find('wrap-toggle').onClick!();
+      for (const html of [interact(view), interact(view, toggle, toggle)]) {
+        expect(html).toContain('自动换行');
+        expect(html).toContain('class="wrap-toggle" aria-pressed="true"');
+        expect(html).toContain('class="patch mono wrap"');
+        expect(html).toContain('x'.repeat(400));
+      }
+      const off = interact(view, toggle);
+      expect(off).toContain('class="wrap-toggle" aria-pressed="false"');
+      expect(off).toContain('class="patch mono"');
+      expect(off).toContain('x'.repeat(400));
+      const desktop = render(createElement(DiffViewer, { task: completed, resource }));
+      expect(desktop).toContain('class="patch mono"');
+      expect(desktop).not.toContain('自动换行');
+    });
+
+    it('opens the mobile inspector from the queue, shows all tabs and returns via the header', () => {
+      const shell = () => MobileShell({ settings: done, register: done });
+      const tasks = (find: Find) => {
+        const button = Children.toArray(find('bottom-nav').children)[1];
+        if (isValidElement<Control>(button)) button.props.onClick!();
+      };
+      const open = (find: Find) => find(TaskQueue).open!(completed);
+      const html = interact(shell, tasks, open);
+      expect(html).toMatch(/<header[^>]*>.*返回队列.*<\/header><main class="mobile-main"><section class="panel inspector">/);
+      for (const text of ['进度流', '实时 Diff', '契约与信息', '任务指令', 'timeline']) expect(html).toContain(text);
+      expect(html).not.toContain('composer');
+      const back = interact(shell, tasks, open, find => find('ghost back').onClick!());
+      expect(back).toContain('任务队列');
+      expect(back).not.toContain('返回队列');
+    });
+
+    it('switches from progress to the mobile diff and full contract and only offers live prompts', () => {
+      const mobileScroll = createRef<HTMLElement>();
+      const view = () => TaskInspector({ task: completed, mobileScroll });
+      const diff = interact(view, find => find(Tabs).onChange!('实时 Diff'));
+      expect(diff).toContain('class="diff-view"');
+      expect(diff).toContain('class="wrap-toggle" aria-pressed="true"');
+      const contract = interact(view, find => find(Tabs).onChange!('契约与信息'));
+      expect(contract).toContain('<dl class="info">');
+      expect(contract).toContain('<dt>任务指令</dt><dd>' + completed.prompt);
+      expect(contract).toContain('<dt>交叉审阅</dt><dd>' + completed.reviewSummary);
+      for (const page of [diff, contract]) expect(page).not.toMatch(/timeline|composer/);
+      const live = render(createElement(TaskInspector, { task: { ...task, canPrompt: true }, mobileScroll }));
+      expect(live).toContain('发送追加指令');
+    });
+  });
 
   it('uses the final standalone verdict tag, with no green default', () => {
     expect(parseReviewVerdictTag()).toBeUndefined();

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ArrowLeft, ClipboardList, FolderPlus, Plug, Plus, Settings2, ShieldAlert } from 'lucide-react';
 import { McpServers } from './AssetHubView';
 import { Approvals } from '../components/ApprovalCard';
@@ -12,21 +12,24 @@ import { pendingCount } from '../lib/state';
 
 export function MobileShell({ settings, register }: { settings: () => void; register: () => void }) {
   const { state, project, task } = useDesk();
+  const main = useRef<HTMLElement>(null);
   const [tab, select] = useState('审批');
   const [detail, inspect] = useState<{ projectId: string; id: string; raceId?: string }>();
   const showingTask = detail && task && detail.projectId === project?.id &&
     (detail.id === task.id || (detail.raceId === task.raceId && !!task.raceId && !!task.mergedTargetCommit));
+  const detailTask = tab === '任务' && showingTask ? task : undefined;
   const count = pendingCount(state);
   return <div className="mobile">
-    <header className="row"><Brand/><div className="grow"/><ConnectionStatus/>
+    <header className="row">
+      {detailTask ? <button type="button" className="ghost back" onClick={() => inspect(undefined)}>
+        <ArrowLeft/>返回队列
+      </button> : <Brand/>}
+      <div className="grow"/><ConnectionStatus/>
       <button className="icon" aria-label="连接设置" onClick={settings}><Settings2/></button>
     </header>
-    <main className="mobile-main" key={project?.id}>
+    <main className="mobile-main" ref={main} key={[project?.id, tab, detailTask?.id].join('/')}>
       {tab === 'MCP' ? <section className="panel scroll"><McpServers/></section> : tab === '审批' ? <Approvals mobile/> : <>
-        {tab === '任务' && showingTask && task ? <>
-          <button className="ghost self-start" onClick={() => inspect(undefined)}><ArrowLeft/>返回队列</button>
-          <TaskInspector key={task.id} task={task}/>
-        </> : <>
+        {detailTask ? <TaskInspector task={detailTask} mobileScroll={main}/> : <>
           <ProjectPicker register={register}/>
           {!project ? <Empty icon={FolderPlus} title="请先选择项目">
             <button className="primary" onClick={register}>注册项目</button>

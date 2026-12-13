@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare, Trash2 } from 'lucide-react';
 import type { AgentEvent } from '@agentdesk/shared';
 import type { Task, Terminal } from '../lib/api';
@@ -20,14 +20,24 @@ function eventDetails(event: AgentEvent) {
   }
 }
 
-function Timeline({ task }: { task: Task }) {
+type InspectorProps = { task: Task; mobileScroll?: RefObject<HTMLElement | null> };
+
+function Timeline({ task, mobileScroll }: InspectorProps) {
   const { state, eventError, refresh } = useDesk();
   const events = state.events[task.id];
   const ref = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
+  const scroll = mobileScroll ?? ref;
+  const following = useRef(!mobileScroll);
   useEffect(() => {
-    if (following.current && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [events]);
+    const el = scroll.current;
+    if (!el) return;
+    const track = () => { following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 70; };
+    el.addEventListener('scroll', track);
+    return () => el.removeEventListener('scroll', track);
+  }, [scroll]);
+  useEffect(() => {
+    if (following.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [events, scroll]);
   const rows: AgentEvent[] = [];
   for (const event of events ?? []) {
     const last = rows.at(-1);
@@ -35,9 +45,7 @@ function Timeline({ task }: { task: Task }) {
       last.text += event.text;
     } else rows.push({ ...event });
   }
-  return <div ref={ref} className="scroll timeline grow" onScroll={({ currentTarget: el }) => {
-    following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 70;
-  }}>
+  return <div ref={ref} className="scroll timeline grow">
     <Notice error={eventError} retry={refresh}/>
     <div className="entry"><div className="row"><b>任务指令</b><time>{clock(task.createdAt)}</time></div><pre>{task.prompt}</pre></div>
     {events && events.length >= 600 && <small>显示最近 600 条事件</small>}
@@ -95,17 +103,30 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
 }
 
 const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
-export function TaskInspector({ task, review }: { task: Task; review?: () => void }) {
+export function TaskInspector({ task, review, mobileScroll }: InspectorProps & { review?: () => void }) {
   const { api, refresh, notify, tasks } = useDesk();
+  const mobile = !!mobileScroll;
   const hasPeers = !!task.raceId && tasks.some(t => t.raceId === task.raceId && t.id !== task.id);
   const [tab, setTab] = useState<typeof tabs[number]>('进度流');
+  const head = useRef<HTMLDivElement>(null);
   const { run, busy, error } = useAction();
   const [terminal, setTerminal] = useState<Terminal>();
   const [prompt, setPrompt] = useState('');
   const { canPrompt, canOpenTerminal } = task;
   const promptHint = !canPrompt ? '当前没有可追加指令的执行会话'
+    : mobile ? (task.status === 'reviewing' ? '输入修改意见…' : '追加指令…')
     : task.status === 'reviewing' ? '输入修改意见，直接在当前 Worktree 原地继续修改…  Ctrl + Enter 发送'
     : '追加指令…  Ctrl + Enter 发送';
+  function changeTab(next: typeof tab) {
+    if (next === tab) return;
+    // A shared scroll container must not carry a deep reading offset into the next tab.
+    const main = mobileScroll?.current;
+    if (main && head.current) {
+      const offset = head.current.getBoundingClientRect().bottom - main.getBoundingClientRect().top;
+      if (offset < 0) main.scrollTop += offset;
+    }
+    setTab(next);
+  }
   function send() {
     if (!canPrompt || !prompt.trim()) return;
     void run(async () => {
@@ -116,7 +137,7 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
     });
   }
   return <section className="panel inspector">
-    <div className="task-head stack">
+    <div ref={head} className="task-head stack">
       <div className="row"><Status status={task.status}/><h2 className="truncate" title={task.title}>{task.title}</h2></div>
       <TaskBadges task={task}/>
       <div className="row muted"><Bot/><code>{task.providerId}</code><span>·</span><code>{task.nodeId}</code>
@@ -154,11 +175,12 @@ export function TaskInspector({ task, review }: { task: Task; review?: () => voi
         {busy && <Loading text="处理中"/>}
       </div>
     </div>
-    <Tabs tabs={tabs} current={tab} onChange={setTab}/>
+    <Tabs tabs={tabs} current={tab} onChange={changeTab}/>
     <Notice error={error}/>
-    {tab === '进度流' ? <Timeline task={task}/> : tab === '实时 Diff' ? <DiffViewer task={task}/> : <Contract task={task}/>}
-    {review && <div className="composer">
-      <textarea rows={2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
+    {tab === '进度流' ? <Timeline task={task} mobileScroll={mobileScroll}/>
+      : tab === '实时 Diff' ? <DiffViewer task={task} mobile={mobile}/> : <Contract task={task}/>}
+    {(mobile ? canPrompt : review) && <div className="composer">
+      <textarea rows={mobile ? 1 : 2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
         title={promptHint} placeholder={promptHint} onKeyDown={e => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
             e.preventDefault();
