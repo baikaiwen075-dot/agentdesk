@@ -183,6 +183,8 @@ export function createApi(token = '') {
     cancel: (id: string) => request<Task>(taskPath(id) + '/cancel', 'POST', {}),
     review: (id: string, reviewerProviderId: string) =>
       request<Task>(taskPath(id) + '/review', 'POST', { reviewerProviderId }, true),
+    translateReview: (id: string, providerId?: string) =>
+      request<Task>(taskPath(id) + '/review/translate', 'POST', providerId ? { providerId } : {}, true),
     merge: (id: string, data: MergeOptions) =>
       request<{ task: Task; commit: string }>(taskPath(id) + '/merge', 'POST', data, true),
     terminal: (id: string) => request<Terminal>(taskPath(id) + '/terminal'),

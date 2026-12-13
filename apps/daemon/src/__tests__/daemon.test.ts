@@ -120,6 +120,38 @@ describe('MCP discovery and writes', () => {
 });
 
 describe('AgentDesk local daemon', () => {
+  it('translates stored reports synchronously or as a task operation with an optional provider', async () => {
+    const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
+    try {
+      const { id: projectId } = app.store.createProject({ name: 'Pelican', repoPath: process.cwd() });
+      const { id } = app.store.createTask({ projectId, providerId: mock.id, title: 'test', prompt: 'test', status: 'completed' });
+      const url = '/api/v1/tasks/' + id + '/review/translate';
+      const post = (payload?: object, headers?: Record<string, string>) => app.inject({ method: 'POST', url, payload, headers });
+      expect((await post()).statusCode).toBe(409);
+      const english = { reviewSummary: '### Findings\n- Medium: Wheel misaligned (`pelican-bike.html:42`)\n[VERDICT: NEEDS_FIX]' };
+      app.store.updateTask(id, english);
+      expect((await post({ providerId: ' ' })).statusCode).toBe(400);
+      expect((await post({ providerId: contributor.id })).statusCode).toBe(403);
+      const result = await post({});
+      expect(result.statusCode).toBe(200);
+      const translated = {
+        id, status: 'completed', reviewSummary: expect.stringContaining('车轮位置偏移'), reviewSeverity: 'high_or_medium',
+        canPrompt: false, canOpenTerminal: false,
+      };
+      expect(result.json()).toMatchObject(translated);
+      expect((await app.inject('/api/v1/tasks/' + id)).json()).toMatchObject(translated);
+      app.store.updateTask(id, english);
+      const accepted = await post({ providerId: reviewer.id }, { prefer: 'respond-async' });
+      expect(accepted.statusCode).toBe(202);
+      expect(accepted.json()).toMatchObject({ taskId: id, status: 'running' });
+      const operation = '/api/v1/operations/' + accepted.json<{ operationId: string }>().operationId;
+      await vi.waitFor(async () => expect((await app.inject(operation)).json()).toMatchObject({
+        status: 'completed', result: translated,
+      }), timeout);
+      expect(app.store.listSessions(id).map(session => session.providerId)).toEqual([mock.id, reviewer.id]);
+    } finally { await app.close(); }
+  }, 30_000);
+
   it('dispatches races once, accepts revision settings and polls async adoption without a false task ID', async () => {
     const { repoPath, worktreeRoot } = gitFixture();
     const app = await createDaemonServer({ dataDir: temporaryDirectory(), providers });
@@ -390,7 +422,8 @@ describe('AgentDesk local daemon', () => {
         expect((await post('/tasks')).statusCode).toBe(400);
         vi.advanceTimersByTime(100);
         expect(await health()).toMatchObject({ ok: false });
-        for (const path of ['/tasks', '/races', '/plans/generate', '/plans/id/dispatch', '/tasks/a/prompt', '/tasks/a/review']) {
+        for (const path of ['/tasks', '/races', '/plans/generate', '/plans/id/dispatch', '/tasks/a/prompt',
+          '/tasks/a/review', '/tasks/a/review/translate']) {
           expect((await post(path)).statusCode).toBe(503);
         }
         expect(store.listTasks()).toHaveLength(0);

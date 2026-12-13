@@ -28,7 +28,10 @@ import { Tabs } from '../components/ui';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
-import { dispatchReviewFix, parseReviewVerdictTag, reviewFixDraft, reviewFixScope, reviseFromReview, summarizeReviewFindings } from '../lib/reviewFix';
+import {
+  dispatchReviewFix, needsChineseTranslation, parseReviewVerdictTag, reviewFixDraft, reviewFixScope,
+  reviseFromReview, summarizeReviewFindings,
+} from '../lib/reviewFix';
 import {
   blocked, detectScopeConflicts, groupTasks, initialState, joinEvents, parseDiff, pendingCount, projectTasks,
   reducer, selectedProject, selectedTask, type State,
@@ -249,6 +252,19 @@ describe('MCP connection and import', () => {
 });
 
 describe('review findings', () => {
+  it('recognizes English headings, findings and prose without mistaking code or verdicts for English', () => {
+    for (const summary of [
+      '### Findings', '### **Security Review**\r\n未发现问题', '### 发现的问题\n- **Medium**: Wheel position drifts',
+      '- 【中危】Missing input validation', 'No issues found.', 'The handler returns before the save completes.',
+    ]) expect(needsChineseTranslation(summary), summary).toBe(true);
+    for (const summary of [
+      undefined, '', '[VERDICT: NEEDS_FIX]', '### 发现的问题\n- 【中危】修复 `useTaskDiff` 参数\n[VERDICT: PASS]',
+      '### 安全审查\n> ### Findings\n```text\n### Security Review\n- High: Bad input\n```',
+      '#### 1. **[Medium (Visual Bug)]** 翅膀位置偏移\n- 文件：`pelican-bike.html`',
+      '### 发现的问题\n- 低危：`.pelican .wing [data-side=left]` 闪烁\n- src/lib/reviewFix.ts:25',
+    ]) expect(needsChineseTranslation(summary), summary).toBe(false);
+  });
+
   it('counts each finding once across both sections, preserving titles in priority order', () => {
     const report = summarizeReviewFindings([
       '### 发现的问题', '1. 【低危】提示不清晰', '#### 2. **高** · 缺少校验', '- 根因：高风险输入',
@@ -314,12 +330,12 @@ describe('review and project workflows', () => {
     ...reviewed, autoReviewLoop: true, autoReviewRound: 2, reviewSeverity: 'high_or_medium',
     reviewSummary: '### 发现的问题\n- 低危：提示不清晰\n- 中危：重复请求\n- Medium: stale state\n- Low: typo\n### 安全审查\n未发现问题',
   };
-  function render(child: ReactNode, tasks: Task[] = [reviewed], current: Project = configured) {
+  function render(child: ReactNode, tasks: Task[] = [reviewed], current: Project = configured, health?: State['health']) {
     function Workspace() {
       const desk = useDeskModel('');
       const value = {
         ...desk, task: tasks[0], tasks, project: current,
-        state: { ...desk.state, projects: [current], providers, projectId: current.id },
+        state: { ...desk.state, projects: [current], providers, projectId: current.id, health },
       };
       return createElement(DeskContext.Provider, { value }, child);
     }
@@ -373,6 +389,43 @@ describe('review and project workflows', () => {
       expect(steps).toHaveLength(0);
       return html;
     }
+
+    it('offers translation in progress, report and merge only for English, including completed and green reports', () => {
+      const english = { ...reviewed, reviewSummary: '### Findings\n- Medium: Wheel misaligned\n[VERDICT: NEEDS_FIX]' };
+      const chinese = { ...reviewed, reviewSummary: '### 发现的问题\n- 【中危】车轮位置偏移\n[VERDICT: NEEDS_FIX]' };
+      const health: State['health'] = { ok: true, version, nodeId: 'local-win' };
+      const views = (item: Task) => [
+        createElement(TaskInspector, { task: item }),
+        createElement(TaskInspector, { task: item, reviewRequest: { id: item.id } }),
+        createElement(ReviewMergeView),
+      ];
+      for (const view of views(english)) {
+        const html = render(view, [english], configured, health);
+        expect(html).toContain('检测到该审阅报告为英文 · 点击一键翻译为中文');
+        expect(html).toMatch(/<button type="button" class="primary"><svg[^>]*lucide-languages.*翻译为中文<\/button>/);
+        expect(render(view, [english])).toMatch(/<button [^>]*disabled=""[^>]*><svg[^>]*lucide-languages/);
+      }
+      for (const view of views(chinese)) expect(render(view, [chinese])).not.toContain('翻译为中文');
+      const history = { ...completed, reviewSummary: '### Security Review\nNo issues found\n[VERDICT: PASS]' };
+      for (const view of views(history).slice(0, 2)) expect(render(view, [history])).toContain('翻译为中文');
+      const report = render(views(chinese)[1], [chinese]);
+      expect(report).toContain('问题速览');
+      expect(report).toContain('审阅原文');
+      expect(report.match(/车轮位置偏移/g)).toHaveLength(2);
+    });
+
+    it('posts translation requests with background polling and an optional provider', async () => {
+      const fetchMock = vi.fn<typeof fetch>(async () => Response.json(reviewed));
+      vi.stubGlobal('fetch', fetchMock);
+      const api = createApi();
+      await api.translateReview('a/b');
+      await api.translateReview('t', 'other');
+      expect(fetchMock.mock.calls.map(([url, init]) =>
+        [url, init?.method, JSON.parse(String(init?.body)), new Headers(init?.headers).get('Prefer')])).toEqual([
+        ['/api/v1/tasks/a%2Fb/review/translate', 'POST', {}, 'respond-async'],
+        ['/api/v1/tasks/t/review/translate', 'POST', { providerId: 'other' }, 'respond-async'],
+      ]);
+    });
 
     it('previews three findings and opens the full report via the verdict, callout or tab', () => {
       const view = () => TaskInspector({ task: flagged, review: done });

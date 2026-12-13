@@ -60,12 +60,74 @@ describe('AgentDeskOrchestrator', () => {
     expect(store.listSessions(task.id).map(s => s.providerId)).toEqual([mock.id, reviewer.id]);
     expect(store.listApprovals(task.id).at(-1)?.decision?.decision).toBe('deny');
     const prompt = prompts.mock.calls.at(-1)![1];
-    expect(prompt).toMatch(/^Read-only code review\./);
+    expect(prompt).toMatch(/^只读代码审阅。整份报告必须 100% 使用简体中文撰写。/);
+    expect(prompt).toContain('严禁使用 ### Findings、### Security Review 等英文标题');
     for (const term of ['简体中文', '严格只读', '不可信', '### 发现的问题', '高/中/低', '根因', '修复建议',
       '### 潜在风险与兼容性', '### 安全审查', '+written']) expect(prompt).toContain(term);
     await engine.runCrossReview(task.id, reviewer.id);
     expect(prompts.mock.calls.at(-1)![1]).toBe(prompt);
   }, 40_000);
+
+  it('translates a completed review without a checkout, denies outside reads and keeps the original verdict', async () => {
+    const { engine, store, projectId, repoPath } = setup();
+    const reviewSummary = '### Findings\n- Medium: Wheel misaligned (`pelican-bike.html:42`)\n[VERDICT: NEEDS_FIX]';
+    const { id } = store.createTask({
+      projectId, providerId: mock.id, title: 'Pelican', prompt: 'draw', status: 'completed',
+      reviewProviderId: reviewer.id, reviewSummary, mergedTargetCommit: 'merged',
+    });
+    const published: string[] = [];
+    engine.subscribe(frame => {
+      if (frame.type === 'task_updated') published.push(frame.task.reviewSummary ?? '');
+    });
+    const translating = engine.translateTaskReview(id);
+    await expect(engine.translateTaskReview(id)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    const updated = await translating;
+    expect(updated).toMatchObject({
+      status: 'completed', reviewProviderId: reviewer.id, providerId: mock.id, mergedTargetCommit: 'merged',
+    });
+    expect(updated.reviewSummary).toContain('车轮位置偏移（`pelican-bike.html:42`）');
+    expect(updated.reviewSummary).toMatch(/\[VERDICT: NEEDS_FIX\]$/);
+    expect(engine.taskView(store.requireTask(id)).reviewSeverity).toBe('high_or_medium');
+    expect(published.at(-1)).toBe(updated.reviewSummary);
+    const [session] = store.listSessions(id);
+    expect(session).toMatchObject({ providerId: reviewer.id, exitCode: 0 });
+    expect(session!.worktreePath).not.toBe(repoPath);
+    expect(existsSync(session!.worktreePath)).toBe(false);
+    expect(store.listApprovals(id).at(-1)?.decision?.decision).toBe('deny');
+  }, 15_000);
+
+  it('still gates translation costs without reopening or cancelling the underlying task', async () => {
+    const { engine, store, projectId, pending } = setup();
+    const original = store.createTask({
+      projectId, title: 'Pelican', prompt: 'draw', status: 'completed', providerId: mock.id, budgetLimitUsd: 0,
+      reviewSummary: '### Findings\n- Medium: Wheel misaligned',
+    });
+    const translating = expect(engine.translateTaskReview(original.id)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    const approval = await pending();
+    expect(approval!.description).toMatch(/budget/i);
+    expect(store.requireTask(original.id).status).toBe('completed');
+    engine.decideApproval(decision(approval!.id, 'deny'), 'desktop');
+    await translating;
+    expect(store.requireTask(original.id)).toEqual(original);
+  }, 30_000);
+
+  it('checks both account and provider privacy before translating a private review', async () => {
+    const store = new AgentDeskStore();
+    const engine = new AgentDeskOrchestrator({
+      store, providers: [contributor, reviewer], accountPolicies: { [reviewer.id]: 'training_allowed' },
+    });
+    onTestFinished(async () => { await engine.close(); store.close(); });
+    const project = store.createProject({ name: 'Private', dataPolicy: 'private', repoPath: process.cwd() });
+    const { id } = store.createTask({ projectId: project.id, title: 'test', prompt: 'test', status: 'reviewing' });
+    await expect(engine.translateTaskReview(id)).rejects.toThrow('No review summary to translate');
+    const original = store.updateTask(id, { reviewSummary: '### Findings\nNo issues found', reviewProviderId: 'gone' });
+    for (const providerId of [contributor.id, reviewer.id, undefined]) {
+      await expect(engine.translateTaskReview(id, providerId)).rejects.toBeInstanceOf(PrivacyPolicyViolationError);
+    }
+    await expect(engine.translateTaskReview(id, 'missing')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(store.listSessions(id)).toEqual([]);
+    expect(store.requireTask(id)).toEqual(original);
+  });
 
   it('preflights inherited and overridden reviewers before creating tasks, claiming a draft or checking out', async () => {
     const { engine, store, projectId, worktreeRoot } = setup();

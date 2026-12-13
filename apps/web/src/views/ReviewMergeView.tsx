@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { FileSearch, GitMerge, GitPullRequest, ScanEye, Wrench } from 'lucide-react';
 import { ReviewFixModal } from '../components/ReviewFixModal';
+import { ReviewTranslation } from '../components/ReviewTranslation';
 import { DiffViewer, useTaskDiff } from '../components/DiffViewer';
 import { TaskQueue } from '../components/TaskQueue';
 import { RaceComparePanel } from '../components/RaceComparePanel';
@@ -13,7 +14,8 @@ import { active, blocked, reviewSelection, statusText } from '../lib/state';
 
 function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racing: boolean }) {
   const { api, project, state, tasks, refresh, notify } = useDesk();
-  const { busy, run, error } = useAction();
+  const action = useAction();
+  const { busy, run, error } = action;
   const [choice, select] = useState<string>();
   const eligible = state.providers.filter(p => p.id !== task.providerId && !blocked(project, p));
   const providerId = eligible.find(p => p.id === choice)?.id ?? eligible[0]?.id ?? '';
@@ -38,6 +40,7 @@ function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racin
           })}><ScanEye/>{task.reviewSummary ? '重新审阅' : '开始交叉审阅'}</button>
         </> : <p className="muted">当前方案{statusText[task.status]}，可切换查看其他参赛方案。</p>}
         {task.reviewSummary && <>
+          <ReviewTranslation task={task} action={action}/>
           <pre className="code-box">{task.reviewSummary}</pre>
           {task.status === 'reviewing' && <button disabled={busy || processing} onClick={fix}>
             <Wrench/>{task.canPrompt ? '一键发回原任务原地修复' : '按审阅意见一键派发修复'}</button>}

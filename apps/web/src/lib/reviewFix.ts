@@ -28,6 +28,23 @@ function parseFinding(text: string, parent?: string): Finding | undefined {
   }
 }
 
+export function needsChineseTranslation(summary?: string): boolean {
+  if (!summary) return false;
+  return reviewLines(summary).some(line => {
+    // Ignore code, paths and verdicts even when a Chinese report contains many identifiers.
+    const text = line.replace(/`[^`]*`|\[VERDICT:[^\]]*\]|\*\*|__/gi, ' ')
+      .replace(/(?:^|\s)\S*[\\/]\S*/g, ' ').trim();
+    if (/^#{1,3}\s+(?:findings|security review|(?:potential )?risks? (?:and|&) compatibility)\b/i.test(text)) return true;
+    const content = text.replace(/^(?:#{4,6}\s+)?(?:[-*+]\s+|\d+[.)、]\s*)?/, '').replace(field, '');
+    const title = parseFinding(content)?.title;
+    const prose = title ?? content;
+    const han = prose.match(/\p{Script=Han}/gu)?.length ?? 0;
+    const words = prose.match(/\b[a-z]{2,}\b/gi)?.length ?? 0;
+    if (han) return han <= 2 && words >= 5;
+    return title ? words >= 2 || /^[a-z]{3,}$/i.test(title) : words >= 3 || /^no (?:issues|findings)\b/i.test(prose);
+  });
+}
+
 export function summarizeReviewFindings(summary?: string, fallback?: Task['reviewSeverity']) {
   const lines = reviewLines(summary ?? '');
   let inspect = !lines.some(line => /^#{1,3}\s/.test(line));

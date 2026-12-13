@@ -51,7 +51,12 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
       requestExternalRead(id);
       continue;
     }
-    if (text.startsWith('Read-only code review')) {
+    if (text.startsWith('只读翻译审阅报告')) {
+      message('### 发现的问题\n- 【中危】车轮位置偏移（`pelican-bike.html:42`）\n### 潜在风险与兼容性\n无\n### 安全审查\n未发现问题');
+      requestExternalRead(id);
+      continue;
+    }
+    if (text.startsWith('只读代码审阅')) {
       if (!text.includes('diff --git') || !text.includes('+written')) process.exit(4);
       if (process.env.MOCK_REVIEW_STOP) {
         reply(id, { stopReason: process.env.MOCK_REVIEW_STOP });

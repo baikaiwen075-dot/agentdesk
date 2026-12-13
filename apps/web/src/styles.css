@@ -334,13 +334,19 @@ dialog:has(.mcp-form) { width: min(580px, 94vw); border-radius: 19px; }
   border-color: currentColor; background: color-mix(in srgb, currentColor 18%, transparent);
 }
 .badge-btn:focus-visible { outline-color: currentColor; }
+.review-translation {
+  padding: 10px 12px; border: 1px solid #434d89; border-radius: 8px;
+  background: #707dfa12; color: #c8ceff; font-size: .94rem;
+}
+.timeline > .review-translation { margin-bottom: 12px; }
+.review-callout .review-translation { margin-top: 10px; }
 .review-callout {
   border: 1px solid #705139; border-left: 3px solid var(--yellow); border-radius: 9px;
   background: #f9bf5a0a; margin-bottom: 12px; padding: 13px 15px;
 }
 .review-callout h3 { color: #ffcf87; }
-.review-callout button { margin-top: 10px; color: #ffcf87; border-color: #705139; background: #f9bf5a0a; }
-.review-callout button:hover:enabled { background: #f9bf5a1c; }
+.review-callout > button { margin-top: 10px; color: #ffcf87; border-color: #705139; background: #f9bf5a0a; }
+.review-callout > button:hover:enabled { background: #f9bf5a1c; }
 .review-tab { padding: 16px 20px 24px; }
 .review-tab .box { gap: 10px; padding: 14px; }
 .review-tab section + section { margin-top: 18px; }

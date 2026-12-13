@@ -7,6 +7,7 @@ import { summarizeReviewFindings } from '../lib/reviewFix';
 import { active, statusText, tokens } from '../lib/state';
 import { DiffViewer } from './DiffViewer';
 import { ReviewFixModal } from './ReviewFixModal';
+import { ReviewTranslation } from './ReviewTranslation';
 import { TaskBadges } from './TaskBadges';
 import { clock, Loading, Modal, Notice, number, Status, Tabs } from './ui';
 
@@ -79,9 +80,11 @@ function FindingList({ items }: Pick<Findings, 'items'>) {
   </ul>;
 }
 
-function ReviewReport({ task, findings, review }: { task: Task; findings: Findings; review?: () => void }) {
+function ReviewReport({ task, findings, review, action }: {
+  task: Task; findings: Findings; review?: () => void; action: ReturnType<typeof useAction>;
+}) {
   const { project } = useDesk();
-  const { run, busy, error } = useAction();
+  const { run, busy } = action;
   const [copied, setCopied] = useState(false);
   const [fixing, setFixing] = useState<Task>();
   const close = () => setFixing(undefined);
@@ -103,6 +106,7 @@ function ReviewReport({ task, findings, review }: { task: Task; findings: Findin
         <span className="pill low">低危 {findings.low}</span>
       </div>
       {unparsed && <small>未能提取中高危问题的具体数量，请查看审阅原文。</small>}
+      <ReviewTranslation task={task} action={action}/>
       <div className="row flex-wrap review-actions">
         <button type="button" disabled={busy} onClick={() => run(async () => {
           if (!navigator.clipboard) throw new Error('剪贴板不可用，请手动复制审阅原文');
@@ -114,7 +118,6 @@ function ReviewReport({ task, findings, review }: { task: Task; findings: Findin
         {task.status === 'completed' && project &&
           <button type="button" className="primary" onClick={() => setFixing(task)}><Wrench/>按审阅意见新建修复任务</button>}
       </div>
-      <Notice error={error}/>
     </section>
     {!!findings.items.length && <section><h3>问题速览</h3><FindingList items={findings.items}/></section>}
     <section><h3>审阅原文</h3><pre>{task.reviewSummary}</pre></section>
@@ -182,7 +185,9 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
   const tab = selected === '审阅报告' && !task.reviewSummary ? '进度流' : selected;
   const inspectReview = () => changeTab('审阅报告');
   const head = useRef<HTMLDivElement>(null);
-  const { run, busy, error } = useAction();
+  const action = useAction();
+  const { run, busy, error } = action;
+  const translation = <ReviewTranslation task={task} action={action}/>;
   const [terminal, setTerminal] = useState<Terminal>();
   const [prompt, setPrompt] = useState('');
   const { canPrompt, canOpenTerminal } = task;
@@ -251,15 +256,16 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
     <Tabs tabs={task.reviewSummary ? reviewTabs : tabs} current={tab} onChange={changeTab}/>
     <Notice error={error}/>
     {tab === '进度流' && <Timeline task={task} mobileScroll={mobileScroll}>
-      {task.reviewSummary && findings.verdict === 'NEEDS_FIX' && <section className="review-callout">
+      {task.reviewSummary && findings.verdict === 'NEEDS_FIX' ? <section className="review-callout">
         <h3>{task.reviewProviderId ? '审阅方 ' + task.reviewProviderId : '交叉审阅'} {findings.high && findings.medium
           ? `发现 ${findings.high} 项高危、${findings.medium} 项中危问题` : findings.headline + '问题'}</h3>
+        {translation}
         <FindingList items={findings.items.slice(0, 3)}/>
         <button type="button" onClick={inspectReview}>查看全部审阅意见 →</button>
-      </section>}
+      </section> : translation}
     </Timeline>}
     {tab === '实时 Diff' && <DiffViewer task={task} mobile={mobile}/>}
-    {tab === '审阅报告' && <ReviewReport task={task} findings={findings} review={review}/>}
+    {tab === '审阅报告' && <ReviewReport task={task} findings={findings} review={review} action={action}/>}
     {tab === '契约与信息' && <Contract task={task}/>}
     {(mobile || tab === '审阅报告' ? canPrompt : review) && <div className="composer">
       <textarea rows={mobile ? 1 : 2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}

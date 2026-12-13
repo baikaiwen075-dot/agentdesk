@@ -180,6 +180,10 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
       return taskView(await orchestrator.runCrossReview(pathId(req), reviewerProviderId));
     }, { dispatch: true, background: 'task' });
   }
+  action('/tasks/:id/review/translate', 200, async req => {
+    const { providerId } = z.object({ providerId: text.optional() }).strict().default({}).parse(req.body);
+    return taskView(await orchestrator.translateTaskReview(pathId(req), providerId));
+  }, { dispatch: true, background: 'task' });
   action('/tasks/:id/merge', 200, async req => {
     const result = await orchestrator.mergeTask(pathId(req), MergeTaskSchema.parse(req.body));
     return { ...result, task: taskView(result.task) };

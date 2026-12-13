@@ -91,12 +91,13 @@ export class AgentSessions {
     private readonly store: AgentDeskStore, private readonly options: SessionOptions,
     private readonly onPlanChange?: (planId: string) => void,
     private readonly canPromptTask?: (task: StoredTask) => boolean,
+    private readonly preserveTaskStatus?: (taskId: string) => boolean,
   ) {
     this.gate = new PermissionGate({
       timeoutMs: options.approvalTimeoutMs,
       onApprovalRequested: (request) => {
         store.createApproval(request);
-        this.update(request.taskId, { status: 'awaiting_approval' });
+        if (!this.preserveTaskStatus?.(request.taskId)) this.update(request.taskId, { status: 'awaiting_approval' });
         this.emit({ type: 'approval_request', request });
       },
     });
