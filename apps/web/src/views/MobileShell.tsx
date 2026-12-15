@@ -4,7 +4,7 @@ import { CockpitView, type CockpitProps } from './CockpitView';
 import { AutomationBriefingView } from './AutomationBriefingView';
 import { McpServers } from './AssetHubView';
 import { Approvals } from '../components/ApprovalCard';
-import { Brand, ConnectionStatus, ProjectPicker } from '../components/Header';
+import { Brand, ConnectionStatus, ProjectPicker, ThemeButton, type ThemeControls } from '../components/Header';
 import { QuickTaskForm } from '../components/QuickTaskModal';
 import { TaskInspector } from '../components/TaskInspector';
 import { TaskQueue } from '../components/TaskQueue';
@@ -12,7 +12,7 @@ import { Empty } from '../components/ui';
 import { useDesk } from '../lib/desk';
 import { pendingCount } from '../lib/state';
 
-export function MobileShell({ settings, register }: { settings: () => void; register: () => void }) {
+export function MobileShell({ settings, register, theme, toggleTheme }: Partial<ThemeControls> & { settings: () => void; register: () => void }) {
   const { state, project, task, dispatch } = useDesk();
   const main = useRef<HTMLElement>(null);
   const [tab, select] = useState('驾驶舱');
@@ -41,6 +41,7 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
         <ArrowLeft/>返回队列
       </button> : <Brand/>}
       <div className="grow"/><ConnectionStatus/>
+      {theme && toggleTheme && <ThemeButton {...{ theme, toggleTheme }}/>}
       <button className="icon" aria-label="连接设置" onClick={settings}><Settings2/></button>
     </header>
     <main className="mobile-main" ref={main} key={[project?.id, tab, detailTask?.id].join('/')}>

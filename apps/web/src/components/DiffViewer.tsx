@@ -36,7 +36,7 @@ export function DiffViewer({ task, resource, mobile = false }: {
   const selected = useMemo(() => index < 0 ? patch : patch.split(/(?=^diff --git )/m)[index] ?? patch, [patch, index]);
   if (!task.worktreePath || task.canOpenTerminal === false) return <Empty icon={GitCompareArrows} title="暂无 Worktree"/>;
   return <div className="diff-view">
-    <div className="diff-toolbar row px-4 py-2 border-b border-slate-800">
+    <div className="diff-toolbar row px-4 py-2 border-b">
       <Files/>{data ? data.files.length + ' 个文件' : 'Worktree Diff'}
       <div className="grow"/>
       {loading && <Loading text={mobile ? '' : undefined}/>}

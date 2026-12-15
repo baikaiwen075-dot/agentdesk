@@ -1,5 +1,11 @@
 import { useState } from 'react';
-import { ChevronDown, FolderGit2, Monitor, Plus, RefreshCw, Settings2, Smartphone } from 'lucide-react';
+import {
+  Activity, Boxes, CalendarClock, ChevronDown, FolderGit2, Gauge, GitPullRequest, LayoutDashboard,
+  Monitor, Moon, Plus, RefreshCw, Search, Settings2, Smartphone, Sun, Workflow,
+} from 'lucide-react';
+import { pendingReviews } from '@agentdesk/shared';
+import { active } from '../lib/state';
+import type { Theme } from '../lib/theme';
 import { useDesk } from '../lib/desk';
 import { Field, Modal, Notice } from './ui';
 
@@ -26,20 +32,76 @@ export function ProjectPicker({ register }: { register: () => void }) {
   </div>;
 }
 
+export const views = [
+  { group: '工作空间', label: '驾驶舱', Icon: Gauge, title: 'Cockpit' },
+  { group: '核心生产', label: '任务控制台', Icon: LayoutDashboard, title: 'Mission Control' },
+  { group: '核心生产', label: '计划工作室', Icon: Workflow, title: 'Plan Studio' },
+  { group: '核心生产', label: '审阅与合并', Icon: GitPullRequest, title: 'Review & Merge' },
+  { group: '自动化调度', label: '定时与汇报', Icon: CalendarClock, title: 'Schedules & Briefings' },
+  { group: '模型与资产', label: '资产中心', Icon: Boxes, title: 'Asset Hub' },
+  { group: '运维管理', label: '用量与节点', Icon: Activity, title: 'Telemetry & Nodes' },
+];
+
 export function Brand() {
-  return <div className="brand row"><img width="31" height="31" src="/icon.svg" alt=""/>AgentDesk</div>;
+  return <div className="brand row"><img width="32" height="32" src="/icon.svg" alt=""/><span>AgentDesk</span></div>;
 }
 
-export function Header({ register, settings, preview, toggle }: {
-  register: () => void; settings: () => void; preview: boolean; toggle: () => void;
-}) {
-  return <header className="topbar row">
-    <Brand/><div className="divider"/><ProjectPicker register={register}/>
-    <div className="grow"/><ConnectionStatus/><div className="divider"/>
-    <button className="phone" onClick={toggle} aria-pressed={preview}>
-      {preview ? <><Monitor/>返回桌面</> : <><Smartphone/>手机预览</>}
+export interface ThemeControls {
+  theme: Theme;
+  toggleTheme: () => void;
+}
+
+export function ThemeButton({ theme, toggleTheme }: ThemeControls) {
+  return <button className="icon" aria-label="切换主题" title={theme === 'dark' ? '星穹浅色' : '深色夜航'}
+    aria-pressed={theme === 'dark'} onClick={toggleTheme}>{theme === 'dark' ? <Sun/> : <Moon/>}</button>;
+}
+
+export interface Navigation {
+  view: number;
+  settings: () => void;
+  preview: boolean;
+  toggle: () => void;
+}
+
+export function Utilities({ settings, preview, toggle, compact }: Omit<Navigation, 'view'> & { compact?: boolean }) {
+  const label = preview ? '返回桌面' : '手机预览';
+  return <>
+    <button className={compact ? 'icon' : undefined} onClick={toggle} title={label} aria-label={label} aria-pressed={preview}>
+      {preview ? <Monitor/> : <Smartphone/>}{!compact && label}
     </button>
-    <button className="icon" aria-label="连接设置" title="连接设置" onClick={settings}><Settings2/></button>
+    <button className={compact ? 'icon' : undefined} aria-label="连接设置" title="连接设置" onClick={settings}>
+      <Settings2/>{!compact && '连接设置'}
+    </button>
+  </>;
+}
+
+export function Header({ register, search, dispatchTask, view, theme, toggleTheme, ...utilities }: Navigation & ThemeControls & {
+  register: () => void; search: () => void; dispatchTask: () => void;
+}) {
+  const { state, project, refresh } = useDesk();
+  const { group, label, Icon } = views[view]!;
+  const node = state.nodes.find(n => n.id === state.health?.nodeId);
+  const pending = state.pending.length + pendingReviews(state.tasks).length;
+  return <header className="topbar row">
+    <div className="breadcrumb row">
+      <span className="icon-badge">{utilities.preview ? <Smartphone/> : <Icon/>}</span>
+      <span className="crumb-group">{group}　/</span>
+      <strong>{utilities.preview ? '移动工作区' : label}</strong>
+      <span className="os-tag">{node?.os === 'win32' ? 'Windows' : node?.os ?? 'OS'}</span>
+    </div>
+    <ProjectPicker register={register}/>
+    <span className="live-summary row ml-auto">
+      <Activity/>{state.tasks.filter(active).length} 运行中 · {pending} 待决策
+    </span>
+    <button className="search-trigger" aria-keyshortcuts="Control+k Meta+k" aria-label="搜索功能或任务" onClick={search}>
+      <Search/><span>搜索功能或任务…</span><kbd>Ctrl+K</kbd>
+    </button>
+    <div className="tools row">
+      <button className="icon" aria-label="刷新" title="刷新" onClick={refresh}><RefreshCw/></button>
+      <ThemeButton {...{ theme, toggleTheme }}/>
+      <Utilities {...utilities} compact/>
+    </div>
+    <button className="primary" title={project ? '快速派单' : '请先注册项目'} onClick={dispatchTask}><Plus/>快速派单</button>
   </header>;
 }
 

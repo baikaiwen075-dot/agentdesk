@@ -8,7 +8,7 @@ import {
 } from '@agentdesk/shared';
 import { BriefingFields, ScheduleModal } from '../components/ScheduleModal';
 import { BriefingWebhookModal } from '../components/BriefingWebhookModal';
-import { Empty, Loading, money, Notice, number } from '../components/ui';
+import { Empty, GuideCallout, HeroKpis, Loading, money, Notice, number, PageHeader } from '../components/ui';
 import { useAction, useDesk } from '../lib/desk';
 import { shortTime } from './CockpitView';
 
@@ -117,12 +117,26 @@ export function AutomationBriefingView() {
     select(id);
     center.current?.scrollIntoView({ block: 'start' });
   }
+  const enabled = schedules.data?.filter(s => s.enabled);
+  const next = enabled?.filter(s => s.nextRunAt).sort((a, b) => Date.parse(a.nextRunAt!) - Date.parse(b.nextRunAt!))[0];
+  const count = briefings.data?.length;
   return <div className="page auto-center stack">
-    <div className="row justify-between"><h1><CalendarClock/>定时自动任务</h1>
+    <PageHeader icon={CalendarClock} title="定时自动任务" subtitle="安排周期任务，汇总项目成果与模型用量">
+      <button onClick={() => center.current?.scrollIntoView()}><FileText/>前往汇报中心 ↓</button>
       <button className="primary" onClick={() => setEditor({})}><Plus/>新建定时任务</button>
-    </div>
-    <div className="row justify-between"><h3>精选定时模板</h3>
-      <button className="ghost" onClick={() => center.current?.scrollIntoView()}>前往汇报中心 ↓</button></div>
+    </PageHeader>
+    <HeroKpis items={[
+      { label: '启用中定时任务', Icon: CalendarClock, value: enabled?.length ?? '—', unit: '个',
+        note: schedules.data ? '共 ' + schedules.data.length + ' 个定时任务' : '等待同步' },
+      { label: '累计简报份数', Icon: FileText, value: count === 30 ? '30+' : count ?? '—', unit: '份',
+        note: count === 30 ? '列表仅显示最近 30 份' : briefings.data?.[0] ? '最新 ' + shortTime(briefings.data[0].windowEnd) : '每日综合汇报中心' },
+      { label: '下次自动执行', Icon: AlarmClock, value: shortTime(next?.nextRunAt), note: next?.name ?? '暂无下次执行' },
+    ]}/>
+    <GuideCallout title="定时任务与汇报设置" tips={[
+      '选择早报或晚报模板即可创建定时简报。巡检和回归测试需要先选择项目与模型。',
+      '在汇报中心选择时间范围并生成简报。如需推送，请先配置 Webhook。',
+    ]}/>
+    <h2><Sparkles/>精选定时模板</h2>
     <div className="schedule-templates">
       {templates.map((item, i) => {
         const Icon = templateIcons[i]!;

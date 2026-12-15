@@ -1,4 +1,4 @@
-import { Children, createElement, createRef, isValidElement, type ReactNode } from 'react';
+import { Children, createElement, createRef, isValidElement, useState, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -9,6 +9,10 @@ import { ScheduleModal, cronPreview } from '../components/ScheduleModal';
 import { CockpitView, departmentProgress } from '../views/CockpitView';
 import { AutomationBriefingView, templates } from '../views/AutomationBriefingView';
 import { App } from '../App';
+import { CommandModal, commandShortcut } from '../components/CommandModal';
+import { Sidebar } from '../components/Sidebar';
+import { ThemeButton, views } from '../components/Header';
+import { readTheme, storeTheme, useTheme } from '../lib/theme';
 import { DiffViewer } from '../components/DiffViewer';
 import { McpModal } from '../components/McpModal';
 import { AssetHubView } from '../views/AssetHubView';
@@ -27,7 +31,7 @@ import { ReviewFixModal } from '../components/ReviewFixModal';
 import { TaskBadges } from '../components/TaskBadges';
 import { TaskInspector } from '../components/TaskInspector';
 import { TaskQueue } from '../components/TaskQueue';
-import { Tabs } from '../components/ui';
+import { GuideCallout, Tabs } from '../components/ui';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
@@ -1122,6 +1126,123 @@ describe('relay readiness', () => {
     sockets[3]!.onopen?.();
     expect(sockets[3]!.send).not.toHaveBeenCalled();
     local.close();
+  });
+});
+
+describe('console navigation and presentation', () => {
+  type Control = {
+    children?: ReactNode; className?: string; 'aria-label'?: string;
+    onClick?: () => void; onChange?: (event: { target: { value: string } }) => void;
+    onKeyDown?: (event: { key: string; nativeEvent: { isComposing: boolean } }) => void;
+  };
+  // Like the inspector tests, use render-phase updates for one interaction per SSR pass.
+  function exercise(view: () => ReactNode, ...steps: ((find: (label: string) => Control) => void)[]) {
+    function Controls() {
+      const tree = view();
+      const step = steps.shift();
+      if (step) {
+        const inputs = new Map<string, Control>();
+        function visit(nodes: ReactNode) {
+          Children.forEach(nodes, child => {
+            if (!isValidElement<Control>(child)) return;
+            const key = child.props['aria-label'] ?? child.props.className;
+            if (key) inputs.set(key, child.props);
+            visit(child.props.children);
+          });
+        }
+        visit(tree);
+        step(label => inputs.get(label)!);
+      }
+      return tree;
+    }
+    function Workspace() {
+      const desk = useDeskModel('');
+      const state = { ...desk.state, tasks: [task], projects: [project], pending: [request] };
+      return createElement(DeskContext.Provider, { value: { ...desk, state } }, createElement(Controls));
+    }
+    const html = renderToStaticMarkup(createElement(Workspace));
+    expect(steps).toHaveLength(0);
+    return html;
+  }
+
+  it('groups the seven views, switches active view and keeps accessible names on the collapsed rail', () => {
+    function navigation() {
+      const [view, navigate] = useState(0);
+      return Sidebar({ view, navigate, settings: vi.fn(), preview: false, toggle: vi.fn() });
+    }
+    const initial = exercise(navigation);
+    for (const group of ['核心生产', '自动化调度', '模型与资产', '运维管理']) expect(initial).toContain(group);
+    expect(initial).toContain('aria-label="驾驶舱" aria-pressed="true"');
+    expect(initial).toContain('class="count amber">1');
+    const rail = exercise(navigation, find => find('资产中心').onClick!(), find => find('收起侧栏').onClick!());
+    expect(rail).toContain('data-collapsed="true"');
+    expect(rail).toContain('aria-label="资产中心" aria-pressed="true"');
+    expect(rail).toContain('aria-label="展开侧栏"');
+    for (const { label } of views) expect(rail).toContain('aria-label="' + label + '"');
+    expect(exercise(navigation, find => find('nav-group-toggle').onClick!())).not.toContain('aria-label="用量与节点"');
+  });
+
+  it('defaults to daylight, toggles the theme and restores it safely with or without storage', () => {
+    expect(renderToStaticMarkup(createElement(App))).toContain('data-theme="light"');
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    function button() {
+      return ThemeButton(useTheme());
+    }
+    const dark = exercise(button, find => find('切换主题').onClick!());
+    expect(dark).toContain('aria-pressed="true"');
+    expect(storage.get('agentdesk.theme')).toBe('dark');
+    expect(renderToStaticMarkup(createElement(App))).toContain('data-theme="dark"');
+    expect(exercise(button, find => find('切换主题').onClick!())).toContain('aria-pressed="false"');
+    expect(readTheme()).toBe('light');
+    vi.stubGlobal('localStorage', { getItem() { throw Error(); }, setItem() { throw Error(); } });
+    expect(readTheme()).toBe('light');
+    expect(storeTheme('dark')).toBe(false);
+  });
+
+  it('recognizes Ctrl+K and Cmd+K and filters views, projects, tasks and actions in the command dialog', () => {
+    const event = { key: 'K', ctrlKey: true, metaKey: false, altKey: false, isComposing: false };
+    expect(commandShortcut(event)).toBe(true);
+    expect(commandShortcut({ ...event, ctrlKey: false, metaKey: true })).toBe(true);
+    expect(commandShortcut({ ...event, ctrlKey: false })).toBe(false);
+    expect(commandShortcut({ ...event, isComposing: true })).toBe(false);
+    const openTask = vi.fn();
+    const modal = () => CommandModal({ navigate: vi.fn(), openTask, register: vi.fn(), close: vi.fn(),
+      dispatchTask: vi.fn(), toggleTheme: vi.fn() });
+    const html = exercise(modal);
+    expect(html).toContain('<dialog aria-label="快捷命令"');
+    for (const text of [...views.map(v => v.label), '注册项目', '生成今日简报', '快速派单', '切换主题', project.name, task.title]) {
+      expect(html).toContain(text);
+    }
+    function search(value: string) {
+      return exercise(modal, find => find('搜索功能或任务').onChange!({ target: { value } }));
+    }
+    expect(search(' miSSion ')).toContain('任务控制台');
+    expect(search('CODEX')).toContain(task.title);
+    expect(search('CODEX')).not.toContain('快速派单');
+    expect(search('生成今日')).not.toContain('任务控制台');
+    expect(search('no-results')).toContain('没有匹配');
+    exercise(modal,
+      find => find('搜索功能或任务').onChange!({ target: { value: task.title } }),
+      find => find('搜索功能或任务').onKeyDown!({ key: 'Enter', nativeEvent: { isComposing: false } }));
+    expect(openTask).toHaveBeenCalledWith(task);
+  });
+
+  it('renders the orbital KPI cards and expandable guides on all three guided pages', () => {
+    for (const [page, count] of [
+      [createElement(CockpitView, { open: vi.fn(), register: vi.fn() }), 4],
+      [createElement(AutomationBriefingView), 3], [createElement(AssetHubView), 3],
+    ] as const) {
+      const html = exercise(() => page);
+      expect(html.match(/class="hero-card /g)).toHaveLength(count);
+      expect(html).toContain('class="hero-card primary-blue"><svg class="orbital-planet"');
+      expect(html).toContain('class="guide"');
+      expect(html).toContain('aria-expanded="true"');
+    }
+    const guide = () => GuideCallout({ title: '说明', tips: ['提示'] });
+    const toggle = (find: (key: string) => Control) => find('ghost ml-auto').onClick!();
+    expect(exercise(guide, toggle)).toMatch(/aria-expanded="false".*展开.*<ul [^>]*hidden/);
+    expect(exercise(guide, toggle, toggle)).toContain('aria-expanded="true"');
   });
 });
 

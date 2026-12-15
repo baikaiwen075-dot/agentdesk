@@ -4,7 +4,7 @@ import { PlanSpecSchema, type SubTaskSpec } from '@agentdesk/shared';
 import {
   AutomationFields, AutoReviewSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint, ProfileSelect, ProviderSelect,
 } from '../components/TaskFields';
-import { Empty, Field, Loading, Notice } from '../components/ui';
+import { Empty, Field, Loading, Notice, PageHeader } from '../components/ui';
 import type { AutomationOptions, Plan } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { blocked, detectScopeConflicts } from '../lib/state';
@@ -99,29 +99,30 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
     return plan;
   }
   return <fieldset disabled={busy} className="page grid gap-4 plan-layout">
+    <PageHeader icon={Workflow} title="计划工作室" subtitle="将项目目标拆分为子任务，指定执行方与写入范围">
+      <select className="w-auto max-w-64" aria-label="打开草稿" value={saved?.id ?? ''} onChange={e => {
+        if (dirty && !confirm('放弃未保存的编辑？')) return;
+        const plan = plans.data?.find(p => p.id === e.target.value);
+        if (plan) load(plan);
+        else {
+          setSaved(undefined);
+          setGoal('');
+          setPlanner(initial);
+          setDrafts([blank('task-1', initial)]);
+          setDirty(false);
+        }
+        setExecution(emptyExecution);
+        setAutomation({});
+        setReviewer(undefined);
+      }}>
+        <option value="">新计划</option>
+        {plans.data?.filter(p => p.status === 'draft').reverse().map(p =>
+          <option key={p.id} value={p.id}>{p.objective} · {p.id.slice(0, 6)}</option>)}
+      </select>
+      <button className="primary" onClick={add}><Plus/>添加子任务</button>
+    </PageHeader>
     <div className="stack">
       <section className="panel stack p-5">
-        <div className="row justify-between flex-wrap"><h1><Workflow/>计划工作室</h1>
-          <select className="w-auto max-w-64" aria-label="打开草稿" value={saved?.id ?? ''} onChange={e => {
-            if (dirty && !confirm('放弃未保存的编辑？')) return;
-            const plan = plans.data?.find(p => p.id === e.target.value);
-            if (plan) load(plan);
-            else {
-              setSaved(undefined);
-              setGoal('');
-              setPlanner(initial);
-              setDrafts([blank('task-1', initial)]);
-              setDirty(false);
-            }
-            setExecution(emptyExecution);
-            setAutomation({});
-            setReviewer(undefined);
-          }}>
-            <option value="">新计划</option>
-            {plans.data?.filter(p => p.status === 'draft').reverse().map(p =>
-              <option key={p.id} value={p.id}>{p.objective} · {p.id.slice(0, 6)}</option>)}
-          </select>
-        </div>
         <Notice error={plans.error} retry={plans.reload}/>
         <Field label="计划目标"><textarea rows={3} placeholder="描述要实现的功能和验收条件…" value={goal}
           onChange={e => { setGoal(e.target.value); setDirty(true); }}/></Field>
@@ -139,8 +140,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
         </div>
         <PrivacyHint/>
       </section>
-      <div className="row justify-between"><h2><GitFork/>子任务 <span className="count">{drafts.length}</span></h2>
-        <button onClick={add}><Plus/>添加子任务</button></div>
+      <h2><GitFork/>子任务 <span className="count">{drafts.length}</span></h2>
       {drafts.map((draft, index) => <Subtask key={draft.id} {...{ draft, drafts, index }}
         patch={part => edit(drafts.with(index, { ...draft, ...part }))}
         remove={() => edit(drafts.filter(d => d !== draft).map(d =>

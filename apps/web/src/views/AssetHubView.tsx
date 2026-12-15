@@ -11,14 +11,14 @@ import type { Asset, Assets, WritableGroup } from '../lib/api';
 import { McpModal } from '../components/McpModal';
 import { formatCommandLine, MCP_CATEGORIES, MCP_PRESETS, type McpPreset } from '../lib/mcp';
 import { useAction, useDesk } from '../lib/desk';
-import { Empty, Field, Loading, Modal, Notice, Tabs } from '../components/ui';
+import { Empty, Field, GuideCallout, HeroKpis, Loading, Meter, MetricTiles, Modal, Notice, PageHeader, Tabs } from '../components/ui';
 
 const labels = { rules: 'Rules / AGENTS.md', skills: 'Skills', mcps: 'MCP Servers', profiles: '角色包 Profiles' };
 const groups = Object.keys(labels) as (keyof Assets)[];
 type EditorGroup = Exclude<WritableGroup, 'mcps'>;
 
 function ProbeCards() {
-  const { state, api } = useDesk();
+  const { state, api, assets, library } = useDesk();
   const [results, setResults] = useState<Record<string, ProbeResult>>({});
   const { busy, run, error } = useAction();
   function probe(id?: string) {
@@ -27,26 +27,51 @@ function ProbeCards() {
       setResults(prev => ({ ...prev, ...data }));
     });
   }
+  const providers = state.providers;
+  const checked = providers.filter(p => results[p.id]);
+  const available = checked.filter(p => results[p.id]?.available).length;
   return <>
-    <div className="row justify-between"><h1><Cpu/>Provider 探测</h1>
-      <button disabled={busy || !state.providers.length} className="primary" onClick={() => probe()}>
+    <PageHeader icon={Boxes} title="资产中心" subtitle="管理模型接入、工具连接与项目规则">
+      <button disabled={library.loading} onClick={library.reload}><Library/>刷新资产</button>
+      <button disabled={busy || !providers.length} className="primary" onClick={() => probe()}>
         {busy ? <Loading text="探测中"/> : <><Radar/>一键探测</>}
       </button>
+    </PageHeader>
+    <HeroKpis items={[
+      { label: '已接入 Provider', Icon: Cpu, value: providers.length, unit: '个',
+        note: checked.length ? '已探测 ' + checked.length + ' 个 · ' + available + ' 个可用' : '尚未探测可用性' },
+      { label: '已连接 MCP', Icon: Network, value: assets.mcps.length, unit: '个',
+        note: '本地命令与远程 HTTP 连接' },
+      { label: 'Rules & 角色包', Icon: Library, value: assets.rules.length + assets.profiles.length, unit: '项',
+        note: assets.rules.length + ' 条规则 · ' + assets.profiles.length + ' 个角色包' },
+    ]}/>
+    <GuideCallout title="模型探测与资产管理" tips={[
+      '点击「一键探测」检查所有 Provider，或在单张卡片中检查版本与执行路径。',
+      '在下方资产库管理规则、Skills 和 MCP，再通过角色包为任务分配权限。',
+    ]}/>
+    <div className="row"><h2><Cpu/>Provider 探测</h2>
+      <Meter label="探测进度" value={checked.length} total={providers.length}/>
+      <small>已探测 {checked.length} / {providers.length}</small>
     </div>
     <Notice error={error}/>
     <div className="probe-grid">{state.providers.map(provider => {
       const result = results[provider.id];
-      return <article className="panel p-4 stack" key={provider.id}>
-        <div className="row"><b>{provider.displayName}</b>
-          <button className="icon ml-auto" aria-label={'探测 ' + provider.id} disabled={busy}
-            onClick={() => probe(provider.id)}><Radar/></button></div>
-        <small className="mono">{provider.tier} · {provider.acp.transport} · {provider.defaults.billingMode}</small>
-        <span className={'row ' + (!result ? 'muted' : result.available ? 'emerald' : 'rose')}>
-          <i className="dot"/>{!result ? '尚未探测' : result.available ? '可用' : '不可用'}
-        </span>
+      return <article className="panel entity" key={provider.id}>
+        <div className="row">
+          <span className="icon-badge">{provider.displayName.slice(0, 1).toUpperCase()}</span>
+          <div className="grow"><h3>{provider.displayName}</h3><small>{provider.id}</small></div>
+          <span className={'pill ' + (!result ? 'muted' : result.available ? 'emerald' : 'rose')}>
+            <i className="dot"/>{!result ? '尚未探测' : result.available ? '可用' : '不可用'}
+          </span>
+        </div>
+        <MetricTiles items={[['层级', provider.tier], ['传输', provider.acp.transport], ['计费', provider.defaults.billingMode]]}/>
         {result && <details><summary>探测详情</summary>
-          <pre>{[result.version, result.executablePath, result.diagnostic].filter(Boolean).join('\n') || '无额外信息'}</pre>
+          <pre>{[result.version, result.executablePath, result.diagnostic].filter(Boolean).join('\\n') || '无额外信息'}</pre>
         </details>}
+        <div className="entity-actions">
+          <button className="ghost" aria-label={'探测 ' + provider.id} disabled={busy}
+            onClick={() => probe(provider.id)}><Radar/>{result ? '重新探测' : '快速探测'}</button>
+        </div>
       </article>;
     })}</div>
   </>;
@@ -236,7 +261,7 @@ export function AssetHubView({ initialGroup = 'rules' }: { initialGroup?: keyof 
   }
   return <div className="page stack">
     <ProbeCards/>
-    <div className="row justify-between mt-3"><h1><Library/>资产中心</h1>
+    <div className="row justify-between mt-3"><h2><Library/>资产库</h2>
       {group !== 'skills' && group !== 'mcps' && <button disabled={library.loading || !!library.error} onClick={() => edit({ group })}>
         <Plus/>新建资产</button>}</div>
     <section className="panel">
