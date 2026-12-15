@@ -7,7 +7,7 @@ import {
 import {
   DEPARTMENT_PACKS, type DepartmentId, type McpServerConfig, RISK_LEVELS, RoleProfileSchema, RuleAssetSchema, type ProbeResult, type RoleProfile,
 } from '@agentdesk/shared';
-import type { Asset, WritableGroup } from '../lib/api';
+import type { Asset, NodeId, WritableGroup } from '../lib/api';
 import { McpModal } from '../components/McpModal';
 import { formatCommandLine, MCP_CATEGORIES, MCP_PRESETS, type McpPreset } from '../lib/mcp';
 import { useAction, useDesk } from '../lib/desk';
@@ -20,11 +20,12 @@ type EditorGroup = Exclude<WritableGroup, 'mcps'>;
 
 function ProbeCards({ children }: { children: React.ReactNode }) {
   const { state, api, assets, library } = useDesk();
+  const [node, setNode] = useState<NodeId>();
   const [results, setResults] = useState<Record<string, ProbeResult>>({});
   const { busy, run, error } = useAction();
   function probe(id?: string) {
     void run(async () => {
-      const data = await api.probe(id);
+      const data = await api.probe(id, node);
       setResults(prev => ({ ...prev, ...data }));
     });
   }
@@ -34,6 +35,10 @@ function ProbeCards({ children }: { children: React.ReactNode }) {
   return <>
     <PageHeader icon={Boxes} title="资产中心" subtitle="装备数字部门，管理模型接入、工具连接与项目规则">
       <button disabled={library.loading} onClick={library.reload}><Library/>刷新资产</button>
+      <select aria-label="探测节点" disabled={busy} value={node ?? state.health?.nodeId ?? ''}
+        onChange={event => { setNode(event.target.value as NodeId); setResults({}); }}>
+        {state.nodes.map(n => <option value={n.id} key={n.id}>{n.id}{n.status === 'online' ? '' : ' · 离线'}</option>)}
+      </select>
       <button disabled={busy || !providers.length} className="primary" onClick={() => probe()}>
         {busy ? <Loading text="探测中"/> : <><Radar/>一键探测</>}
       </button>

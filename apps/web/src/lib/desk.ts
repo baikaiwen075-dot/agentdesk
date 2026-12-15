@@ -37,6 +37,16 @@ export function useAction() {
   return { busy, error, run, mounted };
 }
 
+export function useDebouncedQuery(input: string, delay: number) {
+  const query = input.trim();
+  const [settled, setSettled] = useState(query);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(query), delay);
+    return () => clearTimeout(timer);
+  }, [query, delay]);
+  return settled;
+}
+
 // Preserve the last good result on background refresh, never across changes of resource.
 export function useResource<T>(key: string, load: () => Promise<T>, revision = 0, pollMs = 0) {
   const [result, setResult] = useState<{ key: string; data?: T; error?: string }>({ key });

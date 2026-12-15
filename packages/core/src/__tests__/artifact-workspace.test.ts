@@ -61,6 +61,37 @@ async function setup(turn: (call: Call) => Promise<string | void>, git = false) 
   return { engine, store, project, repoPath, root, input, ready };
 }
 
+it('honors memory switches for tasks, schedules and plans and isolates indexing failures', async () => {
+  const prompts: string[] = [];
+  const { engine, store, input, ready } = await setup(async ({ path, prompt }) => {
+    prompts.push(prompt);
+    write(join(path, 'notes.md'), '新笔记');
+    return '整理了复习笔记';
+  });
+  const { projectId } = input;
+  const pin = engine.createMemory({ projectId, title: '固定', content: '已有笔记', pinned: true });
+  engine.updateProject(projectId, { memoryEnabled: false });
+  await ready((await engine.dispatchSingleTask({ ...input, useMemory: true })).id);
+  engine.updateProject(projectId, { memoryEnabled: true });
+  const schedule = engine.createSchedule({ projectId, providerId: input.providerId, prompt: input.prompt, useMemory: false, kind: 'task', name: '每日笔记',
+    taskTitle: input.title, cronExpr: '0 12 * * *', enabled: false });
+  const result = await engine.runScheduleNow(schedule.id);
+  expect((await ready(result.lastTaskId!)).useMemory).toBe(false);
+  const plan = engine.createPlan({ projectId, objective: '准备', subtasks: [subtask('a')] });
+  const [task] = await engine.dispatchPlan(plan.id, { useMemory: false });
+  expect((await ready(task!.id)).useMemory).toBe(false);
+  expect(prompts).toEqual([input.prompt, input.prompt, 'a']);
+  expect(store.requireMemory(pin.id).recallCount).toBe(0);
+  const broken = vi.spyOn(store, 'createMemory').mockImplementationOnce(() => { throw new Error('index error'); });
+  try {
+    const completed = await ready((await engine.dispatchSingleTask(input)).id);
+    expect(completed.status).toBe('completed');
+    expect(prompts.at(-1)).toContain('已有笔记');
+    expect(store.listTaskEvents(completed.id).some(({ event }) =>
+      event.kind === 'diagnostic' && event.message.includes('长期记忆索引失败'))).toBe(true);
+  } finally { broken.mockRestore(); }
+});
+
 it('creates new folders without Git and rejects files and nested workspace roots', async () => {
   const { engine, root, project, repoPath } = await setup(async () => {});
   const input = { ...project, id: undefined, repoPath: join(root, 'new') };
@@ -103,6 +134,10 @@ it('guards references, hides projections, verifies, auto-archives and leaves bot
   });
   const task = await ready(id);
   expect(task).toMatchObject({ status: 'completed', verificationStatus: 'passed', mergedTargetCommit: expect.stringMatching(/^archived:\d{8}-/) });
+  expect(store.findAutoMemoryByTask(id)).toMatchObject({
+    kind: 'artifact_summary', source: 'auto_task', content: expect.stringContaining(task.mergedTargetCommit!),
+  });
+  expect(store.findAutoMemoryByTask(id)?.content).toContain('study-guide.md');
   expect(store.listApprovals(id)[0]?.request.risk).toBe('low');
   await vi.waitUntil(() => !existsSync(run), wait);
   const { files, archivedDir } = await engine.listTaskArtifacts(id);

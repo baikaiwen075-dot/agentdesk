@@ -63,6 +63,57 @@ describe('department packs and artifact routes', () => {
   }, 25_000);
 });
 
+describe('long-term memories', () => {
+  it('validates CRUD, scope, project settings, read-only previews and backfill over HTTP', async () => {
+    const app = await createDaemonServer({ providers, dataDir: temporaryDirectory(), schedulerIntervalMs: 0 });
+    const send = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, payload?: object) =>
+      app.inject({ method, url: '/api/v1/' + path, payload });
+    try {
+      const projectId = 'p';
+      const project = await send('POST', 'projects', { id: projectId, name: '测试', repoPath: '/repo', memoryEnabled: false });
+      expect(project.json().memoryEnabled).toBe(false);
+      expect((await send('PATCH', 'projects/p', { memoryEnabled: true })).json().memoryEnabled).toBe(true);
+      expect((await send('GET', 'projects')).json()).toMatchObject([{ memoryEnabled: true }]);
+      expect((await send('PATCH', 'projects/p', { memoryEnabled: 'false' })).statusCode).toBe(400);
+      const input = { projectId, kind: 'fact', department: 'admin', title: '简报', content: '使用代理节点', tags: [' FTS5 '] };
+      const created = await send('POST', 'memories', input);
+      expect(created.statusCode).toBe(201);
+      const entry = created.json();
+      expect(entry).toMatchObject({ ...input, source: 'manual', tags: ['FTS5'], pinned: false, recallCount: 0 });
+      const path = 'memories/' + entry.id;
+      expect((await send('GET', path)).json()).toEqual(entry);
+      const found = await send('GET', 'memories?q=' + encodeURIComponent('节点') + '&projectId=p&pinned=false&limit=1');
+      expect(found.json()).toMatchObject([{ id: entry.id, score: expect.any(Number), snippet: input.content }]);
+      expect((await send('GET', 'memories?globalOnly=1')).json()).toEqual([]);
+      const recall = { query: '如何使用 FTS5', projectId };
+      const preview = await send('POST', 'memories/recall', recall);
+      expect(preview.statusCode).toBe(200);
+      expect(preview.json()).toMatchObject({ hits: [{ id: entry.id }], context: expect.stringContaining(input.content) });
+      expect((await send('GET', path)).json().recallCount).toBe(0);
+      expect((await send('POST', 'memories/recall', { ...recall, recordRecall: true })).statusCode).toBe(200);
+      expect((await send('GET', path)).json().recallCount).toBe(1);
+      expect((await send('PATCH', path, { projectId: null, department: null, pinned: true, archived: true })).statusCode).toBe(200);
+      expect((await send('GET', 'memories?includeArchived=false')).json()).toEqual([]);
+      const list = await send('GET', 'memories?includeArchived=1&globalOnly=true&pinned=1&kind=fact');
+      expect(list.json()).toMatchObject([{ id: entry.id, pinned: true }]);
+      expect(list.json()[0]).not.toHaveProperty('department');
+      expect((await send('POST', 'memories', { ...input, source: 'auto_review' })).statusCode).toBe(400);
+      expect((await send('PATCH', path, { recallCount: 5 })).statusCode).toBe(400);
+      for (const query of ['limit=0', 'foo=1', 'pinned=banana']) {
+        expect((await send('GET', 'memories?' + query)).statusCode).toBe(400);
+      }
+      expect((await send('DELETE', path)).statusCode).toBe(204);
+      expect((await send('GET', path)).statusCode).toBe(404);
+      expect((await send('DELETE', path)).statusCode).toBe(404);
+      app.store.createTask({ projectId, title: '历史任务', prompt: '迁移设置', status: 'completed' });
+      const backfill = await send('POST', 'memories/backfill', { projectId });
+      expect(backfill.statusCode).toBe(200);
+      expect(backfill.json()).toEqual({ tasksIndexed: 1, briefingsIndexed: 0, skipped: 0, totalMemories: 1 });
+      expect((await send('POST', 'memories/backfill')).json().tasksIndexed).toBe(0);
+    } finally { await app.close(); }
+  });
+});
+
 describe('schedules and daily briefings', () => {
   it('manages, triggers and lists scoped records and protects webhook credentials', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));

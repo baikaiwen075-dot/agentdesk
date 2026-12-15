@@ -1,7 +1,15 @@
-# AgentDesk Architecture Blueprint (V0.1)
+# AgentDesk Architecture Blueprint (V0.5)
 
 ## Vision
 AgentDesk is a local-first, hybrid-cloud AI coding control center. It manages heterogeneous AI coding CLIs (`antigravity-cli`, `claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`, plus future ACP-compliant providers) through a unified **Daemon**, isolating parallel work via **Git Worktrees**, projecting unified **Skills / MCP / AGENTS.md** assets with zero Git pollution, enforcing **three-tier permission gates**, tracking **token usage & costs** (subscription vs. API), and enabling **remote mobile PWA approvals** through an Ubuntu 24.04 Oracle Cloud Relay published via Cloudflare Tunnel (recommended) or Caddy.
+
+## V0.5 execution and memory
+
+**Dual-node collaboration.** The Windows `local-win` daemon owns SQLite, permissions, scheduling and task state. The Multi-Node Relay Hub connects the control plane, mobile clients and the optional `oci-phoenix` worker over authenticated WebSockets. After configuring the relay and CLIs on Oracle Cloud Ubuntu 24.04, run `bash deploy/ubuntu24/install-worker.sh` from `/opt/agentdesk` during idle time. See the [deployment guide](../deploy/ubuntu24/README.md) for credentials and service restarts. Dispatch can override a project's default node. Cloud Git operations use a separately prepared repository and merge there. Folder tasks return artifacts for local archival. The worker receives task context and required role assets and MCP secrets.
+
+**SQLite FTS5 long-term memory.** The control plane indexes titles, content and tags using normalized CJK bigrams and single characters alongside English words and identifier components. Eligible tasks, reviews, artifact summaries and briefings are ingested automatically. Global briefings contribute aggregate counts only. Backfill skips existing records. The Star-Dome Memory Vault combines separate project and global searches, supports manual edits and archiving, and previews the exact recall block without incrementing counters.
+
+**Recall boundary.** Before ranking, recall excludes archived entries and other projects. A project may include shared entries, and unscoped recall is global-only. Department filters allow that department and unassigned entries. Pinned entries precede BM25 matches. The daemon prepends bounded, escaped excerpts in an `<agentdesk_memory>` block to the prompt sent to the selected executor, including remote workers. Project `memoryEnabled: false` disables automatic ingestion and injection. Dispatch `useMemory: false` skips injection only.
 
 ## Monorepo Layout
 - `providers/*.yaml` — Declarative L1 ACP provider manifests (`antigravity-cli`, `claude-code`, `codex`, `gemini-cli`, `deepseek-harness`, `muse-code`).
@@ -10,10 +18,10 @@ AgentDesk is a local-first, hybrid-cloud AI coding control center. It manages he
 - `packages/config-compiler` — Single-source-of-truth asset library (`rules`, `skills`, `mcps`, `profiles`) and per-provider compiler (Windows Junctions + format translation).
 - `packages/acp-runtime` — Universal ACP JSON-RPC 2.0 over stdio client, Windows `.cmd`/`.ps1`-free spawner, process tree teardown, CLI `probe()`, and L1/L2/L3 adapter layer.
 - `packages/relay-protocol` — Authenticated outbound WebSocket tunnel protocol between Local Windows Daemon, OCI Ubuntu 24 Relay, and Mobile PWA clients.
-- `packages/core` — SQLite (`node:sqlite`) 7-table repository, Permission Gate, Cost Calculator, Orchestrator (Plan → Contract → Parallel Worktree Execute → Cross-Review).
+- `packages/core` — SQLite (`node:sqlite`) repository, FTS5 memory, worker execution, Permission Gate, Cost Calculator, Orchestrator (Plan → Contract → Parallel Worktree Execute → Cross-Review).
 - `apps/daemon` — Fastify HTTP + WebSocket API server and background engine (`127.0.0.1:4789` default).
-- `apps/relay` — Lightweight Ubuntu 24.04 relay server hosting Mobile PWA static assets + authenticated WS bridge to Local Daemon.
-- `apps/web` — Responsive React 19 + Vite + Tailwind v4 PWA serving both Desktop Mission Control (5 views: Mission Control, Plan Studio, Review & Merge, Asset Hub, Telemetry & Nodes) and Mobile 3-tab Approval/Monitor/Dispatch UI.
+- `apps/relay` — Ubuntu 24.04 Multi-Node Relay Hub serving the PWA and routing authenticated traffic between clients, the daemon and the worker.
+- `apps/web` — Responsive React 19 + Vite + Tailwind v4 PWA with eight Star-Dome desktop views and mobile Cockpit, approvals, tasks, dispatch and MCP tabs.
 - `deploy/ubuntu24/` — [Ubuntu 24.04 deployment guide](../deploy/ubuntu24/README.md), systemd service, installer, Cloudflare Tunnel ingress example and optional Caddyfile.
 
 ## Core Milestones (V0.1)

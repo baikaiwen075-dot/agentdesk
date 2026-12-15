@@ -139,7 +139,12 @@ export const AgentEventSchema = z.discriminatedUnion('kind', [
 ]);
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
+export const NodeIdSchema = z.enum(['local-win', 'oci-phoenix']);
+export type NodeId = z.infer<typeof NodeIdSchema>;
+const nodeId = NodeIdSchema;
+
 export const SubTaskSpecSchema = z.object({
+  nodeId: nodeId.optional(),
   id: text,
   title: text,
   prompt: text,
@@ -298,6 +303,44 @@ export const DEPARTMENT_LABELS: Record<DepartmentId, string> = {
   content: '内容生产部', operations: '基础设施部', admin: '行政事务部',
 };
 
+export const MEMORY_KINDS = ['decision', 'fact', 'preference', 'lesson', 'artifact_summary', 'briefing', 'manual'] as const;
+export const MEMORY_SOURCES = ['manual', 'auto_task', 'auto_review', 'auto_briefing'] as const;
+export const MemoryKindSchema = z.enum(MEMORY_KINDS);
+export const MemorySourceSchema = z.enum(MEMORY_SOURCES);
+export type MemoryKind = z.infer<typeof MemoryKindSchema>;
+export type MemorySource = z.infer<typeof MemorySourceSchema>;
+
+const memoryScope = { projectId: text.optional(), department: DepartmentIdSchema.optional() };
+export const CreateMemorySchema = z.object({
+  ...memoryScope, kind: MemoryKindSchema.default('manual'), title: text.max(240), content: text.max(16_000),
+  tags: z.array(z.string().trim().min(1)).max(24).refine(unique, 'Duplicate tag').default([]),
+  pinned: z.boolean().default(false), archived: z.boolean().default(false),
+}).strict();
+export type CreateMemory = z.input<typeof CreateMemorySchema>;
+export const UpdateMemorySchema = CreateMemorySchema.partial().extend({
+  projectId: memoryScope.projectId.nullable(), department: memoryScope.department.nullable(),
+});
+export type UpdateMemory = z.infer<typeof UpdateMemorySchema>;
+export const MemoryEntrySchema = CreateMemorySchema.extend({
+  id: text, taskId: text.optional(), briefingId: text.optional(), kind: MemoryKindSchema, source: MemorySourceSchema,
+  recallCount: count.default(0), lastRecalledAt: timestamp.optional(), createdAt: timestamp, updatedAt: timestamp,
+});
+export type MemoryEntry = z.infer<typeof MemoryEntrySchema>;
+export const MemorySearchHitSchema = MemoryEntrySchema.extend({
+  score: z.number().finite().optional(), snippet: z.string().optional(),
+});
+export type MemorySearchHit = z.infer<typeof MemorySearchHitSchema>;
+export const MemoryQuerySchema = z.object({
+  ...memoryScope, q: z.string().optional(), globalOnly: z.boolean().optional(), kind: MemoryKindSchema.optional(),
+  pinned: z.boolean().optional(), includeArchived: z.boolean().optional(), limit: count.positive().max(200).optional(),
+}).strict();
+export type MemoryQuery = z.infer<typeof MemoryQuerySchema>;
+export const RecallMemorySchema = z.object({
+  ...memoryScope, query: text, limit: count.positive().max(50).optional(), maxChars: count.positive().max(32_000).optional(),
+  recordRecall: z.boolean().optional(),
+}).strict();
+export type RecallMemory = z.infer<typeof RecallMemorySchema>;
+
 export const WorkspaceModeSchema = z.enum(['git_worktree', 'folder_artifacts']);
 export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
 export const ArtifactKindSchema = z.enum(['markdown', 'html', 'svg', 'json', 'text', 'other']);
@@ -312,6 +355,9 @@ export const TaskArtifactContentSchema = TaskArtifactFileSchema.extend({
 export type TaskArtifactContent = z.infer<typeof TaskArtifactContentSchema>;
 
 export const ProjectSchema = z.object({
+  defaultNodeId: nodeId.optional(),
+  cloudRepoPath: text.refine(path => path.startsWith('/') && !/[\0\r\n]/.test(path), 'Expected absolute Linux path').optional(),
+  memoryEnabled: z.boolean().optional(),
   workspaceMode: WorkspaceModeSchema.optional(),
   department: DepartmentIdSchema.optional(),
   ...automation,
@@ -341,7 +387,6 @@ export const TaskRecordSchema = z.object({
 }).strict();
 export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 
-const nodeId = z.enum(['local-win', 'oci-phoenix']);
 export const ReviewSeveritySchema = z.enum(['pass', 'high_or_medium', 'unknown']);
 // Quoted reports and fenced examples are data, not the reviewer's conclusion.
 export function reviewLines(summary: string) {
@@ -371,6 +416,7 @@ export function parseReviewVerdictTag(summary?: string): 'PASS' | 'NEEDS_FIX' | 
 export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
   .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
 export const StoredTaskSchema = TaskRecordSchema.extend({
+  useMemory: z.boolean().optional(),
   department: DepartmentIdSchema.optional(),
   ...automation,
   raceId: text.optional(), autoReviewRound: count.optional(),
@@ -406,6 +452,8 @@ export const GenerateBriefingSchema = z.object(briefingFields).strict();
 export type BriefingInput = z.input<typeof GenerateBriefingSchema>;
 
 const scheduleFields = z.object({
+  nodeId: nodeId.optional(),
+  useMemory: z.boolean().optional(),
   ...automation, ...briefingFields, kind: z.enum(['task', 'briefing']), name: text, enabled: z.boolean(),
   cronExpr: text.refine(isValidCronExpression, 'Cron 表达式无效'), department: DepartmentIdSchema.optional(),
   prompt: text.optional(), taskTitle: text.optional(), roleProfileId: text.optional(),
@@ -555,6 +603,14 @@ export const RelayDecisionSchema = z.object({
 }).strict();
 export const RelayMessageSchema = z.discriminatedUnion('type', [
   RelayAuthSchema,
+  z.object({
+    type: z.literal('worker_rpc_request'), version, requestId: text, targetNodeId: nodeId, method: text,
+    params: z.union([z.array(jsonValue), z.record(jsonValue)]).optional(),
+  }).strict(),
+  z.object({ type: z.literal('worker_rpc_response'), version, requestId: text, response: rpcResponse }).strict(),
+  z.object({ type: z.literal('worker_event'), version, nodeId, event: AgentEventSchema }).strict(),
+  z.object({ type: z.literal('worker_permission_request'), version, nodeId, request: PermissionRequestSchema }).strict(),
+  z.object({ type: z.literal('worker_permission_decision'), version, targetNodeId: nodeId, decision: PermissionDecisionSchema }).strict(),
   z.object({ type: z.literal('heartbeat'), version, node: NodeDescriptorSchema }).strict(),
   z.object({
     type: z.literal('rpc_request'), version, requestId: text, method: text,

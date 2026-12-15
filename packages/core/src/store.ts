@@ -5,6 +5,8 @@ import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqli
 import { z } from 'zod';
 import {
   BriefingRecordSchema, BriefingWebhookConfigSchema, ScheduleSchema, type StoredBriefing, type StoredSchedule,
+  buildFts5MatchQuery, buildMemorySnippet, MemoryEntrySchema, MemoryQuerySchema, MemorySearchHitSchema, tokenizeForFts5,
+  type CreateMemory, type MemoryEntry, type MemoryQuery, type MemorySource, type UpdateMemory,
   type BriefingWebhookConfig, type ScheduleInput,
   AgentDeskError, AgentEventSchema, ApprovalRecordSchema, NodeDescriptorSchema, PermissionDecisionSchema,
   PermissionRequestSchema, PlanSpecSchema, ProjectSchema, SessionRecordSchema,
@@ -55,6 +57,22 @@ const schema = `
     depends_on_task_ids_json TEXT NOT NULL DEFAULT '[]', merged_source_commit TEXT, merged_target_commit TEXT,
     FOREIGN KEY(plan_id, project_id) REFERENCES plans(id, project_id) ON DELETE CASCADE, UNIQUE(id, project_id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS memory_entries (
+    id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects ON DELETE CASCADE, department TEXT,
+    task_id TEXT REFERENCES tasks ON DELETE SET NULL, briefing_id TEXT REFERENCES briefings ON DELETE SET NULL,
+    kind TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, tags_json TEXT NOT NULL,
+    pinned INTEGER NOT NULL, archived INTEGER NOT NULL, recall_count INTEGER NOT NULL, last_recalled_at TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS memories_by_project ON memory_entries(project_id, archived, pinned, updated_at);
+  CREATE UNIQUE INDEX IF NOT EXISTS memories_by_task ON memory_entries(task_id) WHERE task_id IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS memories_by_briefing ON memory_entries(briefing_id) WHERE briefing_id IS NOT NULL;
+  CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
+    memory_id UNINDEXED, title_tokens, content_tokens, tags_tokens, tokenize='unicode61'
+  );
+  CREATE TRIGGER IF NOT EXISTS memory_entries_ad AFTER DELETE ON memory_entries BEGIN
+    DELETE FROM memory_entries_fts WHERE memory_id = OLD.id;
+  END;
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks ON DELETE CASCADE,
     provider_id TEXT NOT NULL, provider_session_id TEXT, node_id TEXT NOT NULL, worktree_path TEXT NOT NULL,
@@ -134,7 +152,8 @@ function decode(row: Row): Record<string, unknown> {
   for (const [key, value] of Object.entries(row)) {
     if (value === null) continue;
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-    data[field] = ['enabled', 'push_webhook', 'auto_review_loop'].includes(key) && (value === 0 || value === 1) ? value === 1
+    const flag = ['enabled', 'push_webhook', 'auto_review_loop', 'memory_enabled', 'use_memory', 'pinned', 'archived'].includes(key);
+    data[field] = flag && (value === 0 || value === 1) ? value === 1
       : key.endsWith('_json') || key === 'verify_command' ? JSON.parse(String(value)) : value;
   }
   return data;
@@ -164,6 +183,15 @@ export class AgentDeskStore {
     this.transaction(() => {
       const projects = this.migrateAutomation('projects');
       if (!projects.has('workspace_mode')) this.db.exec('ALTER TABLE projects ADD COLUMN workspace_mode TEXT');
+      if (!projects.has('default_node_id')) this.db.exec('ALTER TABLE projects ADD COLUMN default_node_id TEXT');
+      if (!projects.has('cloud_repo_path')) this.db.exec('ALTER TABLE projects ADD COLUMN cloud_repo_path TEXT');
+      if (!this.db.prepare('PRAGMA table_info(schedules)').all().some(row => row.name === 'node_id')) {
+        this.db.exec('ALTER TABLE schedules ADD COLUMN node_id TEXT');
+      }
+      if (!projects.has('memory_enabled')) this.db.exec('ALTER TABLE projects ADD COLUMN memory_enabled INTEGER');
+      if (!this.db.prepare('PRAGMA table_info(schedules)').all().some(row => row.name === 'use_memory')) {
+        this.db.exec('ALTER TABLE schedules ADD COLUMN use_memory INTEGER');
+      }
       this.migrateTasks();
       const columns = new Set(this.db.prepare('PRAGMA table_info(usage_records)').all().map((row) => row.name));
       if (!columns.has('context_used')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_used INTEGER');
@@ -185,6 +213,7 @@ export class AgentDeskStore {
 
   private migrateTasks() {
     const columns = this.migrateAutomation('tasks');
+    if (!columns.has('use_memory')) this.db.exec('ALTER TABLE tasks ADD COLUMN use_memory INTEGER');
     if (!columns.has('race_id')) this.db.exec('ALTER TABLE tasks ADD COLUMN race_id TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS tasks_by_race ON tasks(race_id)');
     if (!columns.has('auto_review_round')) this.db.exec('ALTER TABLE tasks ADD COLUMN auto_review_round INTEGER');
@@ -257,19 +286,22 @@ export class AgentDeskStore {
     const data = NewProjectSchema.parse(input);
     const p = ProjectSchema.parse({ ...data, id: data.id ?? randomUUID(), createdAt: data.createdAt ?? now() });
     this.run(`INSERT INTO projects (id, name, repo_path, default_branch, data_policy, worktree_root,
-      hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json, department, workspace_mode)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json,
+      department, workspace_mode, memory_enabled, default_node_id, cloud_repo_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       p.id, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
-      p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department, p.workspaceMode);
+      p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds),
+      p.department, p.workspaceMode, sqlBoolean(p.memoryEnabled), p.defaultNodeId, p.cloudRepoPath);
     return p;
   }
 
   updateProject(id: string, patch: Partial<Omit<Project, 'id' | 'createdAt'>>): Project {
     const p = ProjectSchema.parse({ ...this.requireProject(id), ...patch });
     this.run(`UPDATE projects SET name=?, repo_path=?, default_branch=?, data_policy=?, worktree_root=?,
-      hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?, department=?, workspace_mode=?
+      hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?,
+      department=?, workspace_mode=?, memory_enabled=?, default_node_id=?, cloud_repo_path=?
       WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
-      p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department, p.workspaceMode, id);
+      p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds),
+      p.department, p.workspaceMode, sqlBoolean(p.memoryEnabled), p.defaultNodeId, p.cloudRepoPath, id);
     return p;
   }
 
@@ -279,7 +311,7 @@ export class AgentDeskStore {
   deleteProject(id: string) { return this.run('DELETE FROM projects WHERE id=?', id).changes === 1; }
 
   // Keys come only from the fixed column maps below. Explicit undefined clears an optional column.
-  private writeRow(table: 'schedules' | 'briefings', id: string, columns: Record<string, SQLInputValue | undefined>, update: boolean) {
+  private writeRow(table: 'schedules' | 'briefings' | 'memory_entries', id: string, columns: Record<string, SQLInputValue | undefined>, update: boolean) {
     const keys = Object.keys(columns);
     if (update) {
       this.run('UPDATE ' + table + ' SET ' + keys.map(k => k + '=?').join(',') + ' WHERE id=?', ...Object.values(columns), id);
@@ -289,8 +321,94 @@ export class AgentDeskStore {
     }
   }
 
+  private writeMemory(m: MemoryEntry, update: boolean) {
+    const save = () => {
+      this.writeRow('memory_entries', m.id, {
+        project_id: m.projectId, department: m.department, task_id: m.taskId, briefing_id: m.briefingId,
+        kind: m.kind, source: m.source, title: m.title, content: m.content, tags_json: JSON.stringify(m.tags),
+        pinned: Number(m.pinned), archived: Number(m.archived), recall_count: m.recallCount,
+        last_recalled_at: m.lastRecalledAt, created_at: m.createdAt, updated_at: m.updatedAt,
+      }, update);
+      if (update) this.run('DELETE FROM memory_entries_fts WHERE memory_id=?', m.id);
+      this.run('INSERT INTO memory_entries_fts(memory_id,title_tokens,content_tokens,tags_tokens) VALUES (?,?,?,?)',
+        m.id, tokenizeForFts5(m.title), tokenizeForFts5(m.content), tokenizeForFts5(m.tags.join(' ')));
+      return m;
+    };
+    return this.db.isTransaction ? save() : this.transaction(save);
+  }
+
+  createMemory(input: CreateMemory & Partial<MemoryEntry>) {
+    const time = now();
+    return this.writeMemory(MemoryEntrySchema.parse({
+      ...input, id: input.id ?? randomUUID(), source: input.source ?? 'manual', kind: input.kind ?? 'manual',
+      createdAt: input.createdAt ?? time, updatedAt: input.updatedAt ?? time,
+    }), false);
+  }
+  getMemory(id: string) { return this.one(MemoryEntrySchema, 'SELECT * FROM memory_entries WHERE id=?', id); }
+  requireMemory(id: string) { return required(this.getMemory(id), 'Memory'); }
+  deleteMemory(id: string) { return this.run('DELETE FROM memory_entries WHERE id=?', id).changes === 1; }
+
+  updateMemory(id: string, patch: UpdateMemory & { source?: MemorySource }) {
+    const current = this.requireMemory(id);
+    const { projectId = current.projectId, department = current.department } = patch;
+    // User edits take ownership. Pinning and archiving alone preserve the original source.
+    const edited = Object.keys(patch).some(key => key !== 'pinned' && key !== 'archived');
+    return this.writeMemory(MemoryEntrySchema.parse({
+      ...current, ...patch, id, projectId: projectId ?? undefined, department: department ?? undefined,
+      source: patch.source ?? (edited ? 'manual' : current.source), updatedAt: now(),
+    }), true);
+  }
+
+  // Include archived and manually edited records so a later review cannot recreate them.
+  findAutoMemoryByTask(taskId: string) {
+    return this.one(MemoryEntrySchema, 'SELECT * FROM memory_entries WHERE task_id=?', taskId);
+  }
+  findAutoMemoryByBriefing(briefingId: string) {
+    return this.one(MemoryEntrySchema, 'SELECT * FROM memory_entries WHERE briefing_id=?', briefingId);
+  }
+
+  searchMemories(input: MemoryQuery = {}, mode: 'search' | 'recall' = 'search') {
+    const filter = MemoryQuerySchema.parse(input);
+    const recall = mode === 'recall';
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [];
+    const where = (clause: string, value: SQLInputValue) => {
+      conditions.push(clause);
+      params.push(value);
+    };
+    if (recall || !filter.includeArchived) conditions.push('m.archived=0');
+    if (filter.globalOnly || (recall && !filter.projectId)) conditions.push('m.project_id IS NULL');
+    if (filter.projectId) where(recall ? '(m.project_id=? OR m.project_id IS NULL)' : 'm.project_id=?', filter.projectId);
+    if (filter.department) where(recall ? '(m.department=? OR m.department IS NULL)' : 'm.department=?', filter.department);
+    if (filter.kind) where('m.kind=?', filter.kind);
+    if (filter.pinned !== undefined) where('m.pinned=?', Number(filter.pinned));
+    const q = filter.q?.trim();
+    if (q) {
+      const match = buildFts5MatchQuery(q, recall ? 'or' : 'strict');
+      if (!match) return [];
+      where('memory_entries_fts MATCH ?', match);
+    }
+    const hits = this.many(MemorySearchHitSchema, `SELECT m.*
+      ${q ? ', bm25(memory_entries_fts, 5.0, 1.5, 3.0) AS score' : ''}
+      FROM memory_entries m ${q ? 'JOIN memory_entries_fts ON memory_id=m.id' : ''}
+      ${conditions.length ? 'WHERE ' + conditions.join(' AND ') : ''}
+      ORDER BY m.pinned DESC, ${q ? 'score ASC,' : ''} m.updated_at DESC, m.rowid DESC LIMIT ?`,
+    ...params, filter.limit ?? 50);
+    return hits.map(hit => ({ ...hit, snippet: buildMemorySnippet(hit.content, q) }));
+  }
+
+  markMemoriesRecalled(ids: readonly string[], at: string) {
+    if (ids.length) this.run(`UPDATE memory_entries SET recall_count=recall_count+1, last_recalled_at=?
+      WHERE id IN (SELECT value FROM json_each(?))`, timestamp.parse(at), JSON.stringify(ids));
+  }
+
+  countMemories() {
+    return Number(this.db.prepare('SELECT count(*) AS total FROM memory_entries').get()!.total);
+  }
+
   private writeSchedule(s: StoredSchedule, update: boolean) {
     this.writeRow('schedules', s.id, {
+      node_id: s.nodeId, use_memory: sqlBoolean(s.useMemory),
       project_id: s.projectId, name: s.name, kind: s.kind, enabled: Number(s.enabled), cron_expr: s.cronExpr,
       department: s.department, provider_id: s.providerId, prompt: s.prompt, task_title: s.taskTitle,
       role_profile_id: s.roleProfileId, write_scope_json: JSON.stringify(s.writeScope), verify_command: JSON.stringify(s.verifyCommand),
@@ -413,12 +531,13 @@ export class AgentDeskStore {
       role_profile_id, node_id, branch_name, worktree_path, write_scope_json, verify_command, budget_limit_usd,
       review_summary, created_at, updated_at, depends_on_task_ids_json, merged_source_commit, merged_target_commit,
       auto_review_provider_id, review_provider_id, race_id, auto_review_loop, auto_review_max_rounds, auto_review_round,
-      fallback_provider_ids_json, verification_status, department) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      fallback_provider_ids_json, verification_status, department, use_memory) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       t.id, t.projectId, t.planId, t.parentTaskId, t.title, t.prompt, t.status, t.providerId, t.roleProfileId, t.nodeId,
       t.branchName, t.worktreePath, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand),
       t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt, JSON.stringify(t.dependsOnTaskIds),
       t.mergedSourceCommit, t.mergedTargetCommit, t.autoReviewProviderId, t.reviewProviderId, t.raceId,
-      sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds, t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department);
+      sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds, t.autoReviewRound, JSON.stringify(t.fallbackProviderIds),
+      t.verificationStatus, t.department, sqlBoolean(t.useMemory));
     return t;
   }
 

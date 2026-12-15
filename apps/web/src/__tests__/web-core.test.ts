@@ -17,11 +17,12 @@ import { ArtifactBody } from '../components/ArtifactPreview';
 import { DiffViewer } from '../components/DiffViewer';
 import { McpModal } from '../components/McpModal';
 import { AssetHubView } from '../views/AssetHubView';
+import { MemoryVaultView } from '../views/MemoryVaultView';
 import {
   deriveMcpIdFromCommand, deriveMcpIdFromUrl, formatCommandLine, MCP_PRESETS, parseMcpJsonSnippet,
   planMcpImports, recordToRows, rowsToRecord, splitCommandLine, validateMcp,
 } from '../lib/mcp';
-import { AutoReviewSelect, executionOptions } from '../components/TaskFields';
+import { AutoReviewSelect, emptyExecution, executionOptions } from '../components/TaskFields';
 import { ProjectModal, RepositoryHint } from '../components/ProjectModal';
 import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
 import { RaceComparePanel } from '../components/RaceComparePanel';
@@ -34,6 +35,7 @@ import { TaskInspector } from '../components/TaskInspector';
 import { TaskQueue } from '../components/TaskQueue';
 import { GuideCallout, Tabs } from '../components/ui';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
+import * as deskHooks from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
 import { readToken } from '../lib/auth';
 import {
@@ -620,6 +622,35 @@ describe('review and project workflows', () => {
     }
   });
 
+  it('keeps project opt-out separate from registration and shares dispatch preferences across forms', () => {
+    const disabled = { ...configured, memoryEnabled: false };
+    const label = '启用长期记忆自动沉淀与派单召回（SQLite FTS5）';
+    const settings = render(createElement(ProjectModal, { close: done }), [], disabled);
+    expect(settings.split(label)).toHaveLength(3);
+    expect(settings).toContain('<input type="checkbox"/>' + label);
+    expect(settings.match(/<input [^>]*name="memoryEnabled"[^>]*\/>/)?.[0]).toContain('checked=""');
+    for (const page of [
+      createElement(QuickTaskModal, { done, close: done }),
+      createElement(QuickTaskModal, { done, close: done, initialMode: '多模型赛马' }),
+      createElement(PlanStudioView, { done, register: done }),
+    ]) {
+      const html = render(page, [], disabled);
+      expect(html).toContain('checked=""/>启用长期记忆召回注入');
+      expect(html).toContain('项目已关闭长期记忆');
+    }
+    const schedule = render(createElement(ScheduleModal, { close: done, value: {
+      name: '日报', projectId: project.id, kind: 'task', cronExpr: '30 7 * * *', enabled: true,
+      providerId: 'codex', prompt: '整理日志', nodeId: 'oci-phoenix', useMemory: false,
+    } }));
+    expect(schedule).toContain('value="oci-phoenix" selected=""');
+    expect(schedule).toContain('<input type="checkbox"/>启用长期记忆召回注入');
+    const mobile = render(createElement(QuickTaskForm, { done, mobile: true }));
+    for (const text of ['跟随项目', 'local-win', 'oci-phoenix', 'checked=""/>启用长期记忆']) expect(mobile).toContain(text);
+    expect(executionOptions(emptyExecution)).toEqual({ useMemory: true });
+    expect(executionOptions({ ...emptyExecution, nodeId: 'oci-phoenix', useMemory: false }))
+      .toEqual({ nodeId: 'oci-phoenix', useMemory: false });
+  });
+
   it('compares the selected race including running peers and renders retained losers after adoption', () => {
     const a: Task = { ...reviewed, raceId: 'race', autoReviewLoop: true, autoReviewRound: 1,
       verifyCommand: ['node'], verificationStatus: 'passed', reviewSummary: '[VERDICT: PASS]' };
@@ -1170,6 +1201,9 @@ describe('relay readiness', () => {
     first.onopen?.();
     expect(first.url.href).toBe('wss://example.test/ws');
     expect(JSON.parse(first.send.mock.calls[0]![0])).toEqual({ type: 'auth', version, token: 'test' });
+    first.onmessage?.({ data: JSON.stringify({ type: 'node_heartbeat', version,
+      node: { ...node, id: 'oci-phoenix', os: 'linux', status: 'offline' } }) });
+    expect(handlers.onStatus.mock.calls).toEqual([['online']]);
     for (const status of ['offline', 'online', 'online']) {
       first.onmessage?.({ data: JSON.stringify({ type: 'node_heartbeat', version, node: { ...node, status } }) });
     }
@@ -1229,12 +1263,16 @@ describe('console navigation and presentation', () => {
     return html;
   }
 
-  it('groups the seven views, switches active view and keeps accessible names on the collapsed rail', () => {
+  it('groups the eight views, switches active view and keeps accessible names on the collapsed rail', () => {
+    expect(views.map(v => v.label)).toEqual(['驾驶舱', '任务控制台', '计划工作室', '审阅与合并', '定时与汇报', '资产中心', '长期记忆库', '用量与节点']);
     function navigation() {
       const [view, navigate] = useState(0);
       return Sidebar({ view, navigate, settings: vi.fn(), preview: false, toggle: vi.fn() });
     }
     const initial = exercise(navigation);
+    for (const label of ['长期记忆库', '用量与节点']) {
+      expect(exercise(navigation, find => find(label).onClick!())).toContain('aria-label="' + label + '" aria-pressed="true"');
+    }
     for (const group of ['核心生产', '自动化调度', '模型与资产', '运维管理']) expect(initial).toContain(group);
     expect(initial).toContain('aria-label="驾驶舱" aria-pressed="true"');
     expect(initial).toContain('class="count amber">1');
@@ -1271,7 +1309,8 @@ describe('console navigation and presentation', () => {
     expect(commandShortcut({ ...event, ctrlKey: false })).toBe(false);
     expect(commandShortcut({ ...event, isComposing: true })).toBe(false);
     const openTask = vi.fn();
-    const modal = () => CommandModal({ navigate: vi.fn(), openTask, register: vi.fn(), close: vi.fn(),
+    const navigate = vi.fn();
+    const modal = () => CommandModal({ navigate, openTask, register: vi.fn(), close: vi.fn(),
       dispatchTask: vi.fn(), toggleTheme: vi.fn() });
     const html = exercise(modal);
     expect(html).toContain('<dialog aria-label="快捷命令"');
@@ -1286,16 +1325,43 @@ describe('console navigation and presentation', () => {
     expect(search('CODEX')).not.toContain('快速派单');
     expect(search('生成今日')).not.toContain('任务控制台');
     expect(search('no-results')).toContain('没有匹配');
+    expect(search('memory vault')).toContain('长期记忆库');
+    exercise(modal,
+      find => find('搜索功能或任务').onChange!({ target: { value: '新建 / 查看长期记忆' } }),
+      find => find('搜索功能或任务').onKeyDown!({ key: 'Enter', nativeEvent: { isComposing: false } }));
+    expect(navigate).toHaveBeenCalledWith(6);
     exercise(modal,
       find => find('搜索功能或任务').onChange!({ target: { value: task.title } }),
       find => find('搜索功能或任务').onKeyDown!({ key: 'Enter', nativeEvent: { isComposing: false } }));
     expect(openTask).toHaveBeenCalledWith(task);
   });
 
-  it('renders the orbital KPI cards and expandable guides on all three guided pages', () => {
+  it('opens a matching memory even when only its body matched the command query', () => {
+    const navigate = vi.fn(), close = vi.fn();
+    const modal = () => CommandModal({ navigate, close, openTask: vi.fn(), register: vi.fn(),
+      dispatchTask: vi.fn(), toggleTheme: vi.fn() });
+    const settled = vi.spyOn(deskHooks, 'useDebouncedQuery').mockImplementation(value => value.trim());
+    const results = vi.spyOn(deskHooks, 'useResource').mockImplementation(key => ({
+      data: key ? [{ id: 'entry', title: '检索策略' }] : undefined, loading: false, reload: vi.fn(),
+    }));
+    try {
+      const html = exercise(modal,
+        find => find('搜索功能或任务').onChange!({ target: { value: '  FTS5 ' } }),
+        find => find('搜索功能或任务').onKeyDown!({ key: 'Enter', nativeEvent: { isComposing: false } }));
+      expect(html).toContain('检索策略');
+      expect(navigate).toHaveBeenCalledWith(6, { id: 'entry', query: 'FTS5' });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      results.mockRestore();
+      settled.mockRestore();
+    }
+  });
+
+  it('renders the orbital KPI cards and expandable guides on all four guided pages', () => {
     for (const [page, count] of [
       [createElement(CockpitView, { open: vi.fn(), register: vi.fn() }), 4],
       [createElement(AutomationBriefingView), 3], [createElement(AssetHubView), 3],
+      [createElement(MemoryVaultView), 4],
     ] as const) {
       const html = exercise(() => page);
       expect(html.match(/class="hero-card /g)).toHaveLength(count);
@@ -1340,9 +1406,9 @@ describe('SSR shell', () => {
     expect(cronPreview('坏表达式').error).toBeTruthy();
   });
 
-  it('renders all seven desktop views in navigation without accessing browser globals', () => {
+  it('renders all eight desktop views in navigation without accessing browser globals', () => {
     const html = renderToStaticMarkup(createElement(App));
-    for (const label of ['驾驶舱', '定时与汇报', '运行中任务', '各部门生产进度', '模型资源池', '快速派单', '任务控制台', '计划工作室', '审阅与合并', '资产中心', '用量与节点', '手机预览']) {
+    for (const label of ['驾驶舱', '定时与汇报', '运行中任务', '各部门生产进度', '模型资源池', '快速派单', '任务控制台', '计划工作室', '审阅与合并', '资产中心', '长期记忆库', '用量与节点', '手机预览']) {
       expect(html).toContain(label);
     }
   });

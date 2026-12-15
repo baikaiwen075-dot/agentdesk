@@ -30,6 +30,20 @@ curl -fsS http://127.0.0.1:4790/relay/health
 
 脚本用普通用户构建 shared、relay-protocol、web 和 relay，通过 sudo 安装并启动 [systemd 服务](agentdesk-relay.service)。服务使用动态低权限用户，内存上限 512 MiB，项目文件须可读。`/etc/agentdesk/relay.env` 归 root 所有，权限 0600，保存两种独立凭据的 SHA-256 摘要。初次生成时立即把终端中的手机链接和 Windows 片段转存到安全位置。重复运行会重建并重启服务，保留原有凭据。初次检查出现 `daemonConnected: false` 属正常现象。
 
+### 可选 · 启用云端 Worker
+
+先按上节安装本机 Relay（默认监听 127.0.0.1:4790）。以拥有仓库的普通用户安装并登录云端 CLI，在 `/opt/agentdesk` 运行
+
+```bash
+bash deploy/ubuntu24/install-worker.sh
+```
+
+脚本构建工作区，保留 Windows 和手机凭据，首次追加独立的 Worker 摘要，重启两项服务并等待 `oci-phoenix online`。重启会中断正在运行的远程任务，请在空闲时安装。重复运行会复用凭据。摘要与明文不匹配时会停止，请恢复配套的 `worker.env`。
+
+[systemd 在启动服务进程前读取环境文件](https://github.com/systemd/systemd/blob/v255/src/core/execute.c#L351-L419)。`/etc/agentdesk/worker.env` 保持 root:root 0600。Worker 以仓库所有者身份运行，使用该账户的 CLI 登录状态，工作目录数据保存在 `/var/lib/agentdesk-worker`，内存上限 2 GiB。只授权可信的用户和中继，云端任务可使用该账户的权限，并会收到任务上下文、角色规则、可移植技能文件和所需 MCP 密钥。
+
+Windows 控制端连接后，在资产中心选择云端探测 Provider。Git 模式需先在云端准备独立仓库，再到项目设置填写并检测 Linux 绝对路径，合并只改变云端仓库。产出物模式会同步可见的任务文件，归档和记忆索引留在 Windows，本地 `references/` 资料不会自动上传。可在项目设置保存默认节点，派单时单独覆盖。
+
 ### 3. 发布中继
 
 #### 方案 A（推荐）：Cloudflare Tunnel（零开放端口，可复用已有 `cloudflared` 隧道）
@@ -117,6 +131,12 @@ node --input-type=module -e 'import {randomBytes,createHash} from "node:crypto";
 Use an OCI ARM64 or x64 VM. Keep SSH restricted to your administrative IP and ports 4789 and 4790 private. Install Git, system-wide Node.js ≥ 22.19 and the pnpm version pinned in `package.json`. Run the [build and install commands](#2-构建与安装) as the ordinary owner of a trusted, readable `/opt/agentdesk` checkout. Replace the repository URL and hostname. Choose one of the installer modes below.
 
 Use a private terminal. The installer builds the relay and PWA, stores only SHA-256 digests of the two tokens in root-only `/etc/agentdesk/relay.env` (0600) and starts the 512 MiB [systemd service](agentdesk-relay.service). Save the credentials securely on first display. Later runs keep them. Check `curl -fsS http://127.0.0.1:4790/relay/health`. Expect `daemonConnected: false` until Windows connects. The selected mode changes the printed instructions only. Configure the proxy yourself.
+
+### Optional OCI worker
+
+After installing the local relay on 127.0.0.1:4790, install and authenticate the provider CLIs as the checkout owner. From `/opt/agentdesk` run `bash deploy/ubuntu24/install-worker.sh` while idle. This builds the workspace, preserves existing daemon and mobile credentials, provisions a separate worker token, restarts both units and waits for `oci-phoenix online`. Reruns reuse the same credentials. Systemd reads the root-only `worker.env` before starting the service as the checkout owner with a 2 GiB memory limit and state in `/var/lib/agentdesk-worker`.
+
+Trust the relay and worker with task context, portable profile assets and selected MCP secrets. Probe the cloud providers in Asset Hub. For Git tasks, prepare a separate cloud checkout and verify its absolute Linux path in Project Settings. Merges affect that checkout only. Folder tasks copy visible outputs back to Windows for local preview, archive and memory indexing. Local reference directories stay on Windows.
 
 ### Option A (recommended) · Cloudflare Tunnel
 

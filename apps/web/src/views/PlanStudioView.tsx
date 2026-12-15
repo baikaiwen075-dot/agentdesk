@@ -132,7 +132,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
             if (drafts.some(d => d.title || d.prompt || d.scope) && !confirm('使用 AI 生成结果替换当前子任务？')) return;
             void run(async () => {
               try {
-                load(await api.generatePlan({ projectId, objective: goal.trim(), plannerProviderId: planner }));
+                load(await api.generatePlan({ projectId, objective: goal.trim(), plannerProviderId: planner, useMemory: execution.useMemory }));
                 notify('AI 规划已保存为草稿');
               } finally { await refresh(); }
             });
@@ -149,7 +149,7 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
     <div className="stack sticky top-0">
       <section className="panel stack p-5">
         <h2>执行设置</h2>
-        <small>所有子任务共用下列设置，仅在开工时下发，不随草稿保存。</small>
+        <small>所有子任务共用下列设置，不随草稿保存。记忆开关也适用于 AI 生成规划。</small>
         <ExecutionSettings value={execution} change={setExecution}/>
         <AutoReviewSelect value={autoReviewProviderId} change={setReviewer}/>
         <AutomationFields value={automation} change={setAutomation} defaults={project}/>

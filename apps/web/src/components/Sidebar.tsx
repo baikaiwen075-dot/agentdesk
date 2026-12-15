@@ -57,7 +57,7 @@ export function Sidebar({ view, navigate, ...utilities }: Navigation & { navigat
       })}
     </nav>
     <div className="sidebar-status">
-      <div className="row"><ConnectionStatus/><code>v0.4.0</code></div>
+      <div className="row"><ConnectionStatus/><code>v0.5.0</code></div>
       <div className="row"><Utilities {...utilities} compact={rail}/></div>
     </div>
   </aside>;

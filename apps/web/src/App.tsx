@@ -5,9 +5,9 @@ import { DeskContext, useDeskModel } from './lib/desk';
 import { readToken, storeToken } from './lib/auth';
 import { pendingCount } from './lib/state';
 import { useTheme } from './lib/theme';
-import { CommandModal, commandShortcut } from './components/CommandModal';
+import { CommandModal, commandShortcut, type MemoryTarget } from './components/CommandModal';
 import { Sidebar } from './components/Sidebar';
-import { Header, SettingsModal, type ThemeControls, views } from './components/Header';
+import { Header, memoryView, SettingsModal, type ThemeControls, views } from './components/Header';
 import { ProjectModal } from './components/ProjectModal';
 import { QuickTaskModal } from './components/QuickTaskModal';
 import { Notice } from './components/ui';
@@ -17,6 +17,7 @@ import { MissionControlView } from './views/MissionControlView';
 import { PlanStudioView } from './views/PlanStudioView';
 import { ReviewMergeView } from './views/ReviewMergeView';
 import { AssetHubView } from './views/AssetHubView';
+import { MemoryVaultView } from './views/MemoryVaultView';
 import { TelemetryNodesView } from './views/TelemetryNodesView';
 import { MobileShell } from './views/MobileShell';
 
@@ -27,6 +28,8 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
   const { state, project, syncError, wsError, reconnect, toast } = desk;
   const [preview, setPreview] = useState(false);
   const [view, setView] = useState(0);
+  const [target, setTarget] = useState<MemoryTarget & { visit: number }>();
+  const memory = target?.projectId === project?.id ? target : undefined;
   const [modal, show] = useState<'settings' | 'project' | 'quick' | 'command'>();
   const [department, setDepartment] = useState<DepartmentId>();
   const register = () => { setDepartment(undefined); show('project'); };
@@ -34,7 +37,12 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
   const settings = () => show('settings');
   const close = () => show(undefined);
   const dispatchTask = () => project ? show('quick') : register();
-  const navigate = (index: number) => { setPreview(false); setView(index); };
+  const navigate = (index: number, target?: MemoryTarget) => {
+    setPreview(false);
+    setView(index);
+    // Reopening the same result must also clear any filters added since the last jump.
+    setTarget(prev => target && { ...target, visit: (prev?.visit ?? 0) + 1 });
+  };
   const done = () => { close(); navigate(1); };
   const navigation = { view, settings, preview, toggle: () => setPreview(!preview) };
   const open: CockpitProps['open'] = (tab, task, requestId) => {
@@ -79,7 +87,8 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
           {view === 3 && <ReviewMergeView done={done}/>}
           {view === 4 && <AutomationBriefingView/>}
           {view === 5 && <AssetHubView register={createWorkspace}/>}
-          {view === 6 && <TelemetryNodesView/>}
+          {view === memoryView && <MemoryVaultView key={memory?.visit} initialQuery={memory?.query} selectedId={memory?.id}/>}
+          {view === 7 && <TelemetryNodesView/>}
         </main>}
       </div>
       {modal === 'command' && !mobile && <CommandModal {...{ navigate, register, dispatchTask, close }}

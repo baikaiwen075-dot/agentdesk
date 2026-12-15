@@ -78,7 +78,8 @@ describe('AgentDesk mobile relay', () => {
       expect((await api('PATCH', path, { enabled: false })).statusCode).toBe(200);
       expect((await api('POST', path + '/run', {})).json()).toMatchObject({ lastStatus: 'succeeded' });
       expect((await api('GET', '/briefings?limit=1')).json()).toMatchObject([{ projectId }]);
-      const payload = { projectId, department: 'content', title: '竞速', prompt: 'race', providerIds: [mock.id, reviewer.id], writeScope: ['race.txt', 'more.txt'] };
+      const payload = { projectId, department: 'content', useMemory: false, title: '竞速', prompt: 'race',
+        providerIds: [mock.id, reviewer.id], writeScope: ['race.txt', 'more.txt'] };
       expect((await api('POST', '/races', { ...payload, providerIds: [mock.id, mock.id] })).statusCode).toBe(400);
       const dispatch = () => api('POST', '/races', payload, { 'idempotency-key': 'race-retry' });
       const race = await dispatch();
@@ -90,8 +91,8 @@ describe('AgentDesk mobile relay', () => {
       const list = () => api('GET', '/tasks?projectId=' + encodeURIComponent(projectId) + '&raceId=' + raceId);
       await vi.waitUntil(() => tasks.every(t => daemon.store.requireTask(t.id).status === 'reviewing'
         && daemon.orchestrator.canPromptTask(t.id)), wait);
-      expect((await list()).json()).toMatchObject(tasks.map(t => ({ id: t.id, raceId, department: 'content', ...settings })));
-      expect(messages.some(m => m.type === 'task_updated' && 'department' in m.task)).toBe(false);
+      expect((await list()).json()).toMatchObject(tasks.map(t => ({ id: t.id, raceId, department: 'content', useMemory: false, ...settings })));
+      expect(messages.some(m => m.type === 'task_updated' && ('department' in m.task || 'useMemory' in m.task))).toBe(false);
       const prompt = '/tasks/' + winnerTaskId + '/prompt';
       expect((await api('POST', prompt, { prompt: 'more', autoReviewLoop: false, fallbackProviderIds: [] })).json())
         .toEqual({ queued: true, mode: 'revise' });
@@ -318,7 +319,7 @@ describe('AgentDesk mobile relay', () => {
     let daemon: Awaited<ReturnType<typeof openDaemon>> | undefined;
     const sockets: WebSocket[] = [];
     try {
-      expect(await health()).toEqual({ ok: true, version, daemonConnected: false, nodes: [] });
+      expect(await health()).toEqual({ ok: true, version, daemonConnected: false, workerConnected: false, nodes: [] });
       const index = readFileSync(join(webDistDir, 'index.html'), 'utf8');
       expect(index).toContain('AgentDesk');
       for (const path of ['/', '/tasks/preview']) expect(await (await fetch(address + path)).text()).toBe(index);

@@ -1,8 +1,13 @@
 import type {
+  CreateMemory, MemoryEntry, MemoryQuery, MemorySearchHit, RecallMemory, UpdateMemory,
   TaskArtifactFile, TaskArtifactContent, BriefingInput, BriefingWebhookConfig, DepartmentId, ScheduleInput, StoredBriefing, StoredSchedule,
   AgentEvent, ApprovalRecord, CostSummary, DiscoveredMcpServer, McpServerConfig, NodeDescriptor, PermissionDecision,
   OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
   RepositoryInspection, SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
+} from '@agentdesk/shared';
+
+export type {
+  CreateMemory, MemoryEntry, MemoryKind, MemoryQuery, MemorySearchHit, MemorySource, RecallMemory, UpdateMemory,
 } from '@agentdesk/shared';
 
 export type NodeId = NodeDescriptor['id'];
@@ -10,9 +15,10 @@ export type Health = { ok: boolean; version: typeof PROTOCOL_VERSION; nodeId: No
 export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project> & { initGit?: boolean };
 export type AutomationOptions = Pick<Project, 'autoReviewLoop' | 'autoReviewMaxRounds' | 'fallbackProviderIds'>;
 export type ReviewOptions = AutomationOptions & { autoReviewProviderId?: string | null };
-export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot' | 'workspaceMode'>>
-  & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null; department?: DepartmentId | null };
-export interface Execution { verifyCommand?: string[]; budgetLimitUsd?: number }
+export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot' | 'workspaceMode' | 'memoryEnabled'>>
+  & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null; department?: DepartmentId | null;
+    defaultNodeId?: NodeId | null; cloudRepoPath?: string | null };
+export interface Execution { nodeId?: NodeId; useMemory?: boolean; verifyCommand?: string[]; budgetLimitUsd?: number }
 export interface Task extends TaskRecord, Execution, AutomationOptions {
   department?: DepartmentId;
   canPrompt?: boolean;
@@ -91,7 +97,7 @@ export class ApiError extends Error {
     super(message);
   }
 }
-function query(params: Record<string, string | number | undefined>) {
+function query(params: Record<string, string | number | boolean | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== '') search.set(key, String(value));
@@ -114,7 +120,7 @@ export function createApi(token = '') {
     if (body !== undefined) headers.set('Content-Type', 'application/json');
     if (background) headers.set('Prefer', 'respond-async');
     const payload = JSON.stringify(body);
-    const signature = method === 'POST' && path !== '/providers/probe' && path !== '/projects/inspect-repo'
+    const signature = method === 'POST' && !['/providers/probe', '/projects/inspect-repo', '/memories/recall'].includes(path)
       ? path + '\n' + payload : '';
     if (signature) {
       const previous = retries.get(signature);
@@ -158,12 +164,20 @@ export function createApi(token = '') {
     health: () => request<Health>('/health'),
     nodes: () => request<NodeDescriptor[]>('/nodes'),
     providers: () => request<ProviderManifest[]>('/providers'),
-    probe: (providerId?: string) => request<Record<string, ProbeResult>>('/providers/probe', 'POST', { providerId }),
+    probe: (providerId?: string, nodeId?: NodeId) => request<Record<string, ProbeResult>>('/providers/probe', 'POST', { providerId, nodeId }),
     projects: () => request<Project[]>('/projects'),
-    inspectRepository: (repoPath: string) => request<RepositoryInspection>('/projects/inspect-repo', 'POST', { repoPath }),
+    inspectRepository: (repoPath: string, nodeId?: NodeId) => request<RepositoryInspection>('/projects/inspect-repo', 'POST', { repoPath, nodeId }),
     createProject: (data: NewProject) => request<Project>('/projects', 'POST', data),
     updateProject: (id: string, patch: ProjectPatch) => request<Project>('/projects/' + segment(id), 'PATCH', patch),
     deleteProject: (id: string) => request<void>('/projects/' + segment(id), 'DELETE'),
+    memories: (filter: MemoryQuery = {}) => request<MemorySearchHit[]>('/memories' + query(filter)),
+    memory: (id: string) => request<MemoryEntry>('/memories/' + segment(id)),
+    createMemory: (data: CreateMemory) => request<MemoryEntry>('/memories', 'POST', data),
+    updateMemory: (id: string, patch: UpdateMemory) => request<MemoryEntry>('/memories/' + segment(id), 'PATCH', patch),
+    deleteMemory: (id: string) => request<void>('/memories/' + segment(id), 'DELETE'),
+    recallMemories: (data: RecallMemory) => request<{ hits: MemorySearchHit[]; context: string }>('/memories/recall', 'POST', data),
+    backfillMemories: (data: { projectId?: string } = {}) =>
+      request<{ tasksIndexed: number; briefingsIndexed: number; skipped: number; totalMemories: number }>('/memories/backfill', 'POST', data),
     schedules: (projectId?: string) => request<StoredSchedule[]>('/schedules' + query({ projectId })),
     createSchedule: (data: ScheduleInput) => request<StoredSchedule>('/schedules', 'POST', data),
     updateSchedule: (id: string, data: Partial<ScheduleInput>) => request<StoredSchedule>('/schedules/' + segment(id), 'PUT', data),
@@ -178,7 +192,7 @@ export function createApi(token = '') {
       '/briefings/webhook/test', 'POST', data),
     plans: (projectId?: string) => request<Plan[]>('/plans' + query({ projectId })),
     createPlan: (data: NewPlan) => request<Plan>('/plans', 'POST', data),
-    generatePlan: (data: { projectId: string; objective: string; plannerProviderId: string }) =>
+    generatePlan: (data: { projectId: string; objective: string; plannerProviderId: string; useMemory?: boolean }) =>
       request<Plan>('/plans/generate', 'POST', data, true),
     dispatchPlan: (id: string, data: PlanOptions = {}) =>
       request<{ tasks: Task[] }>('/plans/' + segment(id) + '/dispatch', 'POST', data),

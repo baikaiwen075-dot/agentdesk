@@ -117,13 +117,14 @@ export function PrivacyHint() {
   return <p className="amber">私有项目已禁用允许训练的 Provider。账号权限由 daemon 在执行前复核。</p>;
 }
 
-export type ExecutionFields = { command: string; budget: string };
-export const emptyExecution: ExecutionFields = { command: '', budget: '' };
+export type ExecutionFields = Pick<Execution, 'nodeId' | 'useMemory'> & { command: string; budget: string };
+export const emptyExecution: ExecutionFields = { command: '', budget: '', useMemory: true };
 
 export function executionOptions(fields: ExecutionFields): Execution {
   const command = fields.command.trim();
   const budget = fields.budget.trim();
-  const result: Execution = {};
+  const result: Execution = fields.nodeId ? { nodeId: fields.nodeId } : {};
+  if (fields.useMemory !== undefined) result.useMemory = fields.useMemory;
   if (command) {
     let args: unknown;
     if (command.startsWith('[')) {
@@ -146,22 +147,32 @@ export function executionOptions(fields: ExecutionFields): Execution {
   }
   return result;
 }
-export function ExecutionSettings({ value, change }: { value: ExecutionFields; change: (v: ExecutionFields) => void }) {
-  const { state } = useDesk();
+export function ExecutionSettings({ value, change, target, mobile }: {
+  value: ExecutionFields; change: (v: ExecutionFields) => void; mobile?: boolean;
+  target?: { defaultNodeId?: Execution['nodeId']; memoryEnabled?: boolean };
+}) {
+  const { state, project } = useDesk();
   const noteId = useId();
-  const node = state.health?.nodeId;
+  const selected = target ?? project;
+  const node = selected?.defaultNodeId ?? state.health?.nodeId;
+  const online = (id: string) => state.nodes.some(n => n.id === id && n.status === 'online');
   return <div className="stack">
     <div className="pair">
-      <Field label="执行节点"><select key={node} defaultValue={node ?? ''} aria-describedby={noteId}>
-        {!node && <option value="">等待连接</option>}
-        {['local-win', 'oci-phoenix'].map(id => <option key={id} value={id} disabled={id !== node}>
-          {id}{id !== node ? ' · 不可用' : ''}
+      <Field label="执行节点"><select value={value.nodeId ?? ''} aria-describedby={noteId}
+        onChange={e => change({ ...value, nodeId: e.target.value as Execution['nodeId'] || undefined })}>
+        <option value="">跟随项目 · {node ?? '等待连接'}</option>
+        {['local-win', 'oci-phoenix'].map(id => <option key={id} value={id}>
+          {id}{online(id) ? '' : ' · 离线'}
         </option>)}
       </select></Field>
       <Field label="单任务预算 · USD"><input type="number" min="0" step="any" inputMode="decimal" placeholder="不限"
         value={value.budget} onChange={e => change({ ...value, budget: e.target.value })}/></Field>
     </div>
-    <small id={noteId}>当前 daemon 仅支持在本机执行。预算基于已定价的 API 用量。</small>
+    <small id={noteId}>预算基于已定价的 API 用量。
+      {(value.nodeId ?? node) === 'oci-phoenix' && ' 云端会接收任务、召回内容、所选角色资产和所需 MCP 密钥。'}</small>
+    <label className="row"><input type="checkbox" checked={value.useMemory ?? true}
+      onChange={e => change({ ...value, useMemory: e.target.checked })}/>{mobile ? '启用长期记忆' : '启用长期记忆召回注入'}</label>
+    {selected?.memoryEnabled === false && <small>项目已关闭长期记忆，重新启用后才会按此设置召回。</small>}
     <Field label="验证命令（可选）"><input className="mono" value={value.command}
       placeholder='pnpm test 或 ["node","my test.js"]' onChange={e => change({ ...value, command: e.target.value })}/></Field>
   </div>;

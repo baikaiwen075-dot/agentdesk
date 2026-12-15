@@ -34,7 +34,8 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
     readOnlyPrompt = undefined;
   }
   if (method === 'session/prompt') {
-    let text = params.prompt[0].text;
+    // Route the original command after the optional historical context.
+    let text = params.prompt[0].text.replace(/^<agentdesk_memory>\n[\s\S]*?\n<\/agentdesk_memory>\n\n/, '');
     if (text.startsWith('Read-only planning')) {
       send({
         method: 'session/update',

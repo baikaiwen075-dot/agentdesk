@@ -99,7 +99,7 @@ export function ArtifactBody({ file, source = false, mobile = false, replay = 0 
 export function useArtifacts(task?: Task) {
   const { api, revision } = useDesk();
   const polling = task && active(task);
-  const key = task?.worktreePath && task.canOpenTerminal !== false
+  const key = task?.worktreePath && (task.nodeId === 'oci-phoenix' || task.canOpenTerminal !== false)
     ? JSON.stringify([task.id, task.worktreePath, polling ? 'active' : task.updatedAt]) : '';
   return useResource(key, () => api.artifacts(task!.id), revision, polling ? 3000 : 0);
 }

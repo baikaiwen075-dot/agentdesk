@@ -192,7 +192,7 @@ describe('SQLite repository and cost accounting', () => {
     } finally { store.close(); }
   });
 
-  it('persists all eleven tables, enforces ownership, rolls back and cascades without deleting nodes', () => {
+  it('persists all application tables, enforces ownership, rolls back and cascades without deleting nodes', () => {
     const path = join(temporaryDirectory(), 'data', 'desk.db');
     let store = new AgentDeskStore(path);
     try {
@@ -234,9 +234,9 @@ describe('SQLite repository and cost accounting', () => {
       const db = new DatabaseSync(path);
       try {
         expect(db.prepare('PRAGMA journal_mode').get()?.journal_mode).toBe('wal');
-        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+        const tables = db.prepare("SELECT name FROM pragma_table_list WHERE schema='main' AND type!='shadow' AND name NOT LIKE 'sqlite_%'").all();
         expect(tables.map(row => row.name).sort()).toEqual([
-          'approvals', 'briefings', 'nodes', 'plans', 'projects', 'schedules', 'sessions',
+          'approvals', 'briefings', 'memory_entries', 'memory_entries_fts', 'nodes', 'plans', 'projects', 'schedules', 'sessions',
           'system_settings', 'task_events', 'tasks', 'usage_records',
         ]);
       } finally { db.close(); }

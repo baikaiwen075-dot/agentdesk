@@ -79,7 +79,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const tunnel = relay && relayConfig(relay);
   const port = z.number().int().min(0).max(65535).parse(options.port ?? DEFAULT_DAEMON_PORT);
   const nodeId = z.enum(['local-win', 'oci-phoenix']).parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
-    ?? (process.platform === 'win32' ? 'local-win' : 'oci-phoenix'));
+    ?? (tunnel || process.platform === 'win32' ? 'local-win' : 'oci-phoenix'));
   const dataDir = resolve(options.dataDir ?? join(homedir(), '.agentdesk'));
   const assetsDir = resolve(options.assetsDir ?? join(dataDir, 'assets'));
   const providers = options.providers ?? await loadProviderManifests(options.providersDir
@@ -96,7 +96,11 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   // so a hash-only daemon never needs the plaintext listener token.
   const bridgeToken = tunnel && digest ? generateAccessToken() : undefined;
   const bridgeDigest = bridgeToken && hashToken(bridgeToken);
-  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator, bridgeToken);
+  for (const node of store.listNodes()) {
+    if (node.id !== nodeId && node.status !== 'offline') store.upsertNode({ ...node, status: 'offline' });
+  }
+  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator, bridgeToken, broadcast);
+  if (bridge) orchestrator.setRemoteWorker(bridge);
   app.setErrorHandler((error, _request, reply) => {
     const { status, ...body } = errorResponse(error);
     return reply.code(status).send(body);
@@ -168,9 +172,9 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   // Stop pending agents before Fastify waits for in-flight planner and review requests.
   app.addHook('preClose', async () => {
     clearInterval(timer);
-    bridge?.close();
     unsubscribe();
-    await orchestrator.close();
+    try { await orchestrator.close(); }
+    finally { bridge?.close(); }
   });
   app.addHook('onClose', async () => {
     try { heartbeat('offline'); }
@@ -180,6 +184,9 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   function attach(socket: WebSocket) {
     authorized.add(socket);
     socket.send(JSON.stringify({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node: currentNode }));
+    for (const node of store.listNodes()) {
+      if (node.id !== nodeId) socket.send(JSON.stringify({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node }));
+    }
     socket.on('message', (data) => {
       try {
         const frame = approval.parse(JSON.parse(data.toString('utf8')));

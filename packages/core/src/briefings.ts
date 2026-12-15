@@ -6,6 +6,7 @@ import {
   pendingReviews, type BriefingInput, type BriefingWebhookConfig, type Project, type StoredBriefing, type TokenUsage,
 } from '@agentdesk/shared';
 import { summarizeUsage } from './cost-calculator.js';
+import { ingestBriefingMemory } from './memory.js';
 import { assessReviewVerdict } from './review-verdict.js';
 import type { AgentDeskStore } from './store.js';
 
@@ -182,5 +183,8 @@ export async function buildBriefing(store: AgentDeskStore, input: GenerateBriefi
   }
   const record = { ...report, projectId, providerId, scheduleId, windowHours, markdown: markdown(report), createdAt: windowEnd };
   const delivery = await deliverBriefingWebhook(destination, record, options);
-  return store.createBriefing({ ...record, ...delivery });
+  const briefing = store.createBriefing({ ...record, ...delivery });
+  try { ingestBriefingMemory(store, briefing); }
+  catch { console.warn('简报已保存，长期记忆索引失败'); }
+  return briefing;
 }

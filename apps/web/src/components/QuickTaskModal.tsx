@@ -11,9 +11,9 @@ import {
 import { Field, Loading, Modal, Notice, Tabs } from './ui';
 
 const modes = ['单模型派单', '多模型赛马'] as const;
-type QuickTaskProps = { done: (created: Task) => void; close?: () => void; initialMode?: typeof modes[number] };
+type QuickTaskProps = { done: (created: Task) => void; close?: () => void; initialMode?: typeof modes[number]; mobile?: boolean };
 
-export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTaskProps) {
+export function QuickTaskForm({ done, close, initialMode = modes[0], mobile }: QuickTaskProps) {
   const { project, state, api, dispatch, refresh, notify, library, assets } = useDesk();
   const [mode, setMode] = useState<typeof modes[number]>(initialMode);
   const racing = mode === modes[1];
@@ -94,7 +94,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
     <PrivacyHint/>
     <Notice error={library.error} retry={library.reload}/>
     <Field label="写入范围 · 每行一个相对路径"><textarea name="scope" className="mono" rows={2} placeholder="src/auth"/></Field>
-    <ExecutionSettings value={execution} change={setExecution}/>
+    <ExecutionSettings value={execution} change={setExecution} mobile={mobile}/>
     </fieldset>
     {invalidAutomation && <small className="amber">审阅或备选模型已不可用，请重新选择或清空备选。</small>}
     {state.health?.ok === false && <small className="amber">本机服务暂不可用，恢复后可继续派单。</small>}

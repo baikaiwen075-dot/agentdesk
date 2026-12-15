@@ -32,6 +32,7 @@ describe('AgentDeskOrchestrator', () => {
     const prompts = vi.spyOn(UniversalAcpAdapter.prototype, 'prompt');
     onTestFinished(() => { prompts.mockRestore(); });
     store.updateProject(projectId, { autoReviewProviderId: reviewer.id });
+    const rule = engine.createMemory({ projectId, title: '历史决策', content: 'auto 使用本地索引' });
     const changes: string[] = [];
     engine.subscribe(message => {
       if (message.type === 'task_updated' && message.task.status === 'reviewing') {
@@ -54,6 +55,15 @@ describe('AgentDeskOrchestrator', () => {
       reviewSummary: 'Reviewed the unified diff',
     });
     expect(changes).toEqual(['pending', 'Reviewed the unified diff']);
+    const runtime = prompts.mock.calls[1]![1];
+    expect(runtime).toMatch(/^<agentdesk_memory>[\s\S]*历史决策 · auto 使用本地索引\n<\/agentdesk_memory>\n\nauto$/);
+    expect(store.requireTask(task.id).prompt).toBe('auto');
+    expect(store.requireMemory(rule.id).recallCount).toBe(1);
+    expect(store.listTaskEvents(task.id)).toContainEqual(expect.objectContaining({
+      event: expect.objectContaining({ kind: 'diagnostic', level: 'info', message: '已召回 1 条长期记忆：历史决策' }),
+    }));
+    const memory = store.findAutoMemoryByTask(task.id)!;
+    expect(memory).toMatchObject({ source: 'auto_review', content: expect.stringContaining('Reviewed the unified diff') });
     const messages = store.listTaskEvents(task.id).flatMap(({ event }) =>
       event.kind === 'diagnostic' ? [event.message] : []);
     expect(messages).toEqual(expect.arrayContaining(['自动交叉审阅已启动（reviewer）', '自动交叉审阅已完成']));
@@ -66,6 +76,8 @@ describe('AgentDeskOrchestrator', () => {
       '### 潜在风险与兼容性', '### 安全审查', '+written']) expect(prompt).toContain(term);
     await engine.runCrossReview(task.id, reviewer.id);
     expect(prompts.mock.calls.at(-1)![1]).toBe(prompt);
+    const merged = await engine.mergeTask(task.id, { strategy: 'squash' });
+    expect(store.findAutoMemoryByTask(task.id)).toMatchObject({ id: memory.id, content: expect.stringContaining(merged.commit) });
   }, 40_000);
 
   it('translates a completed review without a checkout, denies outside reads and keeps the original verdict', async () => {
@@ -553,6 +565,7 @@ describe('AgentDeskOrchestrator', () => {
     const { root, repoPath, worktreeRoot } = gitFixture();
     const store = new AgentDeskStore();
     const project = store.createProject({ name: 'headless', repoPath, worktreeRoot });
+    store.createMemory({ projectId: project.id, title: '中文记忆', content: '使用本地存储' });
     const script = fileURLToPath(new URL('../../../acp-runtime/src/__tests__/fixtures/mock-headless.mjs', import.meta.url));
     const engine = new AgentDeskOrchestrator({
       store, runtimeDir: join(root, 'runtime'),
@@ -567,6 +580,9 @@ describe('AgentDeskOrchestrator', () => {
       engine.decideApproval(decision(request!.id), 'api');
       await vi.waitFor(() => expect(store.requireTask(task.id).status).toBe('completed'), timeout);
       expect(store.listUsageRecords()).toMatchObject([{ source: 'headless', usage: { inputTokens: 3, outputTokens: 8 } }]);
+      const output = store.listTaskEvents(task.id).find(({ event }) => event.kind === 'message')?.event;
+      expect(output).toMatchObject({ text: expect.stringContaining('中文记忆 · 使用本地存储') });
+      expect(store.requireTask(task.id).prompt).toBe('literal & 中文');
     } finally { await engine.close(); store.close(); }
   }, 30_000);
 

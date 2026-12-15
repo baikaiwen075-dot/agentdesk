@@ -6,7 +6,7 @@ import {
 import { useAction, useDesk } from '../lib/desk';
 import type { AutomationOptions } from '../lib/api';
 import { blocked } from '../lib/state';
-import { AutomationFields, DepartmentSelect, executionOptions, ExecutionSettings, paths, ProfileSelect } from './TaskFields';
+import { AutomationFields, DepartmentSelect, executionOptions, ExecutionSettings, paths, ProfileSelect, type ExecutionFields } from './TaskFields';
 import { Field, Loading, Modal, Notice } from './ui';
 
 const frequencyLabels = ['每天固定时间', '工作日固定时间', '每隔 N 小时', '自定义 Cron'] as const;
@@ -70,7 +70,8 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
     autoReviewLoop: value?.autoReviewLoop, autoReviewMaxRounds: value?.autoReviewMaxRounds,
     fallbackProviderIds: value?.fallbackProviderIds,
   });
-  const [execution, setExecution] = useState({
+  const [execution, setExecution] = useState<ExecutionFields>({
+    nodeId: value?.nodeId, useMemory: value?.useMemory ?? true,
     budget: String(value?.budgetLimitUsd ?? ''), command: value?.verifyCommand ? JSON.stringify(value.verifyCommand) : '',
   });
   const initial = value?.cronExpr ?? '30 7 * * *';
@@ -144,7 +145,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
           <Field label="任务标题"><input name="title" defaultValue={value?.taskTitle} placeholder="默认使用定时任务名称"/></Field>
           <Field label="任务指令"><textarea rows={3} name="prompt" defaultValue={value?.prompt} required/></Field>
           <details>
-            <summary>写入范围、角色、自动审阅与预算</summary>
+            <summary>执行节点、记忆、写入范围、角色、自动审阅与预算</summary>
             <div className="stack mt-3">
               <Field label="写入范围 · 每行一个相对路径"><textarea name="scope" defaultValue={value?.writeScope?.join('\n')}/></Field>
               <ProfileSelect value={profile} change={setProfile}/>
@@ -153,7 +154,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
                   <option key={p.id} value={p.id}>{p.displayName}{p.id === providerId ? '（同模型跳过）' : ''}</option>)}
               </select></Field>
               <AutomationFields value={automation} change={setAutomation} defaults={target} policy={target?.dataPolicy}/>
-              <ExecutionSettings value={execution} change={setExecution}/>
+              <ExecutionSettings target={target} value={execution} change={setExecution}/>
             </div>
           </details>
         </>}

@@ -1,4 +1,4 @@
-import { constants, lstatSync, readdirSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
+import { constants, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { runtimePath } from '@agentdesk/config-compiler';
@@ -196,6 +196,65 @@ export async function artifactDiff(root: string, excluded: readonly string[]): P
     }
   }
   return { files, isClean: !files.length, patch: parts.length ? parts.join('\n') + '\n' : '' };
+}
+
+// Incoming files are always staged in a new private directory. Never create
+// parents through a pre-existing symlink, or append to an unrelated file.
+function destination(root: string, path: string, excluded: readonly string[]) {
+  if (!visible(path, excluded) || !stat(root)?.isDirectory() || relative(real(root), root)) {
+    throw invalid('无效的同步路径');
+  }
+  let dir = root;
+  for (const part of path.split('/').slice(0, -1)) {
+    dir = join(dir, part);
+    if (!stat(dir)) mkdirSync(dir, { mode: 0o700 });
+    if (!stat(dir)?.isDirectory() || relative(real(dir), dir)) throw invalid('同步目录包含链接');
+  }
+  return join(root, path);
+}
+
+export async function writeArtifactChunk(root: string, path: string, excluded: readonly string[], offset: number, bytes: Buffer) {
+  const target = destination(root, path, excluded);
+  const existing = offset ? locate(root, path, excluded) : undefined;
+  if (offset && existing?.info.size !== offset) throw invalid('同步偏移不匹配');
+  const handle = await open(target, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0)
+    | (offset ? constants.O_APPEND : constants.O_CREAT | constants.O_EXCL), 0o600);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.size !== offset ||
+      (existing && (existing.info.dev !== info.dev || existing.info.ino !== info.ino))) throw invalid('同步文件已改变');
+    await handle.writeFile(bytes);
+  } finally { await handle.close(); }
+}
+
+export async function syncArtifacts(root: string, excluded: readonly string[], files: TaskArtifactFile[],
+  download: (path: string, offset: number) => ReturnType<typeof downloadArtifactChunk>) {
+  const staging = await mkdtemp(join(dirname(root), '.sync-'));
+  try {
+    for (const file of files) {
+      let offset = 0;
+      do {
+        const chunk = await download(file.path, offset);
+        const data = Buffer.from(chunk.base64, 'base64');
+        if (chunk.sizeBytes !== file.sizeBytes || offset + data.length > file.sizeBytes || (!data.length && file.sizeBytes)) {
+          throw invalid('远端同步文件已改变');
+        }
+        await writeArtifactChunk(staging, file.path, excluded, offset, data);
+        offset += data.length;
+      } while (offset < file.sizeBytes);
+    }
+    const key = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+    const incoming = new Set(files.map(f => key(f.path)));
+    const previous = await paths(root, excluded);
+    for (const file of files) {
+      const target = destination(root, file.path, excluded);
+      if (stat(target) && !locate(root, file.path, excluded)) throw invalid('同步目标无效');
+      await rename(join(staging, file.path), target);
+    }
+    for (const path of previous) {
+      if (!incoming.has(key(path)) && locate(root, path, excluded)) unlinkSync(join(root, path));
+    }
+  } finally { await rm(staging, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
 async function copyArtifacts(root: string, target: string, excluded: readonly string[]) {

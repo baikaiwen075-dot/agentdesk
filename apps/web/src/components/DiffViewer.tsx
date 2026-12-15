@@ -18,7 +18,7 @@ export function Patch({ patch, snippet = false, wrap = false }: { patch: string;
 
 export function useTaskDiff(task?: Task) {
   const { api, revision } = useDesk();
-  const id = task?.worktreePath && task.canOpenTerminal !== false ? task.id : '';
+  const id = task?.worktreePath && (task.nodeId === 'oci-phoenix' || task.canOpenTerminal !== false) ? task.id : '';
   const polling = task && active(task);
   const key = id && JSON.stringify([id, task?.worktreePath, polling ? 'active' : task?.updatedAt]);
   return useResource(key, () => api.diff(id), revision, polling ? 4000 : 0);
@@ -34,7 +34,7 @@ export function DiffViewer({ task, resource, mobile = false }: {
   const index = data?.files.findIndex(f => f.path === file) ?? -1;
   const patch = data?.patch ?? '';
   const selected = useMemo(() => index < 0 ? patch : patch.split(/(?=^diff --git )/m)[index] ?? patch, [patch, index]);
-  if (!task.worktreePath || task.canOpenTerminal === false) return <Empty icon={GitCompareArrows} title="暂无 Worktree"/>;
+  if (!task.worktreePath || (task.nodeId !== 'oci-phoenix' && task.canOpenTerminal === false)) return <Empty icon={GitCompareArrows} title="暂无 Worktree"/>;
   return <div className="diff-view">
     <div className="diff-toolbar row px-4 py-2 border-b">
       <Files/>{data ? data.files.length + ' 个文件' : 'Worktree Diff'}

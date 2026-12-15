@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  Activity, Boxes, CalendarClock, ChevronDown, FolderGit2, Gauge, GitPullRequest, LayoutDashboard,
+  Activity, Boxes, BrainCircuit, CalendarClock, ChevronDown, FolderGit2, Gauge, GitPullRequest, LayoutDashboard,
   Monitor, Moon, Plus, RefreshCw, Search, Settings2, Smartphone, Sun, Workflow,
 } from 'lucide-react';
 import { pendingReviews } from '@agentdesk/shared';
@@ -39,8 +39,10 @@ export const views = [
   { group: '核心生产', label: '审阅与合并', Icon: GitPullRequest, title: 'Review & Merge' },
   { group: '自动化调度', label: '定时与汇报', Icon: CalendarClock, title: 'Schedules & Briefings' },
   { group: '模型与资产', label: '资产中心', Icon: Boxes, title: 'Asset Hub' },
+  { group: '模型与资产', label: '长期记忆库', Icon: BrainCircuit, title: 'Memory Vault' },
   { group: '运维管理', label: '用量与节点', Icon: Activity, title: 'Telemetry & Nodes' },
 ];
+export const memoryView = views.findIndex(view => view.title === 'Memory Vault');
 
 export function Brand() {
   return <div className="brand row"><img width="32" height="32" src="/icon.svg" alt=""/><span>AgentDesk</span></div>;
@@ -94,7 +96,7 @@ export function Header({ register, search, dispatchTask, view, theme, toggleThem
       <Activity/>{state.tasks.filter(active).length} 运行中 · {pending} 待决策
     </span>
     <button className="search-trigger" aria-keyshortcuts="Control+k Meta+k" aria-label="搜索功能或任务" onClick={search}>
-      <Search/><span>搜索功能或任务…</span><kbd>Ctrl+K</kbd>
+      <Search/><span className="truncate">搜索任务或记忆…</span><kbd>Ctrl+K</kbd>
     </button>
     <div className="tools row">
       <button className="icon" aria-label="刷新" title="刷新" onClick={refresh}><RefreshCw/></button>

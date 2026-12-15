@@ -43,6 +43,7 @@ export function isQuotaFailure(error: unknown): boolean {
 }
 
 interface Turn {
+  adapterFactory?: AdapterFactory;
   task: StoredTask;
   project: Project;
   provider: ProviderManifest;
@@ -91,6 +92,7 @@ export class AgentSessions {
     private readonly store: AgentDeskStore, private readonly options: SessionOptions,
     private readonly onPlanChange?: (planId: string) => void,
     private readonly canPromptTask?: (task: StoredTask) => boolean,
+    private readonly localNodeId: StoredTask['nodeId'] = 'local-win',
     private readonly preserveTaskStatus?: (taskId: string) => boolean,
   ) {
     this.gate = new PermissionGate({
@@ -122,7 +124,7 @@ export class AgentSessions {
       ...task,
       reviewSeverity: task.reviewSummary ? assessReviewVerdict(task.reviewSummary).severity : undefined,
       canPrompt: this.canPromptTask?.(task) ?? this.canPrompt(task.id),
-      canOpenTerminal: !!task.worktreePath && existsSync(task.worktreePath),
+      canOpenTerminal: task.nodeId === this.localNodeId && !!task.worktreePath && existsSync(task.worktreePath),
     };
   }
 
@@ -156,7 +158,7 @@ export class AgentSessions {
       this.store.recordUsage({
         projectId: turn.project.id, taskId: event.taskId, sessionId: event.sessionId, providerId: turn.provider.id,
         usage: event.usage, billingMode, estimatedCostUsd, recordedAt: event.timestamp,
-        source: adapter instanceof HeadlessJsonAdapter ? 'headless' : 'acp',
+        source: adapter instanceof HeadlessJsonAdapter || (turn.adapterFactory && turn.provider.tier === 'L2' && turn.provider.headless) ? 'headless' : 'acp',
       });
       return stored;
     });
@@ -181,6 +183,8 @@ export class AgentSessions {
   private async permission(turn: Turn, request: PermissionRequest, signal: AbortSignal, budget = false) {
     const { task, worktree, profile } = turn;
     const policy = { ...profile.permissionPolicy };
+    // The worker promotes unsafe filesystem targets to high risk after inspecting real links.
+    if (task.nodeId !== this.localNodeId) policy.high = 'deny';
     if (turn.readOnly) {
       // Planners and reviewers only need low-risk reads inside their isolated scratch directory.
       policy.medium = policy.high = 'deny';
@@ -288,7 +292,7 @@ export class AgentSessions {
     };
     let adapter: AgentAdapter;
     try {
-      adapter = this.options.adapterFactory?.(provider, options)
+      adapter = (turn.adapterFactory ?? this.options.adapterFactory)?.(provider, options)
         ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
       id = await adapter.startSession({
         taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],

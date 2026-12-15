@@ -1,8 +1,14 @@
-# AgentDesk V0.1
+# AgentDesk V0.5
 
-AgentDesk 是一个 Windows 优先的多 CLI 编程控制台。V0.1 覆盖 M0–M5，支持本地任务编排、独立 Git 工作树、权限审批、成本追踪和手机远程操作。只用桌面端时无需云服务器。
+AgentDesk 是一个 Windows 优先的多 CLI 编程控制台，支持本地任务编排、独立 Git 工作树、权限审批、成本追踪和手机远程操作。只用桌面端时无需云服务器。
 
-AgentDesk runs coding tasks locally. A single optional outbound WebSocket connects the daemon to a trusted Ubuntu relay. The same web build serves desktop and mobile users. [Architecture](docs/ARCHITECTURE.md) · [Oracle Cloud deployment in Chinese and English](deploy/ubuntu24/README.md)
+AgentDesk runs coding tasks locally or on an optional Oracle Cloud worker. The same web build serves desktop and mobile users. [Architecture](docs/ARCHITECTURE.md) · [Oracle Cloud deployment in Chinese and English](deploy/ubuntu24/README.md)
+
+## V0.5 双节点与长期记忆
+
+- **双节点协同**　Windows 的 `local-win` 负责派单、审批和数据存储。按[云端部署指南](deploy/ubuntu24/README.md)在 Oracle Cloud Ubuntu 24.04 配置 Relay 和 CLI 后，在 `/opt/agentdesk` 执行 `bash deploy/ubuntu24/install-worker.sh`。安装会重启服务，请避开运行中的任务。`oci-phoenix` 通过 Multi-Node Relay Hub 上线后，可在「用量与节点」探测模型。Git 项目需先配置独立的云端仓库路径。桌面和手机派单均可覆盖项目默认节点。
+- **星穹长期记忆库**　SQLite FTS5 混合索引中日韩文字、英文和代码标识符，自动沉淀任务、审阅、产出物摘要与简报。用 `Ctrl+K` 搜索记忆，或在「长期记忆库」手动录入、置顶、归档和回填历史。「召回演练」可预览实际的 `<agentdesk_memory>` 提示块，不计入召回次数。
+- **记忆范围**　派单只会召回当前项目和全局共享内容。选用云端执行时，召回片段会随提示发往该节点。项目管理可关闭自动沉淀和召回，单次派单、赛马、计划和定时任务也可单独关闭注入。全局共享内容对所有项目可见，请勿写入私有信息。
 
 ## Windows 快速开始
 
@@ -54,7 +60,7 @@ Mobile PWA ── HTTPS / WSS ────────────────�
 | `packages/relay-protocol` | Token hashing, strict frames and correlated HTTP-over-WS requests. |
 | `apps/daemon` · `apps/relay` | Local HTTP/WS control, optional outbound bridge, authenticated remote proxy and static hosting. |
 | `apps/desktop` | Electron 45 Windows desktop shell hosting the daemon in-process with system tray, silent launch at login, and native notifications. |
-| `apps/web` | Desktop Mission Control, Plan Studio, Review & Merge, Asset Hub, Telemetry & Nodes. Mobile approvals, monitoring and dispatch. |
+| `apps/web` | Star-Dome Cockpit, Mission Control, Plan Studio, Review & Merge, Schedules & Briefings, Asset Hub, Memory Vault, Telemetry & Nodes. Mobile approvals, monitoring and dispatch. |
 | `deploy/ubuntu24` | Cloudflare Tunnel, optional Caddy, systemd, installer and OCI networking guide. |
 
 ## Providers

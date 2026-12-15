@@ -7,6 +7,9 @@ export const RELAY_CLOSE_CODES = {
 } as const;
 export const MAX_RELAY_FRAME_BYTES = 8 * 1024 * 1024;
 
+// Budget the entire UTF-8 envelope for compatibility with 4 MiB peers.
+export const RELAY_FRAME_BUDGET = Math.min(MAX_RELAY_FRAME_BYTES, 4 * 1024 * 1024) - 1024;
+
 export function generateAccessToken(bytes = 32): string {
   if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new RangeError('Invalid token size');
   return randomBytes(bytes).toString('base64url');
@@ -52,8 +55,8 @@ export const HttpProxyRequestSchema = z.object({
   body: JsonValueSchema.optional(),
   idempotencyKey: IdempotencyKeySchema.optional(),
   respondAsync: z.boolean().optional(),
-}).strict().refine(({ method, path }) => method !== 'PATCH' || /^\/api\/v1\/(?:projects|schedules)\/[^/]+$/.test(path),
-  'PATCH is only supported for project and schedule settings');
+}).strict().refine(({ method, path }) => method !== 'PATCH' || /^\/api\/v1\/(?:projects|schedules|tasks|memories)\/[^/]+$/.test(path),
+  'PATCH requires an individual project, schedule, task or memory');
 export type HttpProxyRequest = z.infer<typeof HttpProxyRequestSchema>;
 
 export const HttpProxyResponseSchema = z.object({

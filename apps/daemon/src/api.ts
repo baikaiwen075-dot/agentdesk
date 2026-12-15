@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fas
 import { z } from 'zod';
 import {
   BriefingWebhookConfigSchema, CreateScheduleSchema, GenerateBriefingSchema, SchedulePatchSchema,
+  CreateMemorySchema, MemoryQuerySchema, RecallMemorySchema, UpdateMemorySchema,
   AgentDeskError, parseMcpImport, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
@@ -42,13 +43,20 @@ const projectFilter = z.object({ projectId: text.optional() });
 const registerProject = NewProjectSchema.extend({ initGit: z.boolean().optional() });
 const projectPatch = ProjectSchema.pick({
   name: true, workspaceMode: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true,
-  autoReviewLoop: true, fallbackProviderIds: true,
+  autoReviewLoop: true, fallbackProviderIds: true, memoryEnabled: true,
 }).partial().extend({
+  defaultNodeId: ProjectSchema.shape.defaultNodeId.nullable(),
+  cloudRepoPath: ProjectSchema.shape.cloudRepoPath.nullable(),
   department: ProjectSchema.shape.department.nullable(),
   autoReviewProviderId: ProjectSchema.shape.autoReviewProviderId.nullable(),
   autoReviewMaxRounds: ProjectSchema.shape.autoReviewMaxRounds.nullable(),
 });
 const taskFilter = z.object({ taskId: text.optional() });
+const queryFlag = z.enum(['true', 'false', '1', '0']).transform(flag => flag === 'true' || flag === '1').optional();
+const memoryFilter = MemoryQuerySchema.extend({
+  globalOnly: queryFlag, pinned: queryFlag, includeArchived: queryFlag,
+  limit: z.string().regex(/^\d+$/).transform(Number).pipe(MemoryQuerySchema.shape.limit).optional(),
+});
 const usageFilter = projectFilter.merge(taskFilter).extend({ providerId: text.optional() }).strict();
 const decisionBody = PermissionDecisionSchema.extend({
   requestId: text.optional(), decidedBy: text.default('operator'), decidedAt: PermissionDecisionSchema.shape.decidedAt.optional(),
@@ -103,7 +111,10 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   });
   app.get('/providers', async () => providers);
   app.post('/providers/probe', async (req) => {
-    const { providerId } = z.object({ providerId: text.optional() }).strict().default({}).parse(req.body);
+    const { providerId, nodeId: target } = z.object({
+      providerId: text.optional(), nodeId: ProjectSchema.shape.defaultNodeId,
+    }).strict().default({}).parse(req.body);
+    if (target && target !== nodeId) return orchestrator.probeNodeProviders(target, providerId);
     const selected = providerId ? providers.filter((p) => p.id === providerId) : providers;
     if (!selected.length && providerId) throw new AgentDeskError('NOT_FOUND', 'Provider not found');
     return probeAllProviders(selected);
@@ -111,8 +122,8 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
 
   app.get('/projects', async () => store.listProjects());
   app.post('/projects/inspect-repo', async req => {
-    const { repoPath } = z.object({ repoPath: text }).strict().parse(req.body);
-    return orchestrator.inspectRepository(repoPath);
+    const { repoPath, nodeId: target } = z.object({ repoPath: text, nodeId: ProjectSchema.shape.defaultNodeId }).strict().parse(req.body);
+    return orchestrator.inspectRepository(repoPath, target);
   });
   action('/projects', 201, req => {
     const { initGit, ...project } = registerProject.parse(req.body);
@@ -124,6 +135,21 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     orchestrator.deleteProject(pathId(req));
     return reply.code(204).send();
   });
+
+  app.get('/memories', async req => orchestrator.listMemories(memoryFilter.parse(req.query)));
+  action('/memories', 201, req => orchestrator.createMemory(CreateMemorySchema.parse(req.body)));
+  app.get('/memories/:id', async req => store.requireMemory(pathId(req)));
+  app.patch('/memories/:id', async req => orchestrator.updateMemory(pathId(req), UpdateMemorySchema.parse(req.body)));
+  app.delete('/memories/:id', async (req, reply) => {
+    empty.parse(req.body);
+    orchestrator.deleteMemory(pathId(req));
+    return reply.code(204).send();
+  });
+  action('/memories/recall', 200, req => {
+    const body = RecallMemorySchema.parse(req.body);
+    return orchestrator.recallMemories({ ...body, recordRecall: body.recordRecall ?? false });
+  });
+  action('/memories/backfill', 200, req => orchestrator.backfillMemories(projectFilter.strict().parse(req.body ?? {})));
 
   app.get('/schedules', async req => store.listSchedules(projectFilter.strict().parse(req.query).projectId));
   action('/schedules', 201, req => orchestrator.createSchedule(CreateScheduleSchema.parse(req.body)), { dispatch: true });
@@ -233,7 +259,10 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     }, { dispatch: true, background: 'task' });
   }
   action('/tasks/:id/review/translate', 200, async req => {
-    const { providerId } = z.object({ providerId: text.optional() }).strict().default({}).parse(req.body);
+    const { providerId, nodeId: target } = z.object({
+      providerId: text.optional(), nodeId: ProjectSchema.shape.defaultNodeId,
+    }).strict().default({}).parse(req.body);
+    if (target && target !== nodeId) return orchestrator.probeNodeProviders(target, providerId);
     return taskView(await orchestrator.translateTaskReview(pathId(req), providerId));
   }, { dispatch: true, background: 'task' });
   action('/tasks/:id/merge', 200, async req => {
@@ -242,7 +271,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   }, { background: 'task' });
   app.get('/tasks/:id/terminal', async (req) => {
     const task = store.requireTask(pathId(req));
-    if (!task.worktreePath || !existsSync(task.worktreePath)) throw new AgentDeskError('INVALID_STATE', 'No active worktree');
+    if (task.nodeId !== nodeId || !task.worktreePath || !existsSync(task.worktreePath)) throw new AgentDeskError('INVALID_STATE', 'No active worktree');
     return buildTerminalLaunchSpec(task.worktreePath);
   });
 

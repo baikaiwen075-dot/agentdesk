@@ -11,7 +11,7 @@ export const CreatePlanSchema = PlanSpecSchema.innerType().extend({
   id: text.optional(), plannerProviderId: provider.optional(),
 });
 export const GeneratePlanSchema = z.object({
-  projectId: text, objective: text, plannerProviderId: provider,
+  projectId: text, objective: text, plannerProviderId: provider, useMemory: z.boolean().optional(),
 }).strict();
 const automation = {
   autoReviewProviderId: provider.nullable().optional(),
@@ -23,11 +23,11 @@ export const FollowUpSchema = z.object({
   prompt: text, providerId: provider.optional(), ...automation,
 }).strict();
 const execution = {
-  ...automation,
+  ...automation, useMemory: z.boolean().optional(),
   verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().finite().nonnegative().optional(),
 };
 export const DispatchPlanSchema = z.object({
-  ...execution, defaultProviderId: provider.optional(), roleProfileId: text.optional(),
+  ...execution, nodeId: SubTaskSpecSchema.shape.nodeId, defaultProviderId: provider.optional(), roleProfileId: text.optional(),
 }).strict();
 export const DispatchTaskSchema = SubTaskSpecSchema.omit({ id: true, dependsOn: true }).extend({
   ...execution, department: ProjectSchema.shape.department, projectId: text, providerId: provider, writeScope: SubTaskSpecSchema.shape.writeScope.default([]),
@@ -68,9 +68,12 @@ export function parsePlannerResponse(response: string, input: z.infer<typeof Gen
   try { data = JSON.parse(json.slice(json.indexOf('{'), json.lastIndexOf('}') + 1)); }
   catch { throw new AgentDeskError('INVALID_INPUT', 'Planner did not return valid JSON'); }
   // Never let model output select the owning project, objective or persisted identity.
-  return PlanSpecSchema.parse({
+  const plan = PlanSpecSchema.parse({
     ...z.record(z.unknown()).parse(data), id: randomUUID(), projectId: input.projectId, objective: input.objective,
   });
+  // Generated text cannot opt a task into sending data to a different host.
+  for (const subtask of plan.subtasks) delete subtask.nodeId;
+  return plan;
 }
 
 export function contractBrief(spec: PlanSpec | undefined, scope: string[], artifacts = false) {

@@ -65,6 +65,8 @@ describe('relay frames and HTTP tunnel', () => {
       { method: 'POST', path: path + '/r/adopt', idempotencyKey: 'adopt', respondAsync: true,
         body: { winnerTaskId: 'winner', strategy: 'squash', cleanupLosers: false } },
       { method: 'PATCH', path: '/api/v1/schedules/s', body: { enabled: false } },
+      { method: 'PATCH', path: '/api/v1/tasks/t', body: { department: 'learning' } },
+      { method: 'PATCH', path: '/api/v1/memories/m', body: { pinned: true } },
       { method: 'PATCH', path: '/api/v1/projects/p',
         body: { autoReviewLoop: false, autoReviewMaxRounds: null, fallbackProviderIds: [] } },
     ];
@@ -76,7 +78,8 @@ describe('relay frames and HTTP tunnel', () => {
     const request = { method: 'PUT', path: '/api/v1/tasks/task%2Fa', query: 'limit=1&name=%E9%A1%B9',
       body: { value: [1, false, null, '项目'] } };
     expect(HttpProxyRequestSchema.parse(request)).toEqual(request);
-    for (const extra of [{ method: 'PATCH' }, { headers: {} }, { query: 'a\r\n' }, { body: [undefined] }]) {
+    expect(HttpProxyRequestSchema.parse({ ...request, method: 'PATCH' }).method).toBe('PATCH');
+    for (const extra of [{ method: 'PATCH', path: '/api/v1/tasks/t/events' }, { headers: {} }, { query: 'a\r\n' }, { body: [undefined] }]) {
       expect(HttpProxyRequestSchema.safeParse({ ...request, ...extra }).success).toBe(false);
     }
     expect(HttpProxyResponseSchema.parse({ status: 204 })).toEqual({ status: 204 });

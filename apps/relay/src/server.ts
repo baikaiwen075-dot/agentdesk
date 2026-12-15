@@ -18,6 +18,8 @@ export interface RelayOptions {
   port?: number;
   daemonToken?: string;
   daemonTokenHash?: string;
+  workerToken?: string;
+  workerTokenHash?: string;
   clientTokens?: readonly string[];
   clientTokenHashes?: readonly string[];
   pairingCode?: string;
@@ -36,16 +38,19 @@ function credentials(options: RelayOptions) {
   const hash = (token: string) => hashToken(z.string().regex(/^\S+$/).parse(token));
   const daemonHash = options.daemonTokenHash ?? (options.daemonToken === undefined ? process.env.RELAY_DAEMON_TOKEN_HASH : undefined);
   const daemon = daemonHash !== undefined ? digest.parse(daemonHash) : hash(options.daemonToken ?? process.env.RELAY_DAEMON_TOKEN ?? '');
+  const workerHash = options.workerTokenHash ?? (options.workerToken === undefined ? process.env.RELAY_WORKER_TOKEN_HASH : undefined);
+  const token = options.workerToken ?? process.env.RELAY_WORKER_TOKEN;
+  const worker = workerHash !== undefined ? digest.parse(workerHash) : token === undefined ? undefined : hash(token);
   const explicit = options.clientTokens !== undefined || options.clientTokenHashes !== undefined;
   const tokens = explicit ? options.clientTokens ?? [] : list(process.env.RELAY_CLIENT_TOKENS);
   const hashes = explicit ? options.clientTokenHashes ?? [] : list(process.env.RELAY_CLIENT_TOKEN_HASHES);
   const clients = new Set([...tokens.map(hash), ...hashes.map(h => digest.parse(h))]);
   const code = options.pairingCode ?? process.env.RELAY_PAIRING_CODE;
   const pairing = code ? hash(code) : undefined;
-  if (clients.has(daemon) || pairing === daemon || (pairing && clients.has(pairing))) {
+  if ((worker && (clients.has(worker) || pairing === worker)) || clients.has(daemon) || pairing === daemon || (pairing && clients.has(pairing))) {
     throw new Error('Use distinct credentials for daemon, clients and pairing');
   }
-  return { daemon, clients, pairing };
+  return { daemon, worker, clients, pairing };
 }
 
 export async function createRelayServer(options: RelayOptions = {}) {
@@ -110,7 +115,7 @@ export async function createRelayServer(options: RelayOptions = {}) {
 
   app.get('/ws/daemon', { websocket: true }, socket => {
     authenticate(socket, (token, nodeId) => {
-      if (!nodeId || !verifyTokenHash(token, auth.daemon)) return false;
+      if (!nodeId || !verifyTokenHash(token, nodeId === 'oci-phoenix' ? auth.worker ?? auth.daemon : auth.daemon)) return false;
       tunnel.attachDaemon(socket, nodeId);
       return true;
     });

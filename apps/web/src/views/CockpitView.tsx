@@ -6,7 +6,7 @@ import {
 import {
   DEPARTMENTS, DEPARTMENT_LABELS, type DepartmentId, parseReviewVerdictTag, pendingReviews, type StoredSchedule, type ProbeResult,
 } from '@agentdesk/shared';
-import { TaskBadges } from '../components/TaskBadges';
+import { NodeBadge, TaskBadges } from '../components/TaskBadges';
 import { GuideCallout, HeroKpis, Loading, Meter, money, Notice, number, PageHeader } from '../components/ui';
 import type { Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
@@ -147,7 +147,8 @@ export function CockpitView({ open, register }: CockpitProps) {
             const task = state.tasks.find(t => t.id === request.taskId);
             return <div className="decision row" key={request.id}>
               <ShieldCheck className="amber"/><div className="grow"><h3 className="truncate">{task?.title ?? request.action}</h3>
-                <small className="block truncate">{request.description}</small></div>
+                <small className="block truncate">{request.description}</small>
+                {task && <NodeBadge id={task.nodeId}/>}</div>
               <button onClick={() => open('approval', task, request.id)}>去审批<ArrowUpRight/></button>
             </div>;
           })}

@@ -246,7 +246,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
         }}><CircleStop/>取消</button>) : <button className="danger ml-auto"
           title={hasPeers && task.mergedTargetCommit ? '请先删除落选方案' : undefined}
           disabled={busy || !!(hasPeers && task.mergedTargetCommit)} onClick={() => {
-          const cleanup = !!task.canOpenTerminal && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit));
+          const cleanup = (task.nodeId === 'oci-phoenix' && !!task.worktreePath || !!task.canOpenTerminal) && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit));
           const warning = folder && cleanup ? '确认删除任务及未归档的临时产出物？项目资料和已有归档会保留。' : task.status === 'reviewing' && cleanup
             ? '该任务包含尚未合并的代码改动，确定删除任务并丢弃其 Worktree 与任务分支？'
             : cleanup

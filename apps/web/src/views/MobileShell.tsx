@@ -73,7 +73,7 @@ export function MobileShell({ settings, register, createWorkspace = register, th
           </Empty> : tab === '任务' ? <TaskQueue open={({ id, raceId }, report) => inspect({ id, projectId: project.id, raceId, report })}/> :
             <section className="panel scroll p-4">
               <h2 className="mb-4"><Plus/>快速派单</h2>
-              <QuickTaskForm done={({ id, raceId }) => { select('任务'); inspect({ id, projectId: project.id, raceId }); }}/>
+              <QuickTaskForm mobile done={({ id, raceId }) => { select('任务'); inspect({ id, projectId: project.id, raceId }); }}/>
             </section>}
         </>}
       </>}

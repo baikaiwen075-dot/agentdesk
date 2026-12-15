@@ -23,7 +23,8 @@ export function ReviewFixModal({ task, project, close, done }: {
   const [mergeFirst, setMergeFirst] = useState(!racing && !folder);
   const [merged, setMerged] = useState(false);
   const [scope, setScope] = useState<string>();
-  const cleaned = task.status === 'completed' && task.canOpenTerminal === false;
+  const cleaned = task.status === 'completed' && task.canOpenTerminal === false
+    && (task.nodeId !== 'oci-phoenix' || !task.worktreePath);
   const fallback = useResource(mode === 'new_task' && !task.writeScope.length && !cleaned ? task.id : '', () => reviewFixScope(api, task));
   const current = tasks.find(t => t.id === task.id);
   const completed = merged || !!current?.mergedTargetCommit || task.status === 'completed';

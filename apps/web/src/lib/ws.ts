@@ -72,7 +72,7 @@ export function connectSocket(options: {
         options.onPush(push);
         // The relay can remain connected while the daemon restarts. Refresh the
         // snapshot on recovery to pick up approvals missed during the outage.
-        if (push.type === 'node_heartbeat' && options.token) {
+        if (push.type === 'node_heartbeat' && push.node.id === 'local-win' && options.token) {
           const offline = push.node.status === 'offline';
           if (daemonOffline !== offline) options.onStatus(offline ? 'offline' : 'online');
           daemonOffline = offline;

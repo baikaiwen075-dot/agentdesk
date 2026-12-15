@@ -104,7 +104,7 @@ export function ReviewMergeView({ done }: { done?: () => void }) {
         {canPreview && <Tabs tabs={['产出物预览', '实时 Diff'] as const} current={tab}
           onChange={tab => setChoice({ id: selected.id, tab })}/>}
         {canPreview && tab === '产出物预览' ? <ArtifactPreview key={selected.id} task={selected} resource={artifacts}/> :
-          selected.canOpenTerminal === false && selected.mergedTargetCommit
+          selected.canOpenTerminal === false && selected.mergedTargetCommit && (selected.nodeId !== 'oci-phoenix' || !selected.worktreePath)
           ? <Empty icon={GitMerge} title="已合并并清理 Worktree">{selected.mergedTargetCommit}</Empty>
           : <DiffViewer key={selected.id} task={selected} resource={diff}/>}
       </section>

@@ -3,6 +3,7 @@ import { Check, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { PROTOCOL_VERSION, type PermissionRequest } from '@agentdesk/shared';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { Patch } from './DiffViewer';
+import { NodeBadge } from './TaskBadges';
 import { clock, Empty, Loading, Notice } from './ui';
 
 export function ApprovalCard({ request, mobile = false }: { request: PermissionRequest; mobile?: boolean }) {
@@ -32,7 +33,9 @@ export function ApprovalCard({ request, mobile = false }: { request: PermissionR
       <span className={'pill ' + request.risk}>{({ low: '低', medium: '中', high: '高' })[request.risk]}风险</span>
       <code>{request.action}</code><time className="ml-auto">{clock(request.timestamp)}</time>
     </div>
-    <div><h3>{task?.title ?? request.taskId}</h3><small>{project?.name} · {task?.providerId} · {task?.nodeId}</small></div>
+    <div><h3>{task?.title ?? request.taskId}</h3>
+      {task && <small className="row">{project?.name} · {task.providerId} <NodeBadge id={task.nodeId}/></small>}
+    </div>
     <p>{request.description}</p>
     {(request.command || request.targetPath || request.additionalPaths?.length) ?
       <pre className="code-box amber">{[request.command, request.targetPath, ...(request.additionalPaths ?? [])].filter(Boolean).join('\n')}</pre> : null}

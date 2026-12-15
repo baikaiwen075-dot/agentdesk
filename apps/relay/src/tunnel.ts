@@ -40,8 +40,10 @@ export function authenticate(socket: WebSocket, accept: (token: string, nodeId?:
 }
 
 export class RelayTunnel {
-  private daemon?: WebSocket;
-  private node?: NodeDescriptor;
+  private readonly sockets = new Map<NodeDescriptor['id'], WebSocket>();
+  private readonly nodes = new Map<NodeDescriptor['id'], NodeDescriptor>();
+  private get daemon() { return this.sockets.get('local-win'); }
+  private get worker() { return this.sockets.get('oci-phoenix'); }
   private readonly clients = new Set<WebSocket>();
   private readonly pending = new Map<string, (result: HttpProxyResponse) => void>();
 
@@ -50,7 +52,8 @@ export class RelayTunnel {
   health() {
     return {
       ok: true, version, daemonConnected: !!this.daemon && this.daemon.readyState === this.daemon.OPEN,
-      nodes: this.node ? [this.node] : [],
+      workerConnected: !!this.worker && this.worker.readyState === this.worker.OPEN,
+      nodes: [...this.nodes.values()].sort((a, b) => a.id.localeCompare(b.id)),
     };
   }
 
@@ -59,35 +62,61 @@ export class RelayTunnel {
   }
 
   private heartbeat(node: NodeDescriptor) {
-    this.node = node;
+    this.nodes.set(node.id, node);
     this.broadcast(JSON.stringify({ type: 'node_heartbeat', version, node }));
+    const peer = node.id === 'oci-phoenix' ? this.daemon : this.worker;
+    if (peer) send(peer, encodeRelayMessage({ type: 'heartbeat', version, node }));
   }
 
-  disconnect() {
-    this.daemon = undefined;
-    for (const finish of this.pending.values()) finish(unavailable);
-    if (this.node) this.heartbeat({ ...this.node, status: 'offline' });
+  disconnect(id?: NodeDescriptor['id']) {
+    if (!id) {
+      for (const key of this.sockets.keys()) this.disconnect(key);
+      return;
+    }
+    this.sockets.delete(id);
+    if (id === 'local-win') for (const finish of this.pending.values()) finish(unavailable);
+    const node = this.nodes.get(id);
+    if (node) this.heartbeat({ ...node, status: 'offline' });
   }
 
   attachDaemon(socket: WebSocket, nodeId: NodeDescriptor['id']) {
-    if (this.daemon) {
-      this.daemon.close(codes.DAEMON_REPLACED, 'Daemon replaced');
-      this.disconnect();
+    const previous = this.sockets.get(nodeId);
+    if (previous) {
+      previous.close(codes.DAEMON_REPLACED, 'Daemon replaced');
+      this.disconnect(nodeId);
     }
-    this.daemon = socket;
-    if (this.node?.id !== nodeId) this.node = undefined;
+    this.sockets.set(nodeId, socket);
+    const worker = this.nodes.get('oci-phoenix');
+    if (nodeId === 'local-win' && worker) send(socket, encodeRelayMessage({ type: 'heartbeat', version, node: worker }));
     socket.once('close', () => {
-      if (this.daemon === socket) this.disconnect();
+      if (this.sockets.get(nodeId) === socket) this.disconnect(nodeId);
     });
     socket.on('message', (data, binary) => {
-      if (this.daemon !== socket || socket.readyState !== socket.OPEN) return;
+      if (this.sockets.get(nodeId) !== socket || socket.readyState !== socket.OPEN) return;
       try {
         if (binary) throw new Error('Expected text');
         const frame = decodeRelayMessage(data.toString('utf8'));
+        if (frame.type === 'heartbeat') {
+          if (frame.node.id !== nodeId) throw new Error('Node mismatch');
+          return this.heartbeat(frame.node);
+        }
+        if (nodeId === 'oci-phoenix') {
+          if (frame.type !== 'worker_rpc_response' &&
+            !((frame.type === 'worker_event' || frame.type === 'worker_permission_request') && frame.nodeId === nodeId)) {
+            throw new Error('Unexpected worker frame');
+          }
+          if (this.daemon) send(this.daemon, JSON.stringify(frame));
+          return;
+        }
         switch (frame.type) {
-          case 'heartbeat':
-            if (frame.node.id !== nodeId) throw new Error('Node mismatch');
-            return this.heartbeat(frame.node);
+          case 'worker_rpc_request': case 'worker_permission_decision':
+            if (frame.targetNodeId !== 'oci-phoenix') throw new Error('Invalid worker');
+            if (this.worker && send(this.worker, JSON.stringify(frame))) return;
+            if (frame.type === 'worker_rpc_request') send(socket, encodeRelayMessage({
+              type: 'worker_rpc_response', version, requestId: frame.requestId,
+              response: { error: { code: -32001, message: 'Target worker node is offline' } },
+            }));
+            return;
           case 'rpc_response': {
             const finish = this.pending.get(frame.requestId);
             if (!finish) return; // Late or duplicate response.
@@ -102,7 +131,7 @@ export class RelayTunnel {
         }
       } catch {
         socket.close(codes.INVALID_FRAME, 'Invalid daemon frame');
-        this.disconnect();
+        this.disconnect(nodeId);
       }
     });
   }
@@ -110,7 +139,7 @@ export class RelayTunnel {
   attachClient(socket: WebSocket) {
     this.clients.add(socket);
     socket.once('close', () => this.clients.delete(socket));
-    if (this.node) send(socket, JSON.stringify({ type: 'node_heartbeat', version, node: this.node }));
+    for (const node of this.health().nodes) send(socket, JSON.stringify({ type: 'node_heartbeat', version, node }));
     socket.on('message', (data, binary) => {
       if (socket.readyState !== socket.OPEN) return;
       try {

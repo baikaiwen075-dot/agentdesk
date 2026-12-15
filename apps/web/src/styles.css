@@ -237,6 +237,7 @@ button.danger:hover:enabled { border-color: var(--red); }
 .live-summary { color: var(--secondary); font-size: 12px; padding: 0 11px; font-variant-numeric: tabular-nums; }
 .live-summary svg { color: var(--green); }
 .search-trigger { min-height: 0; font-size: 12px; color: var(--muted); padding: 0 7px 0 10px; }
+.search-trigger kbd { flex: none; }
 kbd { border: 1px solid var(--border); background: var(--panel); border-radius: 5px; font-size: 11px; padding: 1px 5px; color: var(--muted); }
 .tools { gap: 1px; }
 dialog:has(.commands) { width: min(560px,94vw); }
@@ -673,6 +674,44 @@ dialog .panel-head { position: sticky; top: 0; background: var(--panel); z-index
 .entity-actions { display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--border); margin-top: auto; padding-block: 6px; }
 .entity-actions button { color: var(--accent); flex: none; }
 .entity-actions button:only-child { flex: 1; }
+
+/* Memory Vault and execution nodes */
+.vault-filters {
+  display: grid; grid-template-columns: minmax(0,1fr) 158px 128px 138px auto; align-items: center;
+  padding: 14px; gap: 12px; color: var(--secondary); font-size: 13px;
+}
+.vault-filters > .row { gap: 16px; padding-inline: 4px; }
+.vault-filters input[type=search] { padding-block: 9px; padding-right: 10px; }
+.vault-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 382px),1fr)); }
+.memory-card { gap: 10px; }
+.memory-card[data-pinned=true] { border-color: color-mix(in srgb, var(--yellow) 42%, var(--border)); }
+.memory-card[data-selected=true] { outline: 2px solid var(--accent); outline-offset: 2px; }
+.memory-card .row, .node-card .row, .memory-card .entity-actions { flex-wrap: wrap; gap: 7px; }
+.memory-card .pill, .node-card .pill { max-width: 100%; }
+.memory-card h3 { font-size: 1.1rem; }
+.memory-card p { white-space: pre-wrap; line-height: 1.75; color: var(--secondary); }
+.memory-card > button.ghost { padding: 0; min-height: 22px; align-self: start; color: var(--accent); }
+.memory-card .entity-actions button { gap: 5px; padding: 5px; }
+.memory-card .entity-actions .rose { color: var(--red); }
+.memory-card .entity-actions svg { width: 15px; }
+.vault .tint-indigo .metric strong { font-size: clamp(20px, 15cqw, 28px); line-height: 40px; }
+dialog:has(.recall-form) { width: min(680px, 94vw); }
+.recall-form .tabs { padding: 0; height: 38px; }
+.node-card .row > small:first-child { margin-right: 4px; }
+.node-card .metric-tiles dd { font-variant-numeric: tabular-nums; }
+@container workspace (max-width: 1200px) {
+  .vault-filters { grid-template-columns: minmax(0, 1fr) 158px 128px 138px; }
+  .vault-filters > .row { grid-column: 1/-1; }
+}
+@container workspace (max-width: 930px) {
+  .vault-filters { grid-template-columns: 1.2fr 1fr 1fr auto; }
+  .vault-filters .command-input { grid-column: 1/-1; }
+  .vault-filters > .row { grid-column: auto; }
+}
+@container workspace (max-width: 745px) {
+  .vault-filters { grid-template-columns: 1.2fr 1fr 1fr; }
+  .vault-filters > .row { grid-column: 1/-1; }
+}
 .cockpit, .auto-center { gap: 16px; overflow-wrap: anywhere; }
 .deck-columns { display: grid; grid-template-columns: minmax(0, 1.22fr) minmax(0, 1fr); gap: 16px; }
 .departments, .decisions { display: flex; flex-direction: column; }

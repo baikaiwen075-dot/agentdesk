@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import type { CostSummary } from '@agentdesk/shared';
-import { Activity, BarChart3, CircleDollarSign, Cloud, Coins, Database, Layers3, Monitor, RefreshCw, Server } from 'lucide-react';
-import { useDesk, useResource } from '../lib/desk';
-import { tokens } from '../lib/state';
+import type { CostSummary, NodeDescriptor, ProbeResult } from '@agentdesk/shared';
+import { Activity, BarChart3, CircleDollarSign, Cloud, Coins, Database, Layers3, Monitor, Radar, RefreshCw, Server } from 'lucide-react';
+import { useAction, useDesk, useResource } from '../lib/desk';
+import { active, tokens } from '../lib/state';
 import { Empty, HeroKpis, Loading, Meter, MetricTiles, money, Notice, number, PageHeader } from '../components/ui';
 
 function Chart({ label, data, cost, name }: {
@@ -23,6 +23,48 @@ function Chart({ label, data, cost, name }: {
         </svg>
         <code>{cost ? money(value) : number(value)}</code>
       </div>)}</div>}
+  </section>;
+}
+
+function NodeCard({ id, node }: { id: NodeDescriptor['id']; node?: NodeDescriptor }) {
+  const { api, state, refresh } = useDesk();
+  const { busy, error, run } = useAction();
+  const [probes, setProbes] = useState<Record<string, ProbeResult>>();
+  const online = node?.status === 'online';
+  const tasks = state.tasks.filter(task => task.nodeId === id);
+  const capabilities = [...new Set(node?.capabilities)];
+  const runtime = capabilities.filter(c => !c.startsWith('provider:'));
+  const providers = capabilities.filter(c => c.startsWith('provider:')).map(c => c.slice('provider:'.length)).filter(Boolean);
+  return <section className="panel entity node-card" aria-label={id}>
+    <div className="row"><span className="icon-badge">{id === 'local-win' ? <Monitor/> : <Cloud/>}</span>
+      <div className="grow"><h3>{id}</h3><small>运行中 {tasks.filter(active).length} · 累计 {tasks.length} 项任务</small></div>
+      <span className={'pill ' + (node?.status ?? 'muted')}><i className="dot"/>{node?.status ?? '尚未连接'}</span>
+    </div>
+    <MetricTiles items={[['操作系统', node?.os ?? '—'], ['架构', node?.arch ?? '—'],
+      ['最近心跳', node ? new Date(node.lastHeartbeatAt).toLocaleString() : '—']]}/>
+    <div className="row"><small>运行能力</small>
+      {runtime.length ? runtime.map(name => <span className="pill" key={name}>{name}</span>) : '—'}
+    </div>
+    {online && <div className="row"><small>上报模型</small>
+      {providers.length ? providers.map(name => <span className="pill emerald" key={name}><i className="dot"/>{name}</span>)
+        : <small>未上报，可手动探测</small>}
+    </div>}
+    {id === 'oci-phoenix' && !online && <small className="box">在甲骨文云 Ubuntu 24.04 的 /opt/agentdesk 目录执行 bash deploy/ubuntu24/install-worker.sh 即可激活双节点协同</small>}
+    <Notice error={error}/>
+    {probes && <div className="row" role="status"><small>探测结果</small>
+      {!Object.keys(probes).length && <small>没有已配置的模型</small>}
+      {Object.entries(probes).map(([name, result]) =>
+        <span key={name} className={'pill ' + (result.available ? 'emerald' : 'rose')} title={result.diagnostic}>
+          {name} · {result.available ? '可用' : '不可用'}
+        </span>)}
+    </div>}
+    <div className="entity-actions">
+      {online && <button className="ghost" disabled={busy} onClick={() => run(async () => {
+        setProbes(undefined);
+        setProbes(await api.probe(undefined, id));
+      })}>{busy ? <Loading text="探测中"/> : <><Radar/>探测节点模型</>}</button>}
+      <button className="ghost" aria-label={'刷新节点 ' + id} onClick={refresh}><RefreshCw/>刷新</button>
+    </div>
   </section>;
 }
 
@@ -68,20 +110,9 @@ export function TelemetryNodesView() {
     <div className="row"><h2><Server/>节点健康</h2>
       <Meter label="在线节点占比" value={online} total={2}/><small>{online} / 2 在线</small>
     </div>
-    <div className="pair">{['local-win', 'oci-phoenix'].map(id => {
+    <div className="pair">{(['local-win', 'oci-phoenix'] as const).map(id => {
       const node = state.nodes.find(n => n.id === id);
-      return <section className="panel entity" key={id}>
-        <div className="row"><span className="icon-badge">{id === 'local-win' ? <Monitor/> : <Cloud/>}</span>
-          <h3>{id}</h3>
-          <span className={'pill ml-auto ' + (node?.status ?? 'muted')}><i className="dot"/>{node?.status ?? '尚未连接'}</span>
-        </div>
-        <MetricTiles items={[['操作系统', node?.os ?? '—'], ['架构', node?.arch ?? '—'],
-          ['节点能力', node?.capabilities.join(' / ') || '—']]}/>
-        <div className="entity-actions">
-          <small>最近心跳　{node ? new Date(node.lastHeartbeatAt).toLocaleString() : '—'}</small>
-          <button className="ghost" disabled={loading} aria-label={'刷新节点 ' + id} onClick={refresh}><RefreshCw/>刷新</button>
-        </div>
-      </section>;
+      return <NodeCard key={id + node?.status} id={id} node={node}/>;
     })}</div>
     <section className="panel">
       <div className="panel-head"><h2><Database/>用量明细</h2><small>全部项目 · {data?.records.length ?? 0} 条</small></div>

@@ -1,0 +1,34 @@
+[Unit]
+Description=AgentDesk OCI worker
+Wants=network-online.target
+After=network-online.target agentdesk-relay.service
+
+[Service]
+Type=simple
+User=@OWNER@
+WorkingDirectory=/opt/agentdesk
+StateDirectory=agentdesk-worker
+StateDirectoryMode=0700
+Environment=NODE_ENV=production
+Environment=PATH=@HOME@/.local/bin:@HOME@/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=en_US.UTF-8 LC_ALL=C.UTF-8 PYTHONUTF8=1 FORCE_COLOR=0 NO_COLOR=1
+Environment=AGENTDESK_WORKER_DATA_DIR=/var/lib/agentdesk-worker
+EnvironmentFile=/etc/agentdesk/worker.env
+ExecStart=/usr/bin/env node apps/daemon/dist/worker-cli.js
+Restart=always
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=mixed
+MemoryMax=2G
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
