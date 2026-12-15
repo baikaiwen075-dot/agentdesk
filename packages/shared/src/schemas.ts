@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isValidCronExpression } from './cron.js';
 import {
   BILLING_MODES, DATA_POLICIES, INTEGRATION_TIERS, PROTOCOL_VERSION, RISK_LEVELS, TASK_STATUSES,
 } from './constants.js';
@@ -289,7 +290,16 @@ const automation = {
   autoReviewMaxRounds: z.number().int().min(1).max(5).optional(),
   fallbackProviderIds: z.array(providerId).refine(unique, 'Duplicate fallback provider').optional(),
 };
+export const DEPARTMENTS = ['software', 'intelligence', 'learning', 'content', 'operations', 'admin'] as const;
+export const DepartmentIdSchema = z.enum(DEPARTMENTS);
+export type DepartmentId = z.infer<typeof DepartmentIdSchema>;
+export const DEPARTMENT_LABELS: Record<DepartmentId, string> = {
+  software: '软件研发部', intelligence: '情报研究部', learning: '学习事务部',
+  content: '内容生产部', operations: '基础设施部', admin: '行政事务部',
+};
+
 export const ProjectSchema = z.object({
+  department: DepartmentIdSchema.optional(),
   ...automation,
   id: text,
   name: text,
@@ -347,6 +357,7 @@ export function parseReviewVerdictTag(summary?: string): 'PASS' | 'NEEDS_FIX' | 
 export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes('\0')))
   .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
 export const StoredTaskSchema = TaskRecordSchema.extend({
+  department: DepartmentIdSchema.optional(),
   ...automation,
   raceId: text.optional(), autoReviewRound: count.optional(),
   verificationStatus: z.enum(['passed', 'failed']).optional(),
@@ -360,6 +371,108 @@ export const StoredTaskSchema = TaskRecordSchema.extend({
   reviewProviderId: providerId.optional(),
   reviewSummary: z.string().optional(),
 });
+
+// Each unadopted race needs one decision, even when multiple contestants are ready.
+export function pendingReviews<T extends { status: TaskStatus; raceId?: string; mergedTargetCommit?: string }>(tasks: T[]) {
+  const seen = new Set(tasks.filter(t => t.mergedTargetCommit).map(t => t.raceId));
+  return tasks.filter(t => {
+    if (t.status !== 'reviewing' || t.mergedTargetCommit) return false;
+    if (!t.raceId) return true;
+    if (seen.has(t.raceId)) return false;
+    seen.add(t.raceId);
+    return true;
+  });
+}
+
+const briefingFields = {
+  projectId: text.optional(), providerId: providerId.optional(),
+  windowHours: z.number().int().min(1).max(168).default(24), pushWebhook: z.boolean().default(false),
+};
+export const GenerateBriefingSchema = z.object(briefingFields).strict();
+export type BriefingInput = z.input<typeof GenerateBriefingSchema>;
+
+const scheduleFields = z.object({
+  ...automation, ...briefingFields, kind: z.enum(['task', 'briefing']), name: text, enabled: z.boolean(),
+  cronExpr: text.refine(isValidCronExpression, 'Cron 表达式无效'), department: DepartmentIdSchema.optional(),
+  prompt: text.optional(), taskTitle: text.optional(), roleProfileId: text.optional(),
+  writeScope: z.array(relativePath).default([]), verifyCommand: VerifyCommandSchema.optional(),
+  budgetLimitUsd: usd.optional(), autoReviewProviderId: providerId.optional(),
+}).strict();
+
+function checkTaskSchedule(data: z.output<typeof scheduleFields>, ctx: z.RefinementCtx) {
+  if (data.kind !== 'task') return;
+  for (const key of ['projectId', 'providerId', 'prompt'] as const) {
+    if (!data[key]) ctx.addIssue({ code: 'custom', path: [key], message: '定时任务需要项目、模型和任务指令' });
+  }
+}
+
+export const CreateScheduleSchema = scheduleFields.extend({ enabled: z.boolean().default(true) }).superRefine(checkTaskSchedule);
+export type ScheduleInput = z.input<typeof CreateScheduleSchema>;
+export const SchedulePatchSchema = scheduleFields.partial();
+export const ScheduleSchema = scheduleFields.extend({
+  id: text, createdAt: timestamp, updatedAt: timestamp, lastRunAt: timestamp.optional(), nextRunAt: timestamp.optional(),
+  lastStatus: z.enum(['running', 'succeeded', 'failed']).optional(), lastTaskId: text.optional(),
+  lastBriefingId: text.optional(), lastError: z.string().optional(),
+}).superRefine(checkTaskSchedule);
+export type StoredSchedule = z.infer<typeof ScheduleSchema>;
+
+export const BriefingRecordSchema = z.object({
+  id: text, title: text, windowHours: briefingFields.windowHours.removeDefault(), windowStart: timestamp, windowEnd: timestamp,
+  projectId: text.optional(), scheduleId: text.optional(), providerId: providerId.optional(),
+  stats: z.object({
+    totalTasks: count, completedTasks: count, reviewingTasks: count, failedTasks: count, activeTasks: count,
+    pendingApprovals: count, activeSchedules: count, totalTokens: count, estimatedApiCostUsd: usd,
+    byDepartment: z.record(z.object({
+      total: count, completed: count, active: count, reviewing: count, failed: count,
+    }).strict()),
+  }).strict(),
+  highlights: z.array(z.string()), anomalies: z.array(z.string()), pendingDecisions: z.array(z.string()),
+  aiNarrative: z.string().optional(), markdown: text, webhookStatus: z.enum(['sent', 'failed', 'skipped']).optional(),
+  webhookError: z.string().optional(), createdAt: timestamp,
+}).strict();
+export type StoredBriefing = z.infer<typeof BriefingRecordSchema>;
+
+const secretPattern = /\$\{secret:[A-Za-z_][A-Za-z0-9_]*\}/g;
+const referenceOnly = /^\$\{secret:[A-Za-z_][A-Za-z0-9_]*\}$/;
+function safeWebhookUrl(value: string) {
+  if (!/^https:\/\/[^/?#@$\s\\]+(?:[/?]|$)/.test(value) || /[\s\\#]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return false;
+    for (const [name, token] of url.searchParams) {
+      if (!/^[\w.-]+$/.test(name) || !referenceOnly.test(token) || !value.includes(token)) return false;
+    }
+    const path = decodeURIComponent(url.pathname);
+    if (/[\\%?#@\x00-\x20]/.test(path) || (path.includes('${') && !value.includes('${secret:'))) return false;
+    // Path credentials are common even when the query and headers are empty.
+    const clean = path.replace(secretPattern, '@');
+    if (/\/(?:hooks?|webhooks?)\//i.test(clean) && !/\/(?:hooks?|webhooks?)\/(?:\d+\/)?@\/?$/i.test(clean)) return false;
+    if (/\/(?:key|token|secret|signature|api[-_]?key)\/(?!@(?:\/|$))/i.test(clean)) return false;
+    if (/\/bot[^/]+/i.test(clean) && !/^\/bot@\/sendMessage$/i.test(clean)) return false;
+    return clean.split('/').every(part => part === '@' || part === 'bot@' || /^\d+$/.test(part)
+      || /^[a-zA-Z0-9._-]{0,24}$/.test(part) && !/^(?:sk-|gh[pousr]_|xox[baprs]-)/i.test(part));
+  } catch { return false; }
+}
+
+export const BriefingWebhookConfigSchema = z.object({
+  enabled: z.boolean(), kind: z.enum(['feishu', 'telegram', 'discord', 'generic']),
+  url: template.refine(safeWebhookUrl, '请使用 HTTPS 地址，路径密钥和查询参数请使用 ${secret:NAME}'),
+  headers: z.record(text, template).optional(), telegramChatId: text.optional(),
+}).strict().superRefine((config, ctx) => {
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(config.headers ?? {})) {
+    const name = key.toLowerCase();
+    if (seen.has(name) || !/^[a-z0-9_-]+$/.test(name) || /^(?:host|cookie|connection|content-length|transfer-encoding|constructor|prototype|__proto__)$/.test(name)
+      || !(referenceOnly.test(value.replace(/^Bearer /i, '')) || (/^(accept|content-type)$/.test(name) && value === 'application/json'))) {
+      ctx.addIssue({ code: 'custom', path: ['headers'], message: '请检查请求头，密钥必须使用 ${secret:NAME}' });
+    }
+    seen.add(name);
+  }
+  if (config.kind === 'telegram' && !config.telegramChatId) {
+    ctx.addIssue({ code: 'custom', path: ['telegramChatId'], message: '请输入 Telegram 会话 ID' });
+  }
+});
+export type BriefingWebhookConfig = z.infer<typeof BriefingWebhookConfigSchema>;
 
 export const SessionRecordSchema = z.object({
   id: text,

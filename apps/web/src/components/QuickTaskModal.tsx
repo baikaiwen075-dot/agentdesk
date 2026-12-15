@@ -4,7 +4,7 @@ import type { AutomationOptions, Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
 import { blocked } from '../lib/state';
 import {
-  AutomationFields, AutoReviewSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint,
+  AutomationFields, AutoReviewSelect, DepartmentSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint,
   ProfileSelect, ProviderChoices, ProviderSelect,
 } from './TaskFields';
 import { Field, Loading, Modal, Notice, Tabs } from './ui';
@@ -24,6 +24,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
   const invalid = racing ? providerIds.length < 2 || providerIds.some(id => !eligible.includes(id)) : !eligible.includes(providerId);
   const [automation, setAutomation] = useState<AutomationOptions>({});
   const [autoReviewProviderId, setReviewer] = useState<string | null>();
+  const [department, setDepartment] = useState<Task['department']>();
   const [profile, setProfile] = useState('');
   const [execution, setExecution] = useState(emptyExecution);
   const { run, busy, error, mounted } = useAction();
@@ -40,7 +41,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
       if (invalid || invalidAutomation) throw new Error('请选择符合数据策略的可用模型');
       if (!field('title') || !field('prompt')) throw new Error('请填写任务标题和指令');
       const shared = {
-        projectId: project.id, title: field('title'), prompt: field('prompt'), autoReviewProviderId, ...automation,
+        projectId: project.id, department, title: field('title'), prompt: field('prompt'), autoReviewProviderId, ...automation,
         roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...executionOptions(execution),
       };
       const tasks = racing ? (await api.dispatchRace({ ...shared, providerIds })).tasks
@@ -58,6 +59,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
       setMode(next);
     }}/>
     <p className="muted">目标项目　<b>{project?.name}</b></p>
+    <DepartmentSelect value={department} change={setDepartment} fallback={project?.department ?? 'software'}/>
     <Field label="任务标题"><input name="title" required placeholder="例如，补全登录页测试"/></Field>
     <Field label="任务指令"><textarea name="prompt" required rows={4} placeholder="说明目标、约束与验收条件…"/></Field>
     {racing && <fieldset>

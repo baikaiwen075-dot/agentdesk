@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { FolderGit2, LockKeyhole, Save, Trash2 } from 'lucide-react';
-import type { DataPolicy, RepositoryInspection } from '@agentdesk/shared';
+import type { DataPolicy, DepartmentId, RepositoryInspection } from '@agentdesk/shared';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import type { AutomationOptions } from '../lib/api';
-import { AutomationFields, AutoReviewSelect } from './TaskFields';
+import { AutomationFields, AutoReviewSelect, DepartmentSelect } from './TaskFields';
 import { Field, Loading, Modal, Notice } from './ui';
 
 export function RepositoryHint({ info }: { info: RepositoryInspection }) {
@@ -17,6 +17,8 @@ export function RepositoryHint({ info }: { info: RepositoryInspection }) {
 export function ProjectModal({ close }: { close: () => void }) {
   const { api, refresh, dispatch, notify, project } = useDesk();
   const { run, busy, error } = useAction();
+  const [department, setDepartment] = useState(project?.department);
+  const [newDepartment, setNewDepartment] = useState<DepartmentId>();
   const [policy, setPolicy] = useState<DataPolicy>('private');
   const [deleting, setDeleting] = useState(false);
   const [reviewer, setReviewer] = useState<string | null>();
@@ -48,18 +50,19 @@ export function ProjectModal({ close }: { close: () => void }) {
       </div>
       <code className="muted">{project.repoPath}</code>
       {!deleting && <div className="stack mt-3">
+        <DepartmentSelect value={department} change={setDepartment}/>
         <AutoReviewSelect projectPolicy={project.dataPolicy} value={currentReviewer} change={id => setReviewer(id ?? null)}/>
         <AutomationFields value={automation} change={setAutomation} defaults={project} policy={project.dataPolicy}/>
-        <button disabled={busy || (!Object.keys(automation).length && currentReviewer === (project.autoReviewProviderId ?? null))}
+        <button disabled={busy || (department === project.department && !Object.keys(automation).length && currentReviewer === (project.autoReviewProviderId ?? null))}
           onClick={() => run(async () => {
-            await api.updateProject(project.id, { autoReviewProviderId: reviewer, ...automation });
+            await api.updateProject(project.id, { department: department ?? null, autoReviewProviderId: reviewer, ...automation });
             await refresh();
             notify('已保存项目设置');
             close();
           })}><Save/>保存项目设置</button>
       </div>}
       {deleting && <div className="stack mt-3">
-        <p className="rose">将永久删除这个项目及其计划、任务、审批和用量记录。仓库和 Worktree 文件会保留。</p>
+        <p className="rose">将永久删除这个项目及其计划、任务、审批、用量记录、定时任务和项目简报。仓库和 Worktree 文件会保留。</p>
         <div className="row justify-end">
           <button onClick={() => setDeleting(false)} disabled={busy}>取消</button>
           <button className="danger" disabled={busy} onClick={() => run(async () => {
@@ -79,7 +82,7 @@ export function ProjectModal({ close }: { close: () => void }) {
       void run(async () => {
         if (!field('name') || !field('branch')) throw new Error('请填写项目名称和默认分支');
         const created = await api.createProject({
-          name: field('name'), repoPath: path, dataPolicy: policy, autoReviewProviderId: newReviewer ?? undefined,
+          name: field('name'), department: newDepartment, repoPath: path, dataPolicy: policy, autoReviewProviderId: newReviewer ?? undefined,
           initGit: needsInit && initGit, ...newAutomation,
           defaultBranch: field('branch'), worktreeRoot: field('root') || undefined,
         });
@@ -91,6 +94,7 @@ export function ProjectModal({ close }: { close: () => void }) {
     }}>
       <fieldset disabled={busy} className="stack">
       <h3>注册本地 Git 仓库</h3>
+      <DepartmentSelect value={newDepartment} change={setNewDepartment}/>
       <Field label="项目名称"><input name="name" placeholder="我的项目" required/></Field>
       <div className="flex items-end gap-2">
         <div className="grow min-w-0">

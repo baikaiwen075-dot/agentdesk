@@ -174,6 +174,11 @@ export class RelayBridge {
   send(frame: RelayMessage) {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    // Legacy relay peers validate task keys strictly. Department is synchronized over REST.
+    if (frame.type === 'task_updated' && frame.task.department !== undefined) {
+      const { department: _, ...task } = frame.task;
+      frame = { ...frame, task };
+    }
     let data = encodeRelayMessage(frame);
     if (Buffer.byteLength(data, 'utf8') > frameBudget) {
       const fallback = compact(frame);

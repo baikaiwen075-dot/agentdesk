@@ -1,4 +1,5 @@
 import type {
+  BriefingInput, BriefingWebhookConfig, DepartmentId, ScheduleInput, StoredBriefing, StoredSchedule,
   AgentEvent, ApprovalRecord, CostSummary, DiscoveredMcpServer, McpServerConfig, NodeDescriptor, PermissionDecision,
   OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
   RepositoryInspection, SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
@@ -10,9 +11,10 @@ export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project> &
 export type AutomationOptions = Pick<Project, 'autoReviewLoop' | 'autoReviewMaxRounds' | 'fallbackProviderIds'>;
 export type ReviewOptions = AutomationOptions & { autoReviewProviderId?: string | null };
 export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot'>>
-  & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null };
+  & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null; department?: DepartmentId | null };
 export interface Execution { verifyCommand?: string[]; budgetLimitUsd?: number }
 export interface Task extends TaskRecord, Execution, AutomationOptions {
+  department?: DepartmentId;
   canPrompt?: boolean;
   canOpenTerminal?: boolean;
   planId?: string;
@@ -29,7 +31,7 @@ export interface Task extends TaskRecord, Execution, AutomationOptions {
   reviewProviderId?: string;
   reviewSummary?: string;
 }
-export type NewTask = Pick<Task, 'projectId' | 'title' | 'prompt' | 'roleProfileId'>
+export type NewTask = Pick<Task, 'projectId' | 'title' | 'prompt' | 'roleProfileId' | 'department'>
   & Execution & ReviewOptions & { providerId: string; writeScope?: string[] };
 export type NewRace = Omit<NewTask, 'providerId'> & { providerIds: string[] };
 export interface Plan {
@@ -127,7 +129,7 @@ export function createApi(token = '') {
     });
     if (response.status === 204) return undefined as T;
     const data: unknown = await response.json().catch(() => null);
-    if (!response.ok || data === null) {
+    if (!response.ok || (data === null && path !== '/briefings/webhook')) {
       if (response.status >= 400 && response.status < 500) retries.delete(signature);
       const detail = data as { code?: string; error?: string; message?: string; issues?: Issue[] } | null;
       throw new ApiError(response.status, detail?.code ?? detail?.error ?? 'HTTP_ERROR',
@@ -162,6 +164,18 @@ export function createApi(token = '') {
     createProject: (data: NewProject) => request<Project>('/projects', 'POST', data),
     updateProject: (id: string, patch: ProjectPatch) => request<Project>('/projects/' + segment(id), 'PATCH', patch),
     deleteProject: (id: string) => request<void>('/projects/' + segment(id), 'DELETE'),
+    schedules: (projectId?: string) => request<StoredSchedule[]>('/schedules' + query({ projectId })),
+    createSchedule: (data: ScheduleInput) => request<StoredSchedule>('/schedules', 'POST', data),
+    updateSchedule: (id: string, data: Partial<ScheduleInput>) => request<StoredSchedule>('/schedules/' + segment(id), 'PUT', data),
+    deleteSchedule: (id: string) => request<void>('/schedules/' + segment(id), 'DELETE'),
+    runSchedule: (id: string) => request<StoredSchedule>('/schedules/' + segment(id) + '/run', 'POST', {}, true),
+    briefings: (projectId?: string, limit = 30) => request<StoredBriefing[]>('/briefings' + query({ projectId, limit })),
+    generateBriefing: (data: BriefingInput = {}) => request<StoredBriefing>('/briefings/generate', 'POST', data, true),
+    deleteBriefing: (id: string) => request<void>('/briefings/' + segment(id), 'DELETE'),
+    webhook: () => request<BriefingWebhookConfig | null>('/briefings/webhook'),
+    saveWebhook: (data: BriefingWebhookConfig) => request<BriefingWebhookConfig>('/briefings/webhook', 'PUT', data),
+    testWebhook: (data: BriefingWebhookConfig) => request<Pick<StoredBriefing, 'webhookStatus' | 'webhookError'>>(
+      '/briefings/webhook/test', 'POST', data),
     plans: (projectId?: string) => request<Plan[]>('/plans' + query({ projectId })),
     createPlan: (data: NewPlan) => request<Plan>('/plans', 'POST', data),
     generatePlan: (data: { projectId: string; objective: string; plannerProviderId: string }) =>

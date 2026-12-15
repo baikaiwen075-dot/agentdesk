@@ -4,6 +4,8 @@ import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
 import {
+  BriefingRecordSchema, BriefingWebhookConfigSchema, ScheduleSchema, type StoredBriefing, type StoredSchedule,
+  type BriefingWebhookConfig, type ScheduleInput,
   AgentDeskError, AgentEventSchema, ApprovalRecordSchema, NodeDescriptorSchema, PermissionDecisionSchema,
   PermissionRequestSchema, PlanSpecSchema, ProjectSchema, SessionRecordSchema,
   StoredTaskSchema as taskSchema, UsageRecordSchema, type AgentEvent, type NodeDescriptor, type PermissionDecision,
@@ -18,6 +20,27 @@ const schema = `
     id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL, default_branch TEXT NOT NULL,
     data_policy TEXT NOT NULL, worktree_root TEXT, hooks_json TEXT, created_at TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS schedules (
+    id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects ON DELETE CASCADE, name TEXT NOT NULL,
+    kind TEXT NOT NULL, enabled INTEGER NOT NULL, cron_expr TEXT NOT NULL, department TEXT, provider_id TEXT,
+    prompt TEXT, task_title TEXT, role_profile_id TEXT, write_scope_json TEXT NOT NULL, verify_command TEXT,
+    budget_limit_usd REAL, auto_review_provider_id TEXT, auto_review_loop INTEGER, auto_review_max_rounds INTEGER,
+    fallback_provider_ids_json TEXT, window_hours INTEGER NOT NULL, push_webhook INTEGER NOT NULL,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, next_run_at TEXT, last_status TEXT,
+    last_task_id TEXT, last_briefing_id TEXT, last_error TEXT
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS schedules_due ON schedules(enabled, next_run_at);
+  CREATE INDEX IF NOT EXISTS schedules_by_project ON schedules(project_id);
+  CREATE TABLE IF NOT EXISTS briefings (
+    id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects ON DELETE CASCADE, schedule_id TEXT, provider_id TEXT,
+    title TEXT NOT NULL, window_hours INTEGER NOT NULL, window_start TEXT NOT NULL, window_end TEXT NOT NULL,
+    stats_json TEXT NOT NULL, highlights_json TEXT NOT NULL, anomalies_json TEXT NOT NULL,
+    pending_decisions_json TEXT NOT NULL, ai_narrative TEXT, markdown TEXT NOT NULL,
+    webhook_status TEXT, webhook_error TEXT, created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS briefings_recent ON briefings(created_at DESC);
+  CREATE INDEX IF NOT EXISTS briefings_by_project ON briefings(project_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS system_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS plans (
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
     objective TEXT NOT NULL, planner_provider_id TEXT, spec_json TEXT NOT NULL, status TEXT NOT NULL,
@@ -97,7 +120,7 @@ export type StoredUsageRecord = z.infer<typeof usageSchema>;
 export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
 export interface StoredTaskEvent { seq: number; event: AgentEvent }
 export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
-type TaskPatch = Partial<Pick<StoredTask, 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
+type TaskPatch = Partial<Pick<StoredTask, 'department' | 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
   | 'autoReviewLoop' | 'autoReviewMaxRounds' | 'autoReviewRound' | 'fallbackProviderIds' | 'verificationStatus'
   | 'reviewSummary' | 'reviewProviderId' | 'mergedSourceCommit' | 'mergedTargetCommit'>>;
 type Generated<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
@@ -111,7 +134,7 @@ function decode(row: Row): Record<string, unknown> {
   for (const [key, value] of Object.entries(row)) {
     if (value === null) continue;
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-    data[field] = key === 'auto_review_loop' && (value === 0 || value === 1) ? value === 1
+    data[field] = ['enabled', 'push_webhook', 'auto_review_loop'].includes(key) && (value === 0 || value === 1) ? value === 1
       : key.endsWith('_json') || key === 'verify_command' ? JSON.parse(String(value)) : value;
   }
   return data;
@@ -151,7 +174,7 @@ export class AgentDeskStore {
   private migrateAutomation(table: 'projects' | 'tasks') {
     const columns = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
     for (const definition of [
-      'auto_review_provider_id TEXT', 'auto_review_loop INTEGER', 'auto_review_max_rounds INTEGER',
+      'department TEXT', 'auto_review_provider_id TEXT', 'auto_review_loop INTEGER', 'auto_review_max_rounds INTEGER',
       'fallback_provider_ids_json TEXT',
     ]) {
       if (!columns.has(definition.split(' ')[0]!)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
@@ -233,19 +256,19 @@ export class AgentDeskStore {
     const data = NewProjectSchema.parse(input);
     const p = ProjectSchema.parse({ ...data, id: data.id ?? randomUUID(), createdAt: data.createdAt ?? now() });
     this.run(`INSERT INTO projects (id, name, repo_path, default_branch, data_policy, worktree_root,
-      hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json, department)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       p.id, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
-      p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds));
+      p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department);
     return p;
   }
 
   updateProject(id: string, patch: Partial<Omit<Project, 'id' | 'createdAt'>>): Project {
     const p = ProjectSchema.parse({ ...this.requireProject(id), ...patch });
     this.run(`UPDATE projects SET name=?, repo_path=?, default_branch=?, data_policy=?, worktree_root=?,
-      hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?
+      hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?, department=?
       WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
-      p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), id);
+      p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department, id);
     return p;
   }
 
@@ -253,6 +276,96 @@ export class AgentDeskStore {
   requireProject(id: string) { return required(this.getProject(id), 'Project'); }
   listProjects() { return this.many(ProjectSchema, 'SELECT * FROM projects ORDER BY rowid'); }
   deleteProject(id: string) { return this.run('DELETE FROM projects WHERE id=?', id).changes === 1; }
+
+  // Keys come only from the fixed column maps below. Explicit undefined clears an optional column.
+  private writeRow(table: 'schedules' | 'briefings', id: string, columns: Record<string, SQLInputValue | undefined>, update: boolean) {
+    const keys = Object.keys(columns);
+    if (update) {
+      this.run('UPDATE ' + table + ' SET ' + keys.map(k => k + '=?').join(',') + ' WHERE id=?', ...Object.values(columns), id);
+    } else {
+      this.run('INSERT INTO ' + table + ' (id,' + keys.join(',') + ') VALUES (?' + ',?'.repeat(keys.length) + ')',
+        id, ...Object.values(columns));
+    }
+  }
+
+  private writeSchedule(s: StoredSchedule, update: boolean) {
+    this.writeRow('schedules', s.id, {
+      project_id: s.projectId, name: s.name, kind: s.kind, enabled: Number(s.enabled), cron_expr: s.cronExpr,
+      department: s.department, provider_id: s.providerId, prompt: s.prompt, task_title: s.taskTitle,
+      role_profile_id: s.roleProfileId, write_scope_json: JSON.stringify(s.writeScope), verify_command: JSON.stringify(s.verifyCommand),
+      budget_limit_usd: s.budgetLimitUsd, auto_review_provider_id: s.autoReviewProviderId, auto_review_loop: sqlBoolean(s.autoReviewLoop),
+      auto_review_max_rounds: s.autoReviewMaxRounds, fallback_provider_ids_json: JSON.stringify(s.fallbackProviderIds),
+      window_hours: s.windowHours, push_webhook: Number(s.pushWebhook), created_at: s.createdAt, updated_at: s.updatedAt,
+      last_run_at: s.lastRunAt, next_run_at: s.nextRunAt, last_status: s.lastStatus, last_task_id: s.lastTaskId,
+      last_briefing_id: s.lastBriefingId, last_error: s.lastError,
+    }, update);
+    return s;
+  }
+  createSchedule(input: ScheduleInput & Partial<StoredSchedule>) {
+    const time = now();
+    return this.writeSchedule(ScheduleSchema.parse({ enabled: true, ...input,
+      id: input.id ?? randomUUID(), createdAt: input.createdAt ?? time, updatedAt: input.updatedAt ?? time }), false);
+  }
+  getSchedule(id: string) { return this.one(ScheduleSchema, 'SELECT * FROM schedules WHERE id=?', id); }
+  requireSchedule(id: string) { return required(this.getSchedule(id), 'Schedule'); }
+  updateSchedule(id: string, patch: Partial<Omit<StoredSchedule, 'id' | 'createdAt'>>) {
+    const current = this.requireSchedule(id);
+    return this.writeSchedule(ScheduleSchema.parse({ ...current, ...patch, id, createdAt: current.createdAt, updatedAt: now() }), true);
+  }
+  listSchedules(projectId?: string) {
+    return this.many(ScheduleSchema, 'SELECT * FROM schedules WHERE (? IS NULL OR project_id=?) ORDER BY rowid',
+      projectId ?? null, projectId ?? null);
+  }
+  dueSchedules(at: string) {
+    return this.many(ScheduleSchema, 'SELECT * FROM schedules WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at', at);
+  }
+  deleteSchedule(id: string) { return this.run('DELETE FROM schedules WHERE id=?', id).changes === 1; }
+
+  private writeBriefing(b: StoredBriefing, update: boolean) {
+    this.writeRow('briefings', b.id, {
+      project_id: b.projectId, schedule_id: b.scheduleId, provider_id: b.providerId, title: b.title,
+      window_hours: b.windowHours, window_start: b.windowStart, window_end: b.windowEnd, stats_json: JSON.stringify(b.stats),
+      highlights_json: JSON.stringify(b.highlights), anomalies_json: JSON.stringify(b.anomalies),
+      pending_decisions_json: JSON.stringify(b.pendingDecisions), ai_narrative: b.aiNarrative,
+      markdown: b.markdown, webhook_status: b.webhookStatus, webhook_error: b.webhookError, created_at: b.createdAt,
+    }, update);
+    return b;
+  }
+  createBriefing(input: Generated<StoredBriefing, 'id' | 'createdAt'>) {
+    return this.writeBriefing(BriefingRecordSchema.parse({ ...input, id: input.id ?? randomUUID(), createdAt: input.createdAt ?? now() }), false);
+  }
+  getBriefing(id: string) { return this.one(BriefingRecordSchema, 'SELECT * FROM briefings WHERE id=?', id); }
+  requireBriefing(id: string) { return required(this.getBriefing(id), 'Briefing'); }
+  updateBriefing(id: string, patch: Partial<Omit<StoredBriefing, 'id' | 'createdAt'>>) {
+    const current = this.requireBriefing(id);
+    return this.writeBriefing(BriefingRecordSchema.parse({ ...current, ...patch, id, createdAt: current.createdAt }), true);
+  }
+  listBriefings(projectId?: string, limit = 50) {
+    return this.many(BriefingRecordSchema, `SELECT * FROM briefings WHERE (? IS NULL OR project_id=?)
+      ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectId ?? null, projectId ?? null, limit);
+  }
+  deleteBriefing(id: string) { return this.run('DELETE FROM briefings WHERE id=?', id).changes === 1; }
+
+  getBriefingWebhook() {
+    const row = this.db.prepare("SELECT value_json FROM system_settings WHERE key='briefingWebhook'").get();
+    return row && BriefingWebhookConfigSchema.parse(JSON.parse(String(row.value_json)));
+  }
+  setBriefingWebhook(input: BriefingWebhookConfig) {
+    const config = BriefingWebhookConfigSchema.parse(input);
+    this.run(`INSERT INTO system_settings VALUES ('briefingWebhook',?)
+      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, JSON.stringify(config));
+    return config;
+  }
+  deleteBriefingWebhook() {
+    return this.run("DELETE FROM system_settings WHERE key='briefingWebhook'").changes === 1;
+  }
+
+  quotaFallbacks(start: string, end: string, projectId?: string) {
+    return new Set(this.db.prepare(`SELECT DISTINCT e.task_id FROM task_events e JOIN tasks t ON e.task_id=t.id
+      WHERE e.kind='diagnostic' AND e.timestamp BETWEEN ? AND ? AND (? IS NULL OR t.project_id=?)
+      AND json_extract(e.event_json, '$.message') LIKE '%触发限额%切换%'`)
+      .all(start, end, projectId ?? null, projectId ?? null).map(row => String(row.task_id)));
+  }
 
   createPlan(input: PlanSpec, plannerProviderId?: string): StoredPlan {
     const spec = PlanSpecSchema.parse(input);
@@ -299,12 +412,12 @@ export class AgentDeskStore {
       role_profile_id, node_id, branch_name, worktree_path, write_scope_json, verify_command, budget_limit_usd,
       review_summary, created_at, updated_at, depends_on_task_ids_json, merged_source_commit, merged_target_commit,
       auto_review_provider_id, review_provider_id, race_id, auto_review_loop, auto_review_max_rounds, auto_review_round,
-      fallback_provider_ids_json, verification_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      fallback_provider_ids_json, verification_status, department) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       t.id, t.projectId, t.planId, t.parentTaskId, t.title, t.prompt, t.status, t.providerId, t.roleProfileId, t.nodeId,
       t.branchName, t.worktreePath, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand),
       t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt, JSON.stringify(t.dependsOnTaskIds),
       t.mergedSourceCommit, t.mergedTargetCommit, t.autoReviewProviderId, t.reviewProviderId, t.raceId,
-      sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds, t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus);
+      sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds, t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department);
     return t;
   }
 
@@ -322,10 +435,10 @@ export class AgentDeskStore {
     const t = taskSchema.parse({ ...this.requireTask(id), ...patch, updatedAt: now() });
     this.run(`UPDATE tasks SET status=?, provider_id=?, auto_review_provider_id=?, branch_name=?, worktree_path=?,
       review_summary=?, updated_at=?, merged_source_commit=?, merged_target_commit=?, review_provider_id=?,
-      auto_review_loop=?, auto_review_max_rounds=?, auto_review_round=?, fallback_provider_ids_json=?, verification_status=? WHERE id=?`,
+      auto_review_loop=?, auto_review_max_rounds=?, auto_review_round=?, fallback_provider_ids_json=?, verification_status=?, department=? WHERE id=?`,
       t.status, t.providerId, t.autoReviewProviderId, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt,
       t.mergedSourceCommit, t.mergedTargetCommit, t.reviewProviderId, sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds,
-      t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, id);
+      t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department, id);
     return t;
   }
   deleteTask(id: string) { return this.run('DELETE FROM tasks WHERE id=?', id).changes === 1; }
@@ -371,6 +484,8 @@ export class AgentDeskStore {
   recoverInterruptedState() {
     this.transaction(() => {
       const time = now();
+      this.run("UPDATE schedules SET last_status='failed', last_error=?, updated_at=? WHERE last_status='running'",
+        'Daemon restarted during scheduled run', time);
       this.denyPendingApprovals(undefined, 'system:recovery', 'Daemon restarted before approval completed', time);
       this.run('UPDATE sessions SET ended_at=? WHERE ended_at IS NULL', time);
       const interrupted = this.many(taskSchema, `SELECT * FROM tasks

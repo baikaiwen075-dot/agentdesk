@@ -28,6 +28,7 @@ export const initialState: State = {
 type Action = Push
   | { type: 'project'; id: string }
   | { type: 'task'; id: string }
+  | { type: 'department'; id: string; department: Task['department'] }
   | { type: 'snapshot'; snapshot: Partial<Snapshot>; concurrent: Push[] }
   | { type: 'history'; id: string; events: TimelineEvent[]; concurrent: TimelineEvent[] };
 
@@ -121,11 +122,15 @@ export function reducer(state: State, action: Action): State {
     }
     case 'task': return state.tasks.some(t => t.id === action.id && t.projectId === state.projectId)
       ? { ...state, taskId: action.id } : state;
+    case 'department':
+      return { ...state, tasks: state.tasks.map(t => t.id === action.id ? { ...t, department: action.department } : t) };
     case 'operation_updated': return state;
     case 'node_heartbeat': return { ...state, nodes: upsert(state.nodes, action.node) };
     case 'task_updated':
       return {
-        ...state, tasks: upsert(state.tasks, action.task),
+        ...state, tasks: upsert(state.tasks, {
+          department: state.tasks.find(t => t.id === action.task.id)?.department, ...action.task,
+        }),
         taskId: state.taskId ?? (action.task.projectId === state.projectId ? action.task.id : undefined),
       };
     case 'task_deleted': {

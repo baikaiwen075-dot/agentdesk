@@ -72,7 +72,13 @@ describe('AgentDesk mobile relay', () => {
       expect((await api('PATCH', project, { fallbackProviderIds: [contributor.id] })).statusCode).toBe(403);
       const settings = { autoReviewLoop: true, autoReviewMaxRounds: 2, fallbackProviderIds: [reviewer.id] };
       expect((await api('PATCH', project, settings)).json()).toMatchObject({ id: projectId, ...settings });
-      const payload = { projectId, title: '竞速', prompt: 'race', providerIds: [mock.id, reviewer.id], writeScope: ['race.txt', 'more.txt'] };
+      const scheduled = await api('POST', '/schedules', { kind: 'briefing', name: '日报', cronExpr: '0 7 * * *', projectId });
+      expect(scheduled.statusCode).toBe(201);
+      const path = '/schedules/' + scheduled.json<{ id: string }>().id;
+      expect((await api('PATCH', path, { enabled: false })).statusCode).toBe(200);
+      expect((await api('POST', path + '/run', {})).json()).toMatchObject({ lastStatus: 'succeeded' });
+      expect((await api('GET', '/briefings?limit=1')).json()).toMatchObject([{ projectId }]);
+      const payload = { projectId, department: 'content', title: '竞速', prompt: 'race', providerIds: [mock.id, reviewer.id], writeScope: ['race.txt', 'more.txt'] };
       expect((await api('POST', '/races', { ...payload, providerIds: [mock.id, mock.id] })).statusCode).toBe(400);
       const dispatch = () => api('POST', '/races', payload, { 'idempotency-key': 'race-retry' });
       const race = await dispatch();
@@ -84,7 +90,8 @@ describe('AgentDesk mobile relay', () => {
       const list = () => api('GET', '/tasks?projectId=' + encodeURIComponent(projectId) + '&raceId=' + raceId);
       await vi.waitUntil(() => tasks.every(t => daemon.store.requireTask(t.id).status === 'reviewing'
         && daemon.orchestrator.canPromptTask(t.id)), wait);
-      expect((await list()).json()).toMatchObject(tasks.map(t => ({ id: t.id, raceId, ...settings })));
+      expect((await list()).json()).toMatchObject(tasks.map(t => ({ id: t.id, raceId, department: 'content', ...settings })));
+      expect(messages.some(m => m.type === 'task_updated' && 'department' in m.task)).toBe(false);
       const prompt = '/tasks/' + winnerTaskId + '/prompt';
       expect((await api('POST', prompt, { prompt: 'more', autoReviewLoop: false, fallbackProviderIds: [] })).json())
         .toEqual({ queued: true, mode: 'revise' });

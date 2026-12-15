@@ -1,9 +1,18 @@
 import { useId } from 'react';
-import { VerifyCommandSchema, type DataPolicy } from '@agentdesk/shared';
+import { DEPARTMENTS, DEPARTMENT_LABELS, type DepartmentId, VerifyCommandSchema, type DataPolicy } from '@agentdesk/shared';
 import { useDesk } from '../lib/desk';
 import type { AutomationOptions, Execution, ReviewOptions } from '../lib/api';
 import { blocked } from '../lib/state';
 import { Field } from './ui';
+
+export function DepartmentSelect({ value, change, fallback }: {
+  value?: DepartmentId; change: (id?: DepartmentId) => void; fallback?: DepartmentId;
+}) {
+  return <Field label="所属部门"><select value={value ?? ''} onChange={e => change(e.target.value as DepartmentId || undefined)}>
+    <option value="">{fallback ? '跟随项目 · ' + DEPARTMENT_LABELS[fallback] : '默认 · 软件研发部'}</option>
+    {DEPARTMENTS.map(id => <option key={id} value={id}>{DEPARTMENT_LABELS[id]}</option>)}
+  </select></Field>;
+}
 
 export function ProviderSelect({ value, change, exclude, label = '执行 Provider' }: {
   value: string; change: (id: string) => void; exclude?: string; label?: string;

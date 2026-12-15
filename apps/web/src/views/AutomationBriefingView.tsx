@@ -1,0 +1,173 @@
+import { useRef, useState } from 'react';
+import {
+  AlarmClock, CalendarClock, Copy, FileText, Moon, Pencil, Play, Plus, ScanLine, Sparkles, Sunrise, Trash2, Webhook,
+} from 'lucide-react';
+import {
+  DEPARTMENT_LABELS, describeCronZh, SchedulePatchSchema, type BriefingInput, type ScheduleInput,
+  type StoredBriefing, type StoredSchedule,
+} from '@agentdesk/shared';
+import { BriefingFields, ScheduleModal } from '../components/ScheduleModal';
+import { BriefingWebhookModal } from '../components/BriefingWebhookModal';
+import { Empty, Loading, money, Notice, number } from '../components/ui';
+import { useAction, useDesk } from '../lib/desk';
+import { shortTime } from './CockpitView';
+
+export const templates: ScheduleInput[] = [
+  { name: '个人早间简报', kind: 'briefing', cronExpr: '30 7 * * *' },
+  { name: '全天成果与成本晚报', kind: 'briefing', cronExpr: '0 22 * * *', pushWebhook: true },
+  { name: '代码库健康巡检', kind: 'task', cronExpr: '0 10 * * *', department: 'software',
+    prompt: '只读检查项目构建、依赖和测试状态。列出风险、证据和处理建议，不修改代码。' },
+  { name: '夜间自动化测试回归', kind: 'task', cronExpr: '0 3 * * *', department: 'software',
+    prompt: '按项目说明运行自动化回归测试，汇总通过率和失败用例，给出复现步骤。不修改代码。' },
+];
+const templateIcons = [Sunrise, Moon, ScanLine, AlarmClock];
+const statuses = { running: '执行中', succeeded: '成功', failed: '失败' };
+
+function ScheduleCard({ schedule: s, edit, read }: {
+  schedule: StoredSchedule; edit: (data: ScheduleInput) => void; read: (id: string) => void;
+}) {
+  const { api, state, schedules, briefings, notify, refresh } = useDesk();
+  const { busy, error, run } = useAction();
+  const project = state.projects.find(p => p.id === s.projectId);
+  const input = SchedulePatchSchema.strip().parse(s);
+  const data: ScheduleInput = { ...input, name: s.name, kind: s.kind, cronExpr: s.cronExpr };
+  const department = s.department ?? project?.department ?? 'software';
+  return <article className="schedule-row">
+    <div>
+      <div className="row flex-wrap"><h3>{s.name}</h3><span className="pill violet">{DEPARTMENT_LABELS[department]}</span></div>
+      <small>{describeCronZh(s.cronExpr)} · {project?.name ?? '全部项目'} · {s.kind === 'task' ? s.providerId : '综合简报'}
+        {s.pushWebhook && ' · Webhook'}</small>
+    </div>
+    <div>
+      <p>下次执行　<time>{s.enabled ? shortTime(s.nextRunAt) : '已暂停'}</time></p>
+      <small>上次状态　<span className={s.lastStatus === 'failed' ? 'rose' : s.lastStatus === 'succeeded' ? 'emerald' : ''}>
+        {s.lastStatus ? statuses[s.lastStatus] : '未执行'}</span>　{shortTime(s.lastRunAt)}</small>
+      {s.lastError && <p className="rose">{s.lastError}</p>}
+    </div>
+    <div className="row flex-wrap">
+      <button role="switch" aria-label={'启用 ' + s.name} aria-checked={s.enabled} className="schedule-switch" disabled={busy}
+        onClick={() => run(async () => { await api.updateSchedule(s.id, { enabled: !s.enabled }); schedules.reload(); })}>
+        <i/>{s.enabled ? '已启用' : '已暂停'}
+      </button>
+      <button disabled={busy || s.lastStatus === 'running'} onClick={() => run(async () => {
+        try {
+          const result = await api.runSchedule(s.id);
+          if (result.lastBriefingId) read(result.lastBriefingId);
+          notify(result.lastTaskId ? '已派发任务' : '已生成简报');
+        } finally { schedules.reload(); briefings.reload(); void refresh(); }
+      })}>{busy ? <Loading/> : <><Play/>立即执行</>}</button>
+      <button className="icon" aria-label={'编辑 ' + s.name} onClick={() => edit(data)} disabled={busy}><Pencil/></button>
+      <button className="icon rose" aria-label={'删除 ' + s.name} disabled={busy} onClick={() => {
+        if (window.confirm('删除定时任务「' + s.name + '」？已派发的任务和简报将保留。')) {
+          void run(async () => { await api.deleteSchedule(s.id); schedules.reload(); });
+        }
+      }}><Trash2/></button>
+    </div>
+    <Notice error={error}/>
+  </article>;
+}
+
+function Report({ value: b }: { value: StoredBriefing }) {
+  const { api, briefings, notify } = useDesk();
+  const { busy, error, run } = useAction();
+  const stats = b.stats;
+  return <article className="report stack">
+    <div><h2>{b.title}</h2><small>{shortTime(b.windowStart)} — {shortTime(b.windowEnd)} · {b.windowHours} 小时</small></div>
+    <div className="row flex-wrap">
+      <span className="pill emerald">完成 {stats.completedTasks} / {stats.totalTasks}</span>
+      <span className="pill violet">待审阅 {stats.reviewingTasks}</span>
+      <span className="pill amber">待审批 {stats.pendingApprovals}</span>
+      <span className="pill cyan">{number(stats.totalTokens)} Token</span>
+      <span className="pill">API {money(stats.estimatedApiCostUsd)}</span>
+    </div>
+    {b.webhookStatus && <small className={b.webhookError ? 'rose' : ''}>
+      Webhook · {b.webhookError ?? (b.webhookStatus === 'sent' ? '已发送' : '未推送')}</small>}
+    {b.aiNarrative && <p className="box">{b.aiNarrative}</p>}
+    {([['成果亮点', b.highlights, 'emerald'], ['异常与风险', b.anomalies, 'rose'],
+      ['待决策事项', b.pendingDecisions, 'amber']] as const).map(([title, items, color]) =>
+      <section key={title}><h3 className={color}>{title}</h3>
+        {items.length ? <ul>{items.map((line, i) => <li key={i}>{line}</li>)}</ul> : <small>暂无</small>}
+      </section>)}
+    <details><summary>查看完整简报 Markdown</summary><pre className="box">{b.markdown}</pre></details>
+    <Notice error={error}/>
+    <div className="row flex-wrap">
+      <button disabled={busy} onClick={() => run(async () => {
+        await navigator.clipboard.writeText(b.markdown);
+        notify('简报已复制');
+      })}><Copy/>复制简报 Markdown</button>
+      <button className="ghost rose" disabled={busy} onClick={() => {
+        if (window.confirm('永久删除这份简报？')) void run(async () => {
+          await api.deleteBriefing(b.id); briefings.reload();
+        });
+      }}><Trash2/>删除简报</button>
+    </div>
+  </article>;
+}
+
+export function AutomationBriefingView() {
+  const { api, schedules, briefings, notify } = useDesk();
+  const [editor, setEditor] = useState<{ id?: string; value?: ScheduleInput }>();
+  const [showWebhook, setWebhook] = useState(false);
+  const [params, setParams] = useState<BriefingInput>({});
+  const [selected, select] = useState<string>();
+  const active = briefings.data?.find(b => b.id === selected) ?? briefings.data?.[0];
+  const center = useRef<HTMLElement>(null);
+  const action = useAction(), generate = useAction();
+  function read(id: string) {
+    select(id);
+    center.current?.scrollIntoView({ block: 'start' });
+  }
+  return <div className="page auto-center stack">
+    <div className="row justify-between"><h1><CalendarClock/>定时自动任务</h1>
+      <button className="primary" onClick={() => setEditor({})}><Plus/>新建定时任务</button>
+    </div>
+    <div className="row justify-between"><h3>精选定时模板</h3>
+      <button className="ghost" onClick={() => center.current?.scrollIntoView()}>前往汇报中心 ↓</button></div>
+    <div className="schedule-templates">
+      {templates.map((item, i) => {
+        const Icon = templateIcons[i]!;
+        const exists = item.kind === 'briefing' && schedules.data?.some(s =>
+          s.kind === item.kind && s.cronExpr === item.cronExpr && !s.projectId && s.name === item.name);
+        return <button key={item.name} disabled={action.busy || exists} onClick={() => {
+          if (item.kind === 'task') return setEditor({ value: item });
+          void action.run(async () => { await api.createSchedule(item); schedules.reload(); notify('已创建 · ' + item.name); });
+        }}>
+          <span className="row"><Icon/>{describeCronZh(item.cronExpr)}</span>
+          <strong>{item.name}</strong>
+          <small>{exists ? '已创建' : item.kind === 'task' ? '选择项目和模型 →' : item.pushWebhook ? '一键创建 · 含 Webhook 推送' : '一键创建 +'}</small>
+        </button>;
+      })}
+    </div>
+    <Notice error={action.error || schedules.error} retry={schedules.reload}/>
+    <section className="panel">
+      {schedules.data?.length ? schedules.data.map(s => <ScheduleCard key={s.id} schedule={s} read={read}
+        edit={value => setEditor({ value, id: s.id })}/>) :
+        <p className="muted p-4">{schedules.loading ? '同步定时任务中…' : '还没有定时任务。选择上方模板，或自定义执行时间。'}</p>}
+    </section>
+    <section id="briefing-center" ref={center} className="panel">
+      <div className="panel-head flex-wrap">
+        <h2><FileText/>每日综合汇报中心</h2>
+        <button onClick={() => setWebhook(true)}><Webhook/>Webhook 推送设置</button>
+      </div>
+      <div className="generate-row">
+        <BriefingFields value={params} change={setParams}/>
+        <button className="primary" disabled={generate.busy} onClick={() => generate.run(async () => {
+          const briefing = await api.generateBriefing(params);
+          select(briefing.id); briefings.reload();
+          notify(params.pushWebhook && briefing.webhookStatus === 'skipped' ? '已生成，Webhook 未启用' : '已生成简报');
+        })}>{generate.busy ? <Loading text="生成中"/> : <><Sparkles/>立即生成简报</>}</button>
+      </div>
+      <Notice error={generate.error || briefings.error} retry={briefings.reload}/>
+      {active ? <div className="report-layout">
+        <div className="report-list scroll">
+          {briefings.data?.map(b => <button key={b.id} aria-pressed={b === active} onClick={() => select(b.id)}>
+            <b>{b.title}</b><small>{b.windowHours} 小时 · 完成 {b.stats.completedTasks} 项</small>
+          </button>)}
+        </div>
+        <Report key={active.id} value={active}/>
+      </div> : <Empty icon={FileText} title={briefings.loading ? '同步简报中…' : '暂无简报'}>选择时间窗，生成本地统计或加上 AI 摘要。</Empty>}
+    </section>
+    {editor && <ScheduleModal {...editor} close={() => setEditor(undefined)}/>}
+    {showWebhook && <BriefingWebhookModal close={() => setWebhook(false)}/>}
+  </div>;
+}

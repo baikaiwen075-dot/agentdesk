@@ -52,8 +52,8 @@ export const HttpProxyRequestSchema = z.object({
   body: JsonValueSchema.optional(),
   idempotencyKey: IdempotencyKeySchema.optional(),
   respondAsync: z.boolean().optional(),
-}).strict().refine(({ method, path }) => method !== 'PATCH' || /^\/api\/v1\/projects\/[^/]+$/.test(path),
-  'PATCH is only supported for project settings');
+}).strict().refine(({ method, path }) => method !== 'PATCH' || /^\/api\/v1\/(?:projects|schedules)\/[^/]+$/.test(path),
+  'PATCH is only supported for project and schedule settings');
 export type HttpProxyRequest = z.infer<typeof HttpProxyRequestSchema>;
 
 export const HttpProxyResponseSchema = z.object({

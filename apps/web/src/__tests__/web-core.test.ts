@@ -5,6 +5,9 @@ import {
   McpServerConfigSchema, type McpServerConfig,
   PROTOCOL_VERSION as version, type AgentEvent, type NodeDescriptor, type PermissionRequest, type Project, type ProviderManifest,
 } from '@agentdesk/shared';
+import { ScheduleModal, cronPreview } from '../components/ScheduleModal';
+import { CockpitView, departmentProgress } from '../views/CockpitView';
+import { AutomationBriefingView, templates } from '../views/AutomationBriefingView';
 import { App } from '../App';
 import { DiffViewer } from '../components/DiffViewer';
 import { McpModal } from '../components/McpModal';
@@ -492,7 +495,7 @@ describe('review and project workflows', () => {
     it('opens the mobile inspector from the queue, shows all tabs and returns via the header', () => {
       const shell = () => MobileShell({ settings: done, register: done });
       const tasks = (find: Find) => {
-        const button = Children.toArray(find('bottom-nav').children)[1];
+        const button = Children.toArray(find('bottom-nav').children)[2];
         if (isValidElement<Control>(button)) button.props.onClick!();
       };
       const open = (find: Find) => find(TaskQueue).open!(completed);
@@ -1123,16 +1126,45 @@ describe('relay readiness', () => {
 });
 
 describe('SSR shell', () => {
-  it('renders all five desktop views in navigation without accessing browser globals', () => {
+  it('groups departments, counts a race once and renders live progress and approval actions', () => {
+    const tasks: Task[] = [
+      { ...task, status: 'completed' },
+      { ...task, id: 'a', status: 'reviewing', raceId: 'r' },
+      { ...task, id: 'b', status: 'reviewing', raceId: 'r' },
+    ];
+    const state: State = { ...initialState, projects: [{ ...project, department: 'operations' }], tasks, pending: [request] };
+    expect(departmentProgress(state, []).at(-1)).toMatchObject({ id: 'operations', percent: 33, completed: 1 });
+    function View() {
+      return createElement(DeskContext.Provider, { value: { ...useDeskModel(''), state } },
+        createElement(CockpitView, { open: vi.fn(), register: vi.fn() }));
+    }
+    const html = renderToStaticMarkup(createElement(View));
+    for (const label of ['基础设施部', 'aria-valuenow="33"', '去审批', '待你决策', '1 待审批 · 1 待审阅']) expect(html).toContain(label);
+    expect(html.match(/采纳方案/g)).toHaveLength(1);
+  });
+
+  it('renders automation templates, briefing controls and three future local triggers', () => {
+    function View() {
+      return createElement(DeskContext.Provider, { value: useDeskModel('') },
+        createElement(AutomationBriefingView), createElement(ScheduleModal, { close: vi.fn() }));
+    }
+    const html = renderToStaticMarkup(createElement(View));
+    for (const label of [...templates.map(t => t.name), '每日综合汇报中心', 'Webhook 推送设置', '最近 7 天',
+      '工作日固定时间', '自定义 Cron', '接下来 3 次触发时间', 'type="time"']) expect(html).toContain(label);
+    expect(cronPreview('30 7 * * *', new Date(2026, 11, 15, 8)).dates.map(d => d.getDate())).toEqual([16, 17, 18]);
+    expect(cronPreview('坏表达式').error).toBeTruthy();
+  });
+
+  it('renders all seven desktop views in navigation without accessing browser globals', () => {
     const html = renderToStaticMarkup(createElement(App));
-    for (const label of ['任务控制台', '计划工作室', '审阅与合并', '资产中心', '用量与节点', '手机预览']) {
+    for (const label of ['驾驶舱', '定时与汇报', '运行中任务', '各部门生产进度', '模型资源池', '快速派单', '任务控制台', '计划工作室', '审阅与合并', '资产中心', '用量与节点', '手机预览']) {
       expect(html).toContain(label);
     }
   });
 
   it('renders mobile approval, task and dispatch navigation', () => {
     const html = renderToStaticMarkup(createElement(App, { initialMobile: true }));
-    for (const label of ['移动导航', '审批', '任务', '派单']) expect(html).toContain(label);
+    for (const label of ['移动导航', '驾驶舱', '审批', '任务', '派单', 'MCP', '最新简报', '立即生成首份简报']) expect(html).toContain(label);
     expect(html).not.toContain('手机预览');
   });
 });

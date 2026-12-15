@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
-import { ArrowLeft, ClipboardList, FolderPlus, Plug, Plus, Settings2, ShieldAlert } from 'lucide-react';
+import { ArrowLeft, ClipboardList, Gauge, FolderPlus, Plug, Plus, Settings2, ShieldAlert } from 'lucide-react';
+import { CockpitView, type CockpitProps } from './CockpitView';
+import { AutomationBriefingView } from './AutomationBriefingView';
 import { McpServers } from './AssetHubView';
 import { Approvals } from '../components/ApprovalCard';
 import { Brand, ConnectionStatus, ProjectPicker } from '../components/Header';
@@ -11,14 +13,28 @@ import { useDesk } from '../lib/desk';
 import { pendingCount } from '../lib/state';
 
 export function MobileShell({ settings, register }: { settings: () => void; register: () => void }) {
-  const { state, project, task } = useDesk();
+  const { state, project, task, dispatch } = useDesk();
   const main = useRef<HTMLElement>(null);
-  const [tab, select] = useState('审批');
+  const [tab, select] = useState('驾驶舱');
   const [detail, inspect] = useState<{ projectId: string; id: string; raceId?: string; report?: boolean }>();
   const showingTask = detail && task && detail.projectId === project?.id &&
     (detail.id === task.id || (detail.raceId === task.raceId && !!task.raceId && !!task.mergedTargetCommit));
   const detailTask = tab === '任务' && showingTask ? task : undefined;
   const count = pendingCount(state);
+  const open: CockpitProps['open'] = (target, selected, requestId) => {
+    if (target === 'automation') return select('定时与汇报');
+    if (target === 'approval') {
+      select('审批');
+      requestAnimationFrame(() => document.getElementById('approval-' + requestId)?.scrollIntoView({ block: 'center' }));
+      return;
+    }
+    select('任务');
+    if (!selected) return;
+    const { id, projectId, raceId } = selected;
+    dispatch({ type: 'project', id: projectId });
+    dispatch({ type: 'task', id });
+    inspect({ id, projectId, raceId, report: target === 'review' && !!selected.reviewSummary });
+  };
   return <div className="mobile">
     <header className="row">
       {detailTask ? <button type="button" className="ghost back" onClick={() => inspect(undefined)}>
@@ -28,7 +44,10 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
       <button className="icon" aria-label="连接设置" onClick={settings}><Settings2/></button>
     </header>
     <main className="mobile-main" ref={main} key={[project?.id, tab, detailTask?.id].join('/')}>
-      {tab === 'MCP' ? <section className="panel scroll"><McpServers/></section> : tab === '审批' ? <Approvals mobile/> : <>
+      {tab === '驾驶舱' ? <CockpitView {...{ register, open }}/> : tab === '定时与汇报' ? <>
+        <button className="ghost" onClick={() => select('驾驶舱')}><ArrowLeft/>返回驾驶舱</button>
+        <AutomationBriefingView/>
+      </> : tab === 'MCP' ? <section className="panel scroll"><McpServers/></section> : tab === '审批' ? <Approvals mobile/> : <>
         {detailTask ? <TaskInspector task={detailTask} mobileScroll={main} reviewRequest={detail?.report ? detail : undefined}/> : <>
           <ProjectPicker register={register}/>
           {!project ? <Empty icon={FolderPlus} title="请先选择项目">
@@ -42,10 +61,10 @@ export function MobileShell({ settings, register }: { settings: () => void; regi
       </>}
     </main>
     <nav className="bottom-nav" aria-label="移动导航">
-      {[{ label: '审批', Icon: ShieldAlert }, { label: '任务', Icon: ClipboardList }, { label: '派单', Icon: Plus },
+      {[{ label: '驾驶舱', Icon: Gauge }, { label: '审批', Icon: ShieldAlert }, { label: '任务', Icon: ClipboardList }, { label: '派单', Icon: Plus },
         { label: 'MCP', Icon: Plug }].map(({ label, Icon }) =>
-        <button key={label} aria-pressed={tab === label} onClick={() => { inspect(undefined); select(label); }}>
-          <Icon/><span>{label}{label === '审批' && <b className={count ? 'amber' : ''}> ({count})</b>}</span>
+        <button key={label} aria-pressed={tab === label || (label === '驾驶舱' && tab === '定时与汇报')} onClick={() => { inspect(undefined); select(label); }}>
+          <Icon/><span>{label}{label === '审批' && <b className={count ? 'amber' : ''}> ({count > 99 ? '99+' : count})</b>}</span>
         </button>)}
     </nav>
   </div>;

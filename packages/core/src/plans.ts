@@ -30,7 +30,7 @@ export const DispatchPlanSchema = z.object({
   ...execution, defaultProviderId: provider.optional(), roleProfileId: text.optional(),
 }).strict();
 export const DispatchTaskSchema = SubTaskSpecSchema.omit({ id: true, dependsOn: true }).extend({
-  ...execution, projectId: text, providerId: provider, writeScope: SubTaskSpecSchema.shape.writeScope.default([]),
+  ...execution, department: ProjectSchema.shape.department, projectId: text, providerId: provider, writeScope: SubTaskSpecSchema.shape.writeScope.default([]),
 });
 export const DispatchRaceSchema = DispatchTaskSchema.omit({ providerId: true }).extend({
   providerIds: z.array(provider).min(2).refine(ids => new Set(ids).size === ids.length, 'Select distinct providers to race'),

@@ -64,6 +64,7 @@ describe('relay frames and HTTP tunnel', () => {
         body: { projectId: 'p', title: 'race', prompt: 'edit', providerIds: ['codex', 'claude-code'] } },
       { method: 'POST', path: path + '/r/adopt', idempotencyKey: 'adopt', respondAsync: true,
         body: { winnerTaskId: 'winner', strategy: 'squash', cleanupLosers: false } },
+      { method: 'PATCH', path: '/api/v1/schedules/s', body: { enabled: false } },
       { method: 'PATCH', path: '/api/v1/projects/p',
         body: { autoReviewLoop: false, autoReviewMaxRounds: null, fallbackProviderIds: [] } },
     ];

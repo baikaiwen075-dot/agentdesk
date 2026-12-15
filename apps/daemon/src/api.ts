@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fastify';
 import { z } from 'zod';
 import {
+  BriefingWebhookConfigSchema, CreateScheduleSchema, GenerateBriefingSchema, SchedulePatchSchema,
   AgentDeskError, parseMcpImport, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
@@ -43,6 +44,7 @@ const projectPatch = ProjectSchema.pick({
   name: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true,
   autoReviewLoop: true, fallbackProviderIds: true,
 }).partial().extend({
+  department: ProjectSchema.shape.department.nullable(),
   autoReviewProviderId: ProjectSchema.shape.autoReviewProviderId.nullable(),
   autoReviewMaxRounds: ProjectSchema.shape.autoReviewMaxRounds.nullable(),
 });
@@ -77,7 +79,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
   app.get('/operations/:id', async req => operations.get(pathId(req)));
   function action(
     path: string, status: number, work: (req: FastifyRequest) => unknown,
-    options: { dispatch?: boolean; background?: 'operation' | 'task' } = {},
+    options: { dispatch?: boolean; background?: 'operation' | 'task' | 'plan' } = {},
   ) {
     app.post(path, options.dispatch ? dispatch : {}, async (req, reply) => {
       const long = options.background === 'task' ? { taskId: pathId(req) } : options.background ? {} : undefined;
@@ -123,6 +125,42 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     return reply.code(204).send();
   });
 
+  app.get('/schedules', async req => store.listSchedules(projectFilter.strict().parse(req.query).projectId));
+  action('/schedules', 201, req => orchestrator.createSchedule(CreateScheduleSchema.parse(req.body)), { dispatch: true });
+  app.put('/schedules/:id', async req => {
+    const input = SchedulePatchSchema.parse(req.body);
+    // Older relays only proxy PUT for schedules. Allow a toggle without resubmitting a stale definition.
+    const replace = input.kind !== undefined && input.name !== undefined && input.cronExpr !== undefined;
+    return orchestrator.updateSchedule(pathId(req), input, replace);
+  });
+  app.patch('/schedules/:id', async req => orchestrator.updateSchedule(pathId(req), SchedulePatchSchema.parse(req.body)));
+  app.delete('/schedules/:id', async (req, reply) => {
+    empty.parse(req.body);
+    orchestrator.deleteSchedule(pathId(req));
+    return reply.code(204).send();
+  });
+  action('/schedules/:id/run', 202, req => {
+    empty.parse(req.body);
+    return orchestrator.runScheduleNow(pathId(req));
+  }, { dispatch: true, background: 'plan' });
+
+  app.get('/briefings', async req => {
+    const { projectId, limit } = projectFilter.extend({ limit: z.coerce.number().int().min(1).max(200).optional() })
+      .strict().parse(req.query);
+    return store.listBriefings(projectId, limit);
+  });
+  action('/briefings/generate', 201, req => orchestrator.generateBriefing(GenerateBriefingSchema.parse(req.body ?? {})),
+    { dispatch: true, background: 'plan' });
+  app.delete('/briefings/:id', async (req, reply) => {
+    empty.parse(req.body);
+    if (!store.deleteBriefing(pathId(req))) throw new AgentDeskError('NOT_FOUND', 'Briefing not found');
+    return reply.code(204).send();
+  });
+  app.get('/briefings/webhook', async () => store.getBriefingWebhook() ?? null);
+  app.put('/briefings/webhook', async req => store.setBriefingWebhook(BriefingWebhookConfigSchema.parse(req.body)));
+  action('/briefings/webhook/test', 200, req => orchestrator.testBriefingWebhook(
+    empty.safeParse(req.body).success ? undefined : BriefingWebhookConfigSchema.parse(req.body)));
+
   app.get('/plans', async (req) => store.listPlans(projectFilter.strict().parse(req.query).projectId));
   action('/plans', 201, req => orchestrator.createPlan(CreatePlanSchema.parse(req.body)));
   action('/plans/generate', 201, req => orchestrator.generatePlanWithPlanner(GeneratePlanSchema.parse(req.body)),
@@ -148,6 +186,10 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     return taskView(task);
   }, { dispatch: true });
   app.get('/tasks/:id', async (req) => taskView(store.requireTask(pathId(req))));
+  app.patch('/tasks/:id', async req => {
+    const { department } = z.object({ department: ProjectSchema.shape.department.unwrap().nullable() }).strict().parse(req.body);
+    return taskView(store.updateTask(pathId(req), { department: department ?? undefined }));
+  });
   app.delete('/tasks/:id', async (req, reply) => {
     empty.parse(req.body);
     const { cleanup } = z.object({ cleanup: z.enum(['0', '1', 'true', 'false']).optional() }).strict().parse(req.query);

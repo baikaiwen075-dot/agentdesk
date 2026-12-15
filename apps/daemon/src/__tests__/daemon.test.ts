@@ -14,6 +14,45 @@ import { createDaemonServer, relayConfig, relayFromEnv } from '../index.js';
 const timeout = { timeout: 20_000, interval: 50 };
 const providers = [mock, reviewer, contributor];
 
+describe('schedules and daily briefings', () => {
+  it('manages, triggers and lists scoped records and protects webhook credentials', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    const app = await createDaemonServer({ providers, dataDir: temporaryDirectory(), schedulerIntervalMs: 0,
+      fetchImpl, resolveSecret: () => 'expanded-value' });
+    const send = (method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, payload?: object) =>
+      app.inject({ method, url: '/api/v1/' + path, payload });
+    try {
+      const project = await send('POST', 'projects', { id: 'p', name: '测试', repoPath: '/repo', department: 'admin' });
+      expect(project.json().department).toBe('admin');
+      expect((await send('PATCH', 'projects/p', { department: 'content' })).json().department).toBe('content');
+      const body = { projectId: 'p', name: '早报', kind: 'briefing', cronExpr: '30 7 * * *' };
+      const created = await send('POST', 'schedules', body);
+      expect(created.statusCode).toBe(201);
+      const path = 'schedules/' + created.json().id;
+      expect((await send('GET', 'schedules?projectId=p')).json()).toEqual([created.json()]);
+      expect((await send('PATCH', path, { enabled: false })).json().enabled).toBe(false);
+      expect((await send('PUT', path, { ...body, name: '日报' })).json().name).toBe('日报');
+      expect((await send('PUT', path, { enabled: false })).json()).toMatchObject({ name: '日报', enabled: false });
+      const run = await send('POST', path + '/run', {});
+      expect(run.statusCode).toBe(202);
+      expect(run.json().lastStatus).toBe('succeeded');
+      const hook = 'briefings/webhook';
+      expect((await send('PUT', hook, { enabled: true, kind: 'generic', url: 'https://example.test?token=raw' })).statusCode).toBe(400);
+      const config = { enabled: true, kind: 'generic', url: 'https://example.test/?key=${secret:KEY}' };
+      expect((await send('PUT', hook, config)).statusCode).toBe(200);
+      expect((await send('POST', hook + '/test', {})).json().webhookStatus).toBe('sent');
+      expect((await send('GET', hook)).json()).toEqual(config);
+      const briefing = await send('POST', 'briefings/generate', { projectId: 'p', windowHours: 168, pushWebhook: true });
+      expect(briefing.statusCode).toBe(201);
+      expect(briefing.json().webhookStatus).toBe('sent');
+      expect(briefing.body).not.toContain('expanded-value');
+      expect((await send('GET', 'briefings?projectId=p&limit=1')).json()).toEqual([briefing.json()]);
+      expect((await send('DELETE', 'briefings/' + briefing.json().id)).statusCode).toBe(204);
+      expect((await send('DELETE', path)).statusCode).toBe(204);
+    } finally { await app.close(); }
+  });
+});
+
 describe('Cloudflare Access relay configuration', () => {
   const base = { url: 'wss://desk.example.com', token: 'daemon' };
   const idKey = 'AGENTDESK_CF_ACCESS_CLIENT_ID';

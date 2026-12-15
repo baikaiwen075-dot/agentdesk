@@ -117,9 +117,12 @@ export function useDeskModel(token: string) {
   const [revision, bump] = useReducer((n: number) => n + 1, 0);
   const [loading, setLoading] = useState(true);
   const [toast, notify] = useState('');
+  const knownTasks = useRef(new Set<string>());
   const snapshotBuffer = useRef<Push[] | null>(null);
   const eventBuffer = useRef<{ id: string; events: AgentEvent[] } | null>(null);
   const cursor = useRef<{ id: string; seq: number } | null>(null);
+  const schedules = useResource('schedules', api.schedules, revision, 15_000);
+  const briefings = useResource('briefings', api.briefings, revision, 30_000);
   const library = useResource('assets', api.assets, revision);
   const tasks = useMemo(() => projectTasks(state), [state.tasks, state.projectId]);
   const task = selectedTask(state, tasks);
@@ -129,6 +132,14 @@ export function useDeskModel(token: string) {
       if (frame.operation.status !== 'running') bump();
       return;
     }
+    if (frame.type === 'task_updated' && !knownTasks.current.has(frame.task.id)) {
+      knownTasks.current.add(frame.task.id);
+      // Strict older relays cannot forward the department key on a task frame.
+      if (frame.task.department === undefined) void api.task(frame.task.id).then(task => {
+        if (task.department) dispatch({ type: 'department', id: task.id, department: task.department });
+      }).catch(() => { /* A deletion can race this read. The next snapshot also restores metadata. */ });
+    }
+    if (frame.type === 'task_deleted') knownTasks.current.delete(frame.taskId);
     if (frame.type === 'task_deleted' && eventBuffer.current?.id === frame.taskId) {
       eventBuffer.current = null;
       cursor.current = null;
@@ -140,7 +151,7 @@ export function useDeskModel(token: string) {
       if (events.length > 600) events.shift();
     }
     dispatch(frame);
-  }, []);
+  }, [api]);
 
   const refresh = useCallback(async () => {
     const concurrent: Push[] = [];
@@ -151,6 +162,7 @@ export function useDeskModel(token: string) {
       setErrors(previous => ({ ...previous, [key]: error }));
       if (key === 'projects') setLoading(false);
       if (error) return;
+      if (snapshot.tasks) knownTasks.current = new Set(snapshot.tasks.map(t => t.id));
       const replay = concurrent.filter(frame => (key === 'tasks' || key === 'pending') && frame.type === 'task_deleted'
         || key === 'tasks' && frame.type === 'task_updated'
         || key === 'nodes' && frame.type === 'node_heartbeat'
@@ -219,7 +231,7 @@ export function useDeskModel(token: string) {
 
   return {
     api, state, connection, syncError, errors, wsError, eventError, loading, refresh, reconnect, revision, dispatch, push,
-    library, assets: library.data ?? emptyAssets, project: selectedProject(state), tasks, task, toast, notify,
+    schedules, briefings, library, assets: library.data ?? emptyAssets, project: selectedProject(state), tasks, task, toast, notify,
   };
 }
 

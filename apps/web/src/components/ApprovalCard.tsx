@@ -27,7 +27,7 @@ export function ApprovalCard({ request, mobile = false }: { request: PermissionR
       }
     });
   }
-  return <article className="approval stack">
+  return <article id={'approval-' + request.id} className="approval stack">
     <div className="row">
       <span className={'pill ' + request.risk}>{({ low: '低', medium: '中', high: '高' })[request.risk]}风险</span>
       <code>{request.action}</code><time className="ml-auto">{clock(request.timestamp)}</time>
