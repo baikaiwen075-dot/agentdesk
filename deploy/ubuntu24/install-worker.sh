@@ -27,7 +27,7 @@ umask 022
 pnpm run build
 [[ -s apps/daemon/dist/worker-cli.js && -s apps/relay/dist/cli.js ]] || fail 'Build output incomplete.'
 
-sudo -v
+sudo true
 if ! sudo test -f /etc/agentdesk/relay.env; then
   fail 'Run install-relay.sh first to provision the local relay and its client credentials.'
 fi

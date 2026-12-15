@@ -59,7 +59,7 @@ relay_origin() {
     }
   ' "$1"
 }
-sudo -v
+sudo true
 sudo install -d -m 0700 -o root -g root /etc/agentdesk
 if sudo test -e "$env_file"; then
   sudo chmod 0600 "$env_file"
