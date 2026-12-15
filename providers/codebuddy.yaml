@@ -1,0 +1,21 @@
+id: codebuddy
+displayName: CodeBuddy Code (WorkBuddy)
+tier: L1
+acp:
+  transport: stdio
+  npmPackage: '@tencent-ai/codebuddy-code'
+  command: codebuddy
+  args: ['--acp']
+headless:
+  command: codebuddy
+  args: ['--print', '--output-format', stream-json]
+configTargets:
+  rulesFile: AGENTS.md
+  skillsDir: .agents/skills
+  mcpFormat: claude-json
+defaults:
+  billingMode: subscription
+  dataPolicy: private
+probe:
+  command: codebuddy
+  args: ['--version']

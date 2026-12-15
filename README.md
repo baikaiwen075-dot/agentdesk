@@ -73,6 +73,7 @@ Mobile PWA ── HTTPS / WSS ────────────────�
 | `gemini-cli` | `gemini --acp` | `GEMINI.md` | `gemini-json` |
 | `deepseek-harness` | `dsh --profile acp` | `AGENTS.md` | `dsh-cordis-yaml` |
 | `muse-code` | `muse-code-acp` | `AGENTS.md` | `muse-json` |
+| `codebuddy` | `codebuddy --acp`（腾讯 CodeBuddy Code / WorkBuddy） | `AGENTS.md` | `claude-json`（`.mcp.json`） |
 
 Add an ACP provider with a uniquely named manifest in `providers/`. Commands and arguments are separate fields. The headless command receives the prompt as one final argument. MCP stdio servers declare an explicit environment map. Secret values use references such as `${secret:API_KEY}`.
 

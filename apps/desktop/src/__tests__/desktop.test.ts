@@ -94,7 +94,7 @@ describe('in-process desktop daemon', () => {
       expect(status.mode).toBe('hosted');
       const api = status.url + '/api/v1/';
       expect(await (await fetch(api + 'health')).json()).toEqual({ ok: true, version: PROTOCOL_VERSION, nodeId: 'local-win' });
-      expect(await (await fetch(api + 'providers')).json()).toHaveLength(6);
+      expect(await (await fetch(api + 'providers')).json()).toHaveLength(7);
       // CI runs tests before the first Vite build.
       if (existsSync(join(paths.webDistDir, 'index.html'))) {
         expect(await (await fetch(status.url!)).text()).toContain('id="root"');

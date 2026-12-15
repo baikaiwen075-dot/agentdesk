@@ -56,12 +56,12 @@ describe('provider manifests and discovery', () => {
       expect(price?.inputUsd).toBeGreaterThan(0);
       expect(price?.outputUsd).toBeGreaterThan(0);
     }
-    for (const provider of providers.filter((p) => ['antigravity-cli', 'claude-code', 'gemini-cli'].includes(p.id))) {
+    for (const provider of providers.filter((p) => ['antigravity-cli', 'claude-code', 'codebuddy', 'gemini-cli'].includes(p.id))) {
       expect(provider.headless?.args).toEqual(expect.arrayContaining(['--output-format', 'stream-json']));
     }
     const results = await probeAllProviders(providers);
     expect(Object.keys(results)).toEqual([
-      'antigravity-cli', 'claude-code', 'codex', 'deepseek-harness', 'gemini-cli', 'muse-code',
+      'antigravity-cli', 'claude-code', 'codebuddy', 'codex', 'deepseek-harness', 'gemini-cli', 'muse-code',
     ]);
     for (const result of Object.values(results)) {
       expect(typeof result.available).toBe('boolean');

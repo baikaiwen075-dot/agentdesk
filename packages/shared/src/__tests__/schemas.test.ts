@@ -333,6 +333,7 @@ describe('shipped YAML manifests', () => {
     ['gemini-cli', 'gemini', ['--acp'], undefined, 'GEMINI.md', '.agents/skills', 'gemini-json'],
     ['deepseek-harness', 'dsh', ['--profile', 'acp'], undefined, 'AGENTS.md', '.agents/skills', 'dsh-cordis-yaml'],
     ['muse-code', 'muse-code-acp', [], '@bex-co/muse-code-acp', 'AGENTS.md', '.agents/skills', 'muse-json'],
+    ['codebuddy', 'codebuddy', ['--acp'], '@tencent-ai/codebuddy-code', 'AGENTS.md', '.agents/skills', 'claude-json'],
   ] as const)('ships the L1 adapter and configuration targets for %s', (id, command, args, npmPackage, rulesFile, skillsDir, mcpFormat) => {
     const manifest = readManifest(id + '.yaml');
     expect(manifest.tier).toBe('L1');
