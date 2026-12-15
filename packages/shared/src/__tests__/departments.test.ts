@@ -1,0 +1,18 @@
+import { expect, it } from 'vitest';
+import {
+  DEPARTMENT_PACKS, McpAssetSchema, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, WorkspaceModeSchema,
+} from '../index.js';
+
+it('ships four complete, internally consistent department packs', () => {
+  expect(DEPARTMENT_PACKS.map(pack => pack.id)).toEqual(['software', 'intelligence', 'learning', 'content']);
+  for (const pack of DEPARTMENT_PACKS) {
+    expect(WorkspaceModeSchema.parse(pack.recommendedWorkspaceMode)).toBe(pack.id === 'software' ? 'git_worktree' : 'folder_artifacts');
+    expect(pack.taskTemplates).toHaveLength(2);
+    expect(RuleAssetSchema.parse(pack.rule).id).toBe('dept-' + pack.id + '-rule');
+    expect(RoleProfileSchema.parse(pack.profile)).toMatchObject({
+      id: 'dept-' + pack.id + '-profile', ruleIds: [pack.rule.id], skillIds: [], mcpServerIds: pack.mcpIds,
+      permissionPolicy: { low: 'allow', medium: 'ask', high: 'deny' },
+    });
+    expect(pack.mcps.map(server => McpAssetSchema.parse(McpServerConfigSchema.parse(server)).id)).toEqual(pack.mcpIds);
+  }
+});

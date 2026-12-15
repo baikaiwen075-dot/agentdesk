@@ -1,5 +1,5 @@
 import type {
-  BriefingInput, BriefingWebhookConfig, DepartmentId, ScheduleInput, StoredBriefing, StoredSchedule,
+  TaskArtifactFile, TaskArtifactContent, BriefingInput, BriefingWebhookConfig, DepartmentId, ScheduleInput, StoredBriefing, StoredSchedule,
   AgentEvent, ApprovalRecord, CostSummary, DiscoveredMcpServer, McpServerConfig, NodeDescriptor, PermissionDecision,
   OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
   RepositoryInspection, SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
@@ -10,7 +10,7 @@ export type Health = { ok: boolean; version: typeof PROTOCOL_VERSION; nodeId: No
 export type NewProject = Pick<Project, 'name' | 'repoPath'> & Partial<Project> & { initGit?: boolean };
 export type AutomationOptions = Pick<Project, 'autoReviewLoop' | 'autoReviewMaxRounds' | 'fallbackProviderIds'>;
 export type ReviewOptions = AutomationOptions & { autoReviewProviderId?: string | null };
-export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot'>>
+export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot' | 'workspaceMode'>>
   & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null; department?: DepartmentId | null };
 export interface Execution { verifyCommand?: string[]; budgetLimitUsd?: number }
 export interface Task extends TaskRecord, Execution, AutomationOptions {
@@ -191,6 +191,10 @@ export function createApi(token = '') {
     deleteTask: (id: string, cleanup = false) => request<void>(taskPath(id) + (cleanup ? '?cleanup=1' : ''), 'DELETE'),
     events: (id: string, filter: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
       request<TaskEvent[]>(taskPath(id) + '/events' + query({ ...filter, limit: filter.limit ?? 200 })),
+    artifacts: (id: string) => request<{ files: TaskArtifactFile[]; archivedDir?: string }>(taskPath(id) + '/artifacts'),
+    artifactContent: (id: string, path: string) => request<TaskArtifactContent>(taskPath(id) + '/artifacts/content' + query({ path })),
+    artifactChunk: (id: string, path: string, offset: number) =>
+      request<{ sizeBytes: number; updatedAt: string; base64: string }>(taskPath(id) + '/artifacts/download' + query({ path, offset })),
     diff: (id: string) => request<Diff>(taskPath(id) + '/diff'),
     prompt: (id: string, prompt: string, options?: ReviewOptions & { providerId?: string }) =>
       request<{ queued: true; mode?: 'queued' | 'revise' }>(taskPath(id) + '/prompt', 'POST', { prompt, ...options }),
@@ -206,6 +210,9 @@ export function createApi(token = '') {
       request<{ pending: PermissionRequest[]; history: Approval[] }>('/approvals' + query({ taskId, status: 'pending' })),
     decide: (id: string, data: Decision) =>
       request<Approval>('/approvals/' + segment(id) + '/decide', 'POST', data),
+    installDepartment: (id: DepartmentId) =>
+      request<{ departmentId: DepartmentId; rule: RuleAsset; mcps: McpServerConfig[]; profile: RoleProfile }>(
+        '/departments/' + segment(id) + '/install', 'POST', {}),
     assets: () => request<Assets>('/assets'),
     discoverMcps: () => request<{ discovered: DiscoveredMcpServer[] }>('/assets/mcps/discover'),
     saveAsset: <G extends WritableGroup>(group: G, value: Asset<G>, createOnly = false) =>

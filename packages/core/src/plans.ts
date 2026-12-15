@@ -73,9 +73,11 @@ export function parsePlannerResponse(response: string, input: z.infer<typeof Gen
   });
 }
 
-export function contractBrief(spec: PlanSpec | undefined, scope: string[]) {
+export function contractBrief(spec: PlanSpec | undefined, scope: string[], artifacts = false) {
   return [
     '## Task contract', 'Write scope: ' + JSON.stringify(scope),
+    ...(artifacts ? ['references/ 是只读项目资料，请跳过 references/outputs/ 和隐藏配置。禁止修改或删除原件。'
+      + '所有交付物（.md、.html、.svg、.json 等）请使用相对路径写在当前工作目录，不能写入 references/。无需 Git 提交。'] : []),
     ...(spec?.sharedContracts.map((c) => '- ' + c.description + ' (' + c.paths.join(', ') + ')') ?? []),
   ].join('\n');
 }

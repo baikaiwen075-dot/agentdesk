@@ -65,12 +65,12 @@ export function MissionControlView({ register, dispatchTask, plan, review }: {
     <TaskQueue open={(t, report) => requestReview(report ? { id: t.id } : undefined)}/>
     {task ? <TaskInspector key={task.id} task={task} review={review} reviewRequest={reviewRequest}/> :
       <section className="panel flex flex-col min-h-0">
-        <div className="panel-head"><h2><Workflow/>任务工作台</h2>{project && <span className="pill"><GitBranch/>{project.defaultBranch}</span>}</div>
+        <div className="panel-head"><h2><Workflow/>任务工作台</h2>{project && <span className="pill">{project.workspaceMode === 'folder_artifacts' ? '知识库 / 产出物' : <><GitBranch/>{project.defaultBranch}</>}</span>}</div>
         <div className="welcome scroll">
           <Topology/>
           <h1>{loading ? '正在同步工作区' : syncError ? '等待连接 daemon' : project ? '派发第一个任务' : '注册第一个项目'}</h1>
           <p>{syncError ? '请检查 daemon 服务与访问令牌' : project ? '直接派发任务，或用 AI 将目标拆分为并行子任务。' :
-            '连接本地 Git 仓库，让多个 Agent 在独立的 Worktree 中协作。'}</p>
+            '连接 Git 仓库或本地资料文件夹，让多个 Agent 在独立工作区中协作。'}</p>
           <div className="row justify-center flex-wrap">
             {loading || retry ? <Loading/> : syncError ? <button onClick={async () => {
               setRetry(true); await refresh(); setRetry(false);

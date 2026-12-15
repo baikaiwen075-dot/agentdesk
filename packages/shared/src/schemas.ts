@@ -298,7 +298,21 @@ export const DEPARTMENT_LABELS: Record<DepartmentId, string> = {
   content: '内容生产部', operations: '基础设施部', admin: '行政事务部',
 };
 
+export const WorkspaceModeSchema = z.enum(['git_worktree', 'folder_artifacts']);
+export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
+export const ArtifactKindSchema = z.enum(['markdown', 'html', 'svg', 'json', 'text', 'other']);
+export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
+export const TaskArtifactFileSchema = z.object({
+  path: relativePath, kind: ArtifactKindSchema, sizeBytes: count, updatedAt: timestamp,
+}).strict();
+export type TaskArtifactFile = z.infer<typeof TaskArtifactFileSchema>;
+export const TaskArtifactContentSchema = TaskArtifactFileSchema.extend({
+  content: z.string(), truncated: z.boolean(),
+}).strict();
+export type TaskArtifactContent = z.infer<typeof TaskArtifactContentSchema>;
+
 export const ProjectSchema = z.object({
+  workspaceMode: WorkspaceModeSchema.optional(),
   department: DepartmentIdSchema.optional(),
   ...automation,
   id: text,

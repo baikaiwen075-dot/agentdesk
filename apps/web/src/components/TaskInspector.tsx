@@ -5,6 +5,7 @@ import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { summarizeReviewFindings } from '../lib/reviewFix';
 import { active, statusText, tokens } from '../lib/state';
+import { ArtifactPreview, hasPreview, useArtifacts } from './ArtifactPreview';
 import { DiffViewer } from './DiffViewer';
 import { ReviewFixModal } from './ReviewFixModal';
 import { ReviewTranslation } from './ReviewTranslation';
@@ -114,7 +115,7 @@ function ReviewReport({ task, findings, review, action }: {
           setCopied(true);
         })}><Copy/>{copied ? '已复制' : '复制审阅意见'}</button>
         {task.status === 'reviewing' && review &&
-          <button type="button" className="primary" onClick={review}><FileSearch/>去审阅与合并修复</button>}
+          <button type="button" className="primary" onClick={review}><FileSearch/>{project?.workspaceMode === 'folder_artifacts' ? '去审阅与归档' : '去审阅与合并修复'}</button>}
         {task.status === 'completed' && project &&
           <button type="button" className="primary" onClick={() => setFixing(task)}><Wrench/>按审阅意见新建修复任务</button>}
       </div>
@@ -134,7 +135,7 @@ function Contract({ task }: { task: Task }) {
     ['赛马 ID', task.raceId], ['自动审阅', task.autoReviewProviderId], ['备选顺位', task.fallbackProviderIds?.join(' → ') || undefined],
     ['计划目标', plan.data?.objective],
     ...(plan.data?.spec.sharedContracts.map(c => ['共享契约 · ' + c.id, c.description + '\n' + c.paths.join('\n')]) ?? []),
-    ['角色包', task.roleProfileId ?? '默认权限策略'], ['Worktree', task.worktreePath], ['分支', task.branchName],
+    ['角色包', task.roleProfileId ?? '默认权限策略'], [task.branchName ? 'Worktree' : '工作区', task.worktreePath], ['分支', task.branchName],
     ['写入范围', task.writeScope.join('\n') || '未指定'], ['验证命令', JSON.stringify(task.verifyCommand)],
     ['预算 USD', task.budgetLimitUsd ?? '不限'], ['创建时间', new Date(task.createdAt).toLocaleString()],
     ['任务指令', task.prompt], ['交叉审阅', task.reviewSummary],
@@ -155,7 +156,7 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
     [spec.command, ...spec.args].map(quote).join(' ') : 'cd ' + quote(spec.cwd) + ' && ' + [spec.command, ...spec.args].map(quote).join(' ');
   return <Modal title="终端命令" close={close}>
     <div className="stack">
-      <p>在执行节点的 {windows ? 'PowerShell' : 'Shell'} 中运行以下命令进入 Worktree。</p>
+      <p>在执行节点的 {windows ? 'PowerShell' : 'Shell'} 中运行以下命令进入工作区。</p>
       <textarea className="mono" readOnly rows={5} value={command} onFocus={e => e.target.select()}/>
       <button className="primary" disabled={busy} onClick={() => run(async () => {
         if (!navigator.clipboard) throw new Error('剪贴板不可用，请手动复制');
@@ -167,22 +168,29 @@ function TerminalBox({ spec, close }: { spec: Terminal; close: () => void }) {
   </Modal>;
 }
 
-const tabs = ['进度流', '实时 Diff', '契约与信息'] as const;
-const reviewTabs = ['进度流', '实时 Diff', '审阅报告', '契约与信息'] as const;
+type Tab = '进度流' | '实时 Diff' | '产出物预览' | '审阅报告' | '契约与信息';
 export function TaskInspector({ task, review, mobileScroll, reviewRequest }: InspectorProps & {
   review?: () => void; reviewRequest?: { id: string };
 }) {
-  const { api, refresh, notify, tasks } = useDesk();
+  const { api, refresh, notify, tasks, project } = useDesk();
+  const folder = project?.workspaceMode === 'folder_artifacts';
+  const artifacts = useArtifacts(task);
+  const tabs: Tab[] = ['进度流'];
+  if (folder || hasPreview(artifacts)) tabs.push('产出物预览');
+  tabs.push('实时 Diff');
+  if (task.reviewSummary) tabs.push('审阅报告');
+  tabs.push('契约与信息');
   const mobile = !!mobileScroll;
   const hasPeers = !!task.raceId && tasks.some(t => t.raceId === task.raceId && t.id !== task.id);
   const findings = useMemo(() => summarizeReviewFindings(task.reviewSummary, task.reviewSeverity),
     [task.reviewSummary, task.reviewSeverity]);
-  const [selected, setTab] = useState<typeof reviewTabs[number]>(reviewRequest?.id === task.id ? '审阅报告' : '进度流');
+  const [selected, setTab] = useState<Tab | undefined>(reviewRequest?.id === task.id ? '审阅报告' : undefined);
   // A new queue click can target the already mounted inspector. Keep its draft intact.
   useEffect(() => {
     if (reviewRequest?.id === task.id) setTab('审阅报告');
   }, [reviewRequest, task.id]);
-  const tab = selected === '审阅报告' && !task.reviewSummary ? '进度流' : selected;
+  const tab = selected && tabs.includes(selected) ? selected :
+    folder && ['completed', 'reviewing'].includes(task.status) ? '产出物预览' : '进度流';
   const inspectReview = () => changeTab('审阅报告');
   const head = useRef<HTMLDivElement>(null);
   const action = useAction();
@@ -193,7 +201,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
   const { canPrompt, canOpenTerminal } = task;
   const promptHint = !canPrompt ? '当前没有可追加指令的执行会话'
     : mobile ? (task.status === 'reviewing' ? '输入修改意见…' : '追加指令…')
-    : task.status === 'reviewing' ? '输入修改意见，直接在当前 Worktree 原地继续修改…  Ctrl + Enter 发送'
+    : task.status === 'reviewing' ? '输入修改意见，直接在当前工作区原地继续修改…  Ctrl + Enter 发送'
     : '追加指令…  Ctrl + Enter 发送';
   function changeTab(next: typeof tab) {
     if (next === tab) return;
@@ -211,7 +219,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
       const res = await api.prompt(task.id, prompt.trim());
       setPrompt('');
       await refresh();
-      notify(res.mode === 'revise' ? '已启动原地修改（复用当前 Worktree）' : '已将追加指令放入队列');
+      notify(res.mode === 'revise' ? '已启动原地修改（复用当前工作区）' : '已将追加指令放入队列');
     });
   }
   return <section className="panel inspector">
@@ -227,7 +235,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
             onClick={() => run(async () => setTerminal(await api.terminal(task.id)))}>
             <TerminalSquare/>终端命令</button>
           <button disabled={(!hasPeers && task.status !== 'reviewing') || busy} onClick={review}>
-            <FileSearch/>{hasPeers ? '赛马对比' : '交叉审阅'}</button>
+            <FileSearch/>{hasPeers ? '赛马对比' : folder && task.status === 'reviewing' ? '审阅与归档' : '交叉审阅'}</button>
         </>}
         {active(task) ? (review && <button className="danger ml-auto" disabled={busy} onClick={() => {
           if (confirm('确定取消任务「' + task.title + '」？')) void run(async () => {
@@ -239,7 +247,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
           title={hasPeers && task.mergedTargetCommit ? '请先删除落选方案' : undefined}
           disabled={busy || !!(hasPeers && task.mergedTargetCommit)} onClick={() => {
           const cleanup = !!task.canOpenTerminal && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit));
-          const warning = task.status === 'reviewing' && cleanup
+          const warning = folder && cleanup ? '确认删除任务及未归档的临时产出物？项目资料和已有归档会保留。' : task.status === 'reviewing' && cleanup
             ? '该任务包含尚未合并的代码改动，确定删除任务并丢弃其 Worktree 与任务分支？'
             : cleanup
               ? '确定删除任务「' + task.title + '」并清理其临时 Worktree？'
@@ -253,7 +261,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
         {busy && <Loading text="处理中"/>}
       </div>
     </div>
-    <Tabs tabs={task.reviewSummary ? reviewTabs : tabs} current={tab} onChange={changeTab}/>
+    <Tabs tabs={tabs} current={tab} onChange={changeTab}/>
     <Notice error={error}/>
     {tab === '进度流' && <Timeline task={task} mobileScroll={mobileScroll}>
       {task.reviewSummary && findings.verdict === 'NEEDS_FIX' ? <section className="review-callout">
@@ -264,10 +272,11 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
         <button type="button" onClick={inspectReview}>查看全部审阅意见 →</button>
       </section> : translation}
     </Timeline>}
+    {tab === '产出物预览' && <ArtifactPreview key={task.id} task={task} resource={artifacts}/>}
     {tab === '实时 Diff' && <DiffViewer task={task} mobile={mobile}/>}
     {tab === '审阅报告' && <ReviewReport task={task} findings={findings} review={review} action={action}/>}
     {tab === '契约与信息' && <Contract task={task}/>}
-    {(mobile || tab === '审阅报告' ? canPrompt : review) && <div className="composer">
+    {(mobile || tab === '审阅报告' || tab === '产出物预览' ? canPrompt : review) && <div className="composer">
       <textarea rows={mobile ? 1 : 2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
         title={promptHint} placeholder={promptHint} onKeyDown={e => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {

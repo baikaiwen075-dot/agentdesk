@@ -2,7 +2,7 @@ import { Children, createElement, createRef, isValidElement, useState, type Reac
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  McpServerConfigSchema, type McpServerConfig,
+  DEPARTMENT_PACKS, McpServerConfigSchema, type McpServerConfig,
   PROTOCOL_VERSION as version, type AgentEvent, type NodeDescriptor, type PermissionRequest, type Project, type ProviderManifest,
 } from '@agentdesk/shared';
 import { ScheduleModal, cronPreview } from '../components/ScheduleModal';
@@ -13,6 +13,7 @@ import { CommandModal, commandShortcut } from '../components/CommandModal';
 import { Sidebar } from '../components/Sidebar';
 import { ThemeButton, views } from '../components/Header';
 import { readTheme, storeTheme, useTheme } from '../lib/theme';
+import { ArtifactBody } from '../components/ArtifactPreview';
 import { DiffViewer } from '../components/DiffViewer';
 import { McpModal } from '../components/McpModal';
 import { AssetHubView } from '../views/AssetHubView';
@@ -536,6 +537,69 @@ describe('review and project workflows', () => {
     expect(parseReviewVerdictTag('> [VERDICT: PASS]')).toBeUndefined();
     expect(parseReviewVerdictTag('[VERDICT: PASS]\r\n [verdict: needs_fix] ')).toBe('NEEDS_FIX');
     expect(parseReviewVerdictTag('[VERDICT: NEEDS_FIX]\n[VERDICT: PASS]')).toBe('PASS');
+  });
+
+  it('previews Markdown as text and executes interactive documents only in an opaque sandbox', () => {
+    const file = { path: 'x.md', truncated: false, updatedAt: timestamp, sizeBytes: 100,
+      content: '# 标题\n|a|b|\n|---|---|\n|**A**|*B*|\n- [x] 示例\n1. 有序\n> 引用\n---\n~~~js\n<script>bad()</script>\n~~~\n<script>bad()</script>' };
+    const md = render(createElement(ArtifactBody, { file: { ...file, kind: 'markdown' } }));
+    for (const tag of ['h1', 'table', 'strong', 'em', 'ol', 'ul', 'blockquote', 'pre', 'hr']) expect(md).toContain('<' + tag);
+    expect(md).toContain('type="checkbox"');
+    expect(md).toContain('&lt;script&gt;');
+    expect(md).not.toContain('<script>');
+    for (const kind of ['html', 'svg'] as const) {
+      const html = render(createElement(ArtifactBody, { file: { ...file, kind } }));
+      expect(html).toContain('sandbox="allow-scripts"');
+      expect(html).not.toContain('allow-same-origin');
+      expect(html.toLowerCase()).toContain('referrerpolicy="no-referrer"');
+      expect(render(createElement(ArtifactBody, { file: { ...file, kind }, source: true }))).not.toContain('<iframe');
+    }
+  });
+
+  it('features packs, selects folder registration and uses archive controls for folder tasks', () => {
+    const hub = render(createElement(AssetHubView));
+    expect(hub.indexOf('数字部门包')).toBeLessThan(hub.indexOf('MCP Servers'));
+    for (const pack of DEPARTMENT_PACKS) expect(hub).toContain(pack.name);
+    expect(hub).toContain('一键装备部门');
+    const modal = render(createElement(ProjectModal, { initialDepartment: 'learning', close: done }));
+    expect(modal).toContain('知识库 / 产出物文件夹模式');
+    expect(modal).not.toMatch(/自动初始化|默认分支|检测目录/);
+    const folder = { ...project, workspaceMode: 'folder_artifacts' as const };
+    const inspector = render(createElement(TaskInspector, { task: reviewed }), [reviewed], folder);
+    expect(inspector).toContain('aria-pressed="true">产出物预览');
+    const review = render(createElement(ReviewMergeView), [reviewed], folder);
+    expect(review).toContain('归档产出物到项目目录');
+    expect(review).not.toContain('squash');
+  });
+
+  it('applies a scenario in one click including the installed role', () => {
+    const pack = DEPARTMENT_PACKS.find(item => item.id === 'learning')!;
+    let clicked = false;
+    function ChooseTemplate() {
+      const form = QuickTaskForm({ done });
+      function visit(children: ReactNode) {
+        Children.forEach(children, child => {
+          if (clicked || !isValidElement<{ children?: ReactNode; onClick?: () => void }>(child)) return;
+          if (child.type === 'button' && child.props.children === pack.taskTemplates[0]!.title) {
+            clicked = true;
+            child.props.onClick!();
+          } else visit(child.props.children);
+        });
+      }
+      visit(form);
+      return form;
+    }
+    function Workspace() {
+      const desk = useDeskModel('');
+      const value = { ...desk, project: { ...project, department: pack.id }, assets: { ...desk.assets, profiles: [pack.profile] } };
+      return createElement(DeskContext.Provider, { value }, createElement(ChooseTemplate));
+    }
+    const html = renderToStaticMarkup(createElement(Workspace));
+    expect(clicked).toBe(true);
+    expect(html).toContain('value="' + pack.taskTemplates[0]!.title + '"');
+    expect(html).toContain('study-guide.md');
+    expect(html).toContain('value="learning" selected=""');
+    expect(html).toContain('value="dept-learning-profile" selected=""');
   });
 
   it('renders single and parallel dispatch with compatible defaults and ordered automation controls', () => {

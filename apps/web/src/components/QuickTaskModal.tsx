@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Send } from 'lucide-react';
+import { DEPARTMENT_PACKS } from '@agentdesk/shared';
+import { Send, Sparkles } from 'lucide-react';
 import type { AutomationOptions, Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
 import { blocked } from '../lib/state';
@@ -13,7 +14,7 @@ const modes = ['单模型派单', '多模型赛马'] as const;
 type QuickTaskProps = { done: (created: Task) => void; close?: () => void; initialMode?: typeof modes[number] };
 
 export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTaskProps) {
-  const { project, state, api, dispatch, refresh, notify, library } = useDesk();
+  const { project, state, api, dispatch, refresh, notify, library, assets } = useDesk();
   const [mode, setMode] = useState<typeof modes[number]>(initialMode);
   const racing = mode === modes[1];
   const eligible = state.providers.filter(p => !blocked(project, p)).map(p => p.id);
@@ -25,6 +26,9 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
   const [automation, setAutomation] = useState<AutomationOptions>({});
   const [autoReviewProviderId, setReviewer] = useState<string | null>();
   const [department, setDepartment] = useState<Task['department']>();
+  const [title, setTitle] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const pack = DEPARTMENT_PACKS.find(p => p.id === (department ?? project?.department ?? 'software'));
   const [profile, setProfile] = useState('');
   const [execution, setExecution] = useState(emptyExecution);
   const { run, busy, error, mounted } = useAction();
@@ -60,13 +64,23 @@ export function QuickTaskForm({ done, close, initialMode = modes[0] }: QuickTask
     }}/>
     <p className="muted">目标项目　<b>{project?.name}</b></p>
     <DepartmentSelect value={department} change={setDepartment} fallback={project?.department ?? 'software'}/>
-    <Field label="任务标题"><input name="title" required placeholder="例如，补全登录页测试"/></Field>
-    <Field label="任务指令"><textarea name="prompt" required rows={4} placeholder="说明目标、约束与验收条件…"/></Field>
+    {pack && <section className="templates">
+      <h3 className="row"><Sparkles/>场景模板一键填入</h3>
+      {pack.taskTemplates.map(template => <button key={template.title} type="button" aria-pressed={title === template.title}
+        onClick={() => {
+          setTitle(template.title);
+          setPrompt(template.prompt);
+          setDepartment(pack.id);
+          setProfile(assets.profiles.some(p => p.id === pack.profile.id) ? pack.profile.id : '');
+        }}>{template.title}</button>)}
+    </section>}
+    <Field label="任务标题"><input name="title" required value={title} onChange={e => setTitle(e.target.value)} placeholder="例如，补全登录页测试"/></Field>
+    <Field label="任务指令"><textarea name="prompt" required rows={4} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="说明目标、约束与验收条件…"/></Field>
     {racing && <fieldset>
       <legend>参赛模型 · 已选 {providerIds.length} 个</legend>
       <ProviderChoices value={providerIds} change={setSelected}/>
       <small className={invalid ? 'amber' : ''}>{invalid ? '请至少选择两个可用模型。'
-        : '每个模型使用独立 Worktree 和单独预算。与审阅方相同的模型会跳过自动审阅。'}</small>
+        : '每个模型使用独立工作区和单独预算。与审阅方相同的模型会跳过自动审阅。'}</small>
     </fieldset>}
     <div className={racing ? '' : 'pair'}>
       {!racing && <ProviderSelect value={providerId} change={id => {

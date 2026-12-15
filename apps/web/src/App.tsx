@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { DepartmentId } from '@agentdesk/shared';
 import { CheckCheck } from 'lucide-react';
 import { DeskContext, useDeskModel } from './lib/desk';
 import { readToken, storeToken } from './lib/auth';
@@ -27,10 +28,12 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
   const [preview, setPreview] = useState(false);
   const [view, setView] = useState(0);
   const [modal, show] = useState<'settings' | 'project' | 'quick' | 'command'>();
-  const register = () => show('project');
+  const [department, setDepartment] = useState<DepartmentId>();
+  const register = () => { setDepartment(undefined); show('project'); };
+  const createWorkspace = (id?: DepartmentId) => { setDepartment(id); show('project'); };
   const settings = () => show('settings');
   const close = () => show(undefined);
-  const dispatchTask = () => show(project ? 'quick' : 'project');
+  const dispatchTask = () => project ? show('quick') : register();
   const navigate = (index: number) => { setPreview(false); setView(index); };
   const done = () => { close(); navigate(1); };
   const navigation = { view, settings, preview, toggle: () => setPreview(!preview) };
@@ -68,21 +71,21 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
         <Notice error={syncError || wsError} retry={reconnect}/>
         <Notice error={[desk.errors.projects, desk.errors.providers, desk.errors.nodes].filter(Boolean).join(' · ')} retry={desk.refresh}/>
         {mobile || preview ? <div className={!mobile ? 'preview' : 'mobile-frame'}>
-          <MobileShell {...{ register, settings }} {...theme}/>
+          <MobileShell createWorkspace={createWorkspace} {...{ register, settings }} {...theme}/>
         </div> : <main className="desktop-main" key={view + '/' + (project?.id ?? '')}>
-          {view === 0 && <CockpitView {...{ open, register }}/>}
+          {view === 0 && <CockpitView open={open} register={createWorkspace}/>}
           {view === 1 && <MissionControlView {...{ register, dispatchTask }} plan={() => setView(2)} review={() => setView(3)}/>}
           {view === 2 && <PlanStudioView register={register} done={done}/>}
           {view === 3 && <ReviewMergeView done={done}/>}
           {view === 4 && <AutomationBriefingView/>}
-          {view === 5 && <AssetHubView/>}
+          {view === 5 && <AssetHubView register={createWorkspace}/>}
           {view === 6 && <TelemetryNodesView/>}
         </main>}
       </div>
       {modal === 'command' && !mobile && <CommandModal {...{ navigate, register, dispatchTask, close }}
         toggleTheme={theme.toggleTheme} openTask={task => open('tasks', task)}/>}
 
-      {modal === 'project' && <ProjectModal key={project?.id} close={close}/>}
+      {modal === 'project' && <ProjectModal key={project?.id} close={close} initialDepartment={department}/>}
       {modal === 'quick' && <QuickTaskModal close={close} done={done}/>}
       {modal === 'settings' && <SettingsModal {...{ token, save, close }}/>}
       {toast && <div className="toast row" role="status"><CheckCheck/>{toast}</div>}

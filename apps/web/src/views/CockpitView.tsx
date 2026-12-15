@@ -4,7 +4,7 @@ import {
   CodeXml, Cpu, FileText, FolderKanban, Gauge, Layers3, PenLine, Play, Radar, Server, ShieldCheck, Sparkles, Split,
 } from 'lucide-react';
 import {
-  DEPARTMENTS, DEPARTMENT_LABELS, parseReviewVerdictTag, pendingReviews, type StoredSchedule, type ProbeResult,
+  DEPARTMENTS, DEPARTMENT_LABELS, type DepartmentId, parseReviewVerdictTag, pendingReviews, type StoredSchedule, type ProbeResult,
 } from '@agentdesk/shared';
 import { TaskBadges } from '../components/TaskBadges';
 import { GuideCallout, HeroKpis, Loading, Meter, money, Notice, number, PageHeader } from '../components/ui';
@@ -41,7 +41,7 @@ export function shortTime(iso?: string) {
 
 export interface CockpitProps {
   open: (tab: 'tasks' | 'approval' | 'review' | 'automation', task?: Task, requestId?: string) => void;
-  register: () => void;
+  register: (department?: DepartmentId) => void;
 }
 
 function ModelPool() {
@@ -103,7 +103,7 @@ export function CockpitView({ open, register }: CockpitProps) {
   return <div className="page cockpit stack">
     <PageHeader icon={Gauge} title="个人驾驶舱"
       subtitle={now.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }) + ' · 全部项目'}>
-      <button onClick={register}><FolderKanban/>项目管理</button>
+      <button onClick={() => register()}><FolderKanban/>项目管理</button>
       <button className="primary" onClick={automate}><CalendarClock/>定时与汇报</button>
     </PageHeader>
     <Notice error={errors.tasks || errors.pending} retry={refresh}/>
@@ -122,7 +122,7 @@ export function CockpitView({ open, register }: CockpitProps) {
             return <button key={id} className="department" onClick={() => {
               if (task) return open('tasks', task);
               if (schedule) return automate();
-              if (!project) return register();
+              if (!project) return register(id);
               dispatch({ type: 'project', id: project.id });
               open('tasks');
             }}>
@@ -154,7 +154,7 @@ export function CockpitView({ open, register }: CockpitProps) {
           {reviews.map(task => <div className="decision row" key={task.id}>
             {task.raceId ? <Split className="cyan"/> : <FileText className="violet"/>}
             <div className="grow"><h3 className="truncate">{task.title}</h3><TaskBadges task={task} compact/></div>
-            <button onClick={() => open('review', task)}>{task.raceId ? '采纳方案' : '审阅与合并'}<ArrowUpRight/></button>
+            <button onClick={() => open('review', task)}>{task.raceId ? '采纳方案' : state.projects.find(p => p.id === task.projectId)?.workspaceMode === 'folder_artifacts' ? '审阅与归档' : '审阅与合并'}<ArrowUpRight/></button>
           </div>)}
         </div>
       </section>

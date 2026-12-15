@@ -7,7 +7,7 @@ import {
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
-import { deleteAsset, discoverLocalMcpServers, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
+import { deleteAsset, installDepartment, discoverLocalMcpServers, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
 import {
   AdoptRaceSchema, CreatePlanSchema, DispatchPlanSchema, DispatchRaceSchema, DispatchTaskSchema,
   FollowUpSchema, GeneratePlanSchema, MergeTaskSchema, NewProjectSchema,
@@ -41,7 +41,7 @@ const pathId = (req: { params: unknown }) => idSchema.parse(req.params).id;
 const projectFilter = z.object({ projectId: text.optional() });
 const registerProject = NewProjectSchema.extend({ initGit: z.boolean().optional() });
 const projectPatch = ProjectSchema.pick({
-  name: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true,
+  name: true, workspaceMode: true, defaultBranch: true, dataPolicy: true, worktreeRoot: true,
   autoReviewLoop: true, fallbackProviderIds: true,
 }).partial().extend({
   department: ProjectSchema.shape.department.nullable(),
@@ -207,6 +207,16 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     reply.header('X-Has-More', String(rows.length > limit));
     return afterSeq === undefined ? rows.slice(-limit) : rows.slice(0, limit);
   });
+  app.get('/tasks/:id/artifacts', async req => orchestrator.listTaskArtifacts(pathId(req)));
+  app.get('/tasks/:id/artifacts/content', async req => {
+    const { path } = z.object({ path: text }).strict().parse(req.query);
+    return orchestrator.readTaskArtifact(pathId(req), path);
+  });
+  app.get('/tasks/:id/artifacts/download', async req => {
+    const { path, offset } = z.object({ path: text, offset: z.coerce.number().int().safe().nonnegative().default(0) })
+      .strict().parse(req.query);
+    return orchestrator.downloadTaskArtifact(pathId(req), path, offset);
+  });
   app.get('/tasks/:id/diff', async (req) => orchestrator.getTaskDiff(pathId(req)));
   action('/tasks/:id/prompt', 202, req => {
     const { prompt, ...options } = FollowUpSchema.parse(req.body);
@@ -248,6 +258,10 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     return orchestrator.decideApproval({ ...rest, requestId: id, decidedAt: rest.decidedAt ?? new Date().toISOString() }, decidedVia);
   });
 
+  action('/departments/:id/install', 200, req => {
+    empty.parse(req.body);
+    return installDepartment(assetsDir, pathId(req));
+  });
   app.get('/assets', async () => {
     const library = loadAssetLibrary({ globalDir: assetsDir });
     return {

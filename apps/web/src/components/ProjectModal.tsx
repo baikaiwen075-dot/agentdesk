@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { FolderGit2, LockKeyhole, Save, Trash2 } from 'lucide-react';
-import type { DataPolicy, DepartmentId, RepositoryInspection } from '@agentdesk/shared';
+import { FolderGit2, FolderOpen, LockKeyhole, Save, Trash2 } from 'lucide-react';
+import { DEPARTMENT_PACKS, type DataPolicy, type DepartmentId, type RepositoryInspection, type WorkspaceMode } from '@agentdesk/shared';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import type { AutomationOptions } from '../lib/api';
 import { AutomationFields, AutoReviewSelect, DepartmentSelect } from './TaskFields';
@@ -14,11 +14,16 @@ export function RepositoryHint({ info }: { info: RepositoryInspection }) {
   return <span className="emerald">✓ 已是有效 Git 仓库（{info.currentBranch ? '分支 ' + info.currentBranch : 'HEAD 已分离'}）</span>;
 }
 
-export function ProjectModal({ close }: { close: () => void }) {
+const recommended = (id?: DepartmentId) =>
+  DEPARTMENT_PACKS.find(pack => pack.id === id)?.recommendedWorkspaceMode ?? 'git_worktree';
+
+export function ProjectModal({ close, initialDepartment }: { close: () => void; initialDepartment?: DepartmentId }) {
   const { api, refresh, dispatch, notify, project } = useDesk();
   const { run, busy, error } = useAction();
   const [department, setDepartment] = useState(project?.department);
-  const [newDepartment, setNewDepartment] = useState<DepartmentId>();
+  const [newDepartment, setNewDepartment] = useState<DepartmentId | undefined>(initialDepartment);
+  const [mode, setMode] = useState<WorkspaceMode>(recommended(initialDepartment));
+  const folder = mode === 'folder_artifacts';
   const [policy, setPolicy] = useState<DataPolicy>('private');
   const [deleting, setDeleting] = useState(false);
   const [reviewer, setReviewer] = useState<string | null>();
@@ -32,19 +37,20 @@ export function ProjectModal({ close }: { close: () => void }) {
   const [initGit, setInitGit] = useState(false);
   const path = repo.trim();
   useEffect(() => {
-    if (!path || path === checkedPath) return;
+    if (folder || !path || path === checkedPath) return;
     const timer = setTimeout(() => setCheckedPath(path), 500);
     return () => clearTimeout(timer);
-  }, [path, checkedPath]);
-  const inspection = useResource(checkedPath, () => api.inspectRepository(checkedPath));
+  }, [path, checkedPath, folder]);
+  const inspection = useResource(folder ? '' : checkedPath, () => api.inspectRepository(checkedPath));
   const info = checkedPath === path && !inspection.error ? inspection.data : undefined;
   const needsInit = info && !info.hasCommits && (!info.exists || info.isDirectory);
   const unbornBranch = info?.isRepo && !info.hasCommits ? info.currentBranch : undefined;
-  const canRegister = info && !inspection.loading && (info.hasCommits || (needsInit && initGit));
+  const canRegister = folder ? !!path : info && !inspection.loading && (info.hasCommits || (needsInit && initGit));
 
   return <Modal title="项目管理" close={close} busy={busy}>
-    {project && <fieldset disabled={busy} className="box mb-5">
+    {project && !initialDepartment && <fieldset disabled={busy} className="box mb-5">
       <div className="row"><FolderGit2 className="cyan"/><b className="grow truncate">{project.name}</b>
+        <span className="pill">{project.workspaceMode === 'folder_artifacts' ? '知识库 / 产出物' : 'Git'}</span>
         <span className="pill">{project.dataPolicy}</span>
         <button className="icon rose" aria-label="删除项目记录" onClick={() => setDeleting(!deleting)} disabled={busy}><Trash2/></button>
       </div>
@@ -62,7 +68,7 @@ export function ProjectModal({ close }: { close: () => void }) {
           })}><Save/>保存项目设置</button>
       </div>}
       {deleting && <div className="stack mt-3">
-        <p className="rose">将永久删除这个项目及其计划、任务、审批、用量记录、定时任务和项目简报。仓库和 Worktree 文件会保留。</p>
+        <p className="rose">将永久删除这个项目及其计划、任务、审批、用量记录、定时任务和项目简报。项目文件和工作区会保留。</p>
         <div className="row justify-end">
           <button onClick={() => setDeleting(false)} disabled={busy}>取消</button>
           <button className="danger" disabled={busy} onClick={() => run(async () => {
@@ -80,11 +86,11 @@ export function ProjectModal({ close }: { close: () => void }) {
       const data = new FormData(e.currentTarget);
       const field = (key: string) => String(data.get(key) ?? '').trim();
       void run(async () => {
-        if (!field('name') || !field('branch')) throw new Error('请填写项目名称和默认分支');
+        if (!field('name') || (!folder && !field('branch'))) throw new Error('请填写项目名称和默认分支');
         const created = await api.createProject({
           name: field('name'), department: newDepartment, repoPath: path, dataPolicy: policy, autoReviewProviderId: newReviewer ?? undefined,
-          initGit: needsInit && initGit, ...newAutomation,
-          defaultBranch: field('branch'), worktreeRoot: field('root') || undefined,
+          workspaceMode: mode, initGit: !folder && needsInit && initGit, ...newAutomation,
+          defaultBranch: folder ? undefined : field('branch'), worktreeRoot: field('root') || undefined,
         });
         await refresh();
         dispatch({ type: 'project', id: created.id });
@@ -93,13 +99,20 @@ export function ProjectModal({ close }: { close: () => void }) {
       });
     }}>
       <fieldset disabled={busy} className="stack">
-      <h3>注册本地 Git 仓库</h3>
-      <DepartmentSelect value={newDepartment} change={setNewDepartment}/>
+      <h3>注册项目工作区</h3>
+      <div className="mode-cards" role="group" aria-label="工作区模式">
+        <button type="button" aria-pressed={!folder} onClick={() => setMode('git_worktree')}><FolderGit2/>Git 代码仓模式</button>
+        <button type="button" aria-pressed={folder} onClick={() => setMode('folder_artifacts')}><FolderOpen/>知识库 / 产出物文件夹模式</button>
+      </div>
+      <DepartmentSelect value={newDepartment} change={id => {
+        setNewDepartment(id);
+        setMode(recommended(id));
+      }}/>
       <Field label="项目名称"><input name="name" placeholder="我的项目" required/></Field>
       <div className="flex items-end gap-2">
         <div className="grow min-w-0">
-          <Field label="仓库绝对路径 · daemon 所在主机">
-            <input className="mono" name="repo" placeholder="D:\Code\my-project" required value={repo} onChange={e => {
+          <Field label={folder ? '文件夹绝对路径 · daemon 所在主机' : '仓库绝对路径 · daemon 所在主机'}>
+            <input className="mono" name="repo" placeholder={folder ? 'D:\\资料\\课程' : 'D:\\Code\\my-project'} required value={repo} onChange={e => {
               setRepo(e.target.value);
               setCheckedPath('');
               setInitGit(false);
@@ -107,9 +120,10 @@ export function ProjectModal({ close }: { close: () => void }) {
             }}/>
           </Field>
         </div>
-        <button type="button" disabled={!path || busy || inspection.loading}
-          onClick={() => checkedPath === path ? inspection.reload() : setCheckedPath(path)}>检测目录</button>
+        {!folder && <button type="button" disabled={!path || busy || inspection.loading}
+          onClick={() => checkedPath === path ? inspection.reload() : setCheckedPath(path)}>检测目录</button>}
       </div>
+      {folder ? <p className="box muted">支持已有资料目录或新路径，注册时自动创建。任务通过 references/ 读取资料，交付文件归档至 outputs/，无需 Git。</p> : <>
       <div className="text-sm" role="status">
         {inspection.loading ? <Loading text="正在检测目录"/> : info ? <RepositoryHint info={info}/> :
           inspection.error ? <Notice error={inspection.error} retry={inspection.reload}/> :
@@ -119,11 +133,12 @@ export function ProjectModal({ close }: { close: () => void }) {
         checked={!!needsInit && initGit} onChange={e => setInitGit(e.target.checked)}/>
         若目录尚未初始化 Git 或尚无初始提交，自动初始化并创建初始提交</label>
       {needsInit && initGit && <small className="amber">将提交目录中未被 Git 忽略的文件。请先排除密钥等敏感内容。</small>}
-      <div className="pair">
-        <Field label="默认分支"><input name="branch" className="mono" required
+      </>}
+      <div className={folder ? '' : 'pair'}>
+        {!folder && <Field label="默认分支"><input name="branch" className="mono" required
           value={unbornBranch ?? branch ?? info?.currentBranch ?? 'main'}
-          readOnly={!!unbornBranch} onChange={e => setBranch(e.target.value)}/></Field>
-        <Field label="Worktree 根目录（可选）"><input name="root" className="mono" placeholder="D:\ad-wt"/></Field>
+          readOnly={!!unbornBranch} onChange={e => setBranch(e.target.value)}/></Field>}
+        <Field label={folder ? '临时工作区根目录（可选，须在资料目录外）' : 'Worktree 根目录（可选）'}><input name="root" className="mono" placeholder="D:\ad-wt"/></Field>
       </div>
       <div className="pair">
         <Field label="数据策略"><select value={policy} onChange={e => {

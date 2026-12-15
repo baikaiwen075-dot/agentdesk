@@ -13,7 +13,8 @@ function Contestant({ task, selected, usage, busy, adopt, remove, cleanupLosers,
   selectedDiff?: ReturnType<typeof useTaskDiff>;
   adopt?: () => void; remove?: () => void;
 }) {
-  const { dispatch, state } = useDesk();
+  const { dispatch, state, project } = useDesk();
+  const folder = project?.workspaceMode === 'folder_artifacts';
   const [expanded, expand] = useState(false);
   const local = useTaskDiff(selectedDiff ? undefined : task);
   const diff = selectedDiff ?? local;
@@ -56,7 +57,7 @@ function Contestant({ task, selected, usage, busy, adopt, remove, cleanupLosers,
     <Notice error={diff.error} retry={diff.reload}/>
     {expanded && diff.data && <Patch patch={diff.data.patch} snippet/>}
     {adopt && <button className="primary mt-auto" disabled={busy || task.status !== 'reviewing' || task.canPrompt === false}
-      onClick={adopt}><GitMerge/>{cleanupLosers ? '采纳此方案合并并清理落选方案' : '采纳此方案合并'}</button>}
+      onClick={adopt}><GitMerge/>{folder ? '归档采纳' : cleanupLosers ? '采纳此方案合并并清理落选方案' : '采纳此方案合并'}</button>}
     {remove && <button className="danger mt-auto" disabled={busy} onClick={remove}><Trash2/>删除落选方案</button>}
   </article>;
 }
@@ -66,6 +67,7 @@ export function RaceComparePanel({ selected, tasks, selectedDiff }: {
 }) {
   const { api, revision, project, notify, refresh, dispatch } = useDesk();
   const { run, busy, error } = useAction();
+  const folder = project?.workspaceMode === 'folder_artifacts';
   const [cleanupLosers, setCleanupLosers] = useState(true);
   const [cleanup, setCleanup] = useState(false);
   const [strategy, setStrategy] = useState<MergeOptions['strategy']>('squash');
@@ -78,8 +80,8 @@ export function RaceComparePanel({ selected, tasks, selectedDiff }: {
   if (!raceId || tasks.length < 2) return null;
   const winner = tasks.find(t => t.mergedTargetCommit);
   function adopt(task: Task) {
-    const warning = cleanupLosers ? '将取消其他执行并删除落选方案的 Worktree、分支和任务记录。' : '将取消其他执行并保留落选方案。';
-    if (!confirm('确认采纳 ' + task.providerId + '（' + task.id.slice(0, 6) + '）并合并到 ' + project?.defaultBranch + '？' +
+    const warning = cleanupLosers ? '将取消其他执行并清理落选工作区和任务记录。' : '将取消其他执行并保留落选方案。';
+    if (!confirm('确认采纳 ' + task.providerId + '（' + task.id.slice(0, 6) + '）' + (folder ? '并归档产出物到项目目录' : '并合并到 ' + project?.defaultBranch) + '？' +
       warning + (cleanup ? '获选方案的 Worktree 和分支也将清理。' : ''))) return;
     void run(async () => {
       dispatch({ type: 'task', id: task.id });
@@ -87,15 +89,15 @@ export function RaceComparePanel({ selected, tasks, selectedDiff }: {
         const result = await api.adoptRace(task.raceId!, {
           winnerTaskId: task.id, strategy, commitMessage: message.trim() || undefined, cleanup, cleanupLosers,
         });
-        notify('已采纳 ' + task.providerId + ' · ' + result.commit.slice(0, 10) + ' · 已清理 ' + result.cleanedTaskIds.length + ' 个方案');
+        notify('已采纳 ' + task.providerId + ' · ' + (folder ? '已归档' : result.commit.slice(0, 10)) + ' · 已清理 ' + result.cleanedTaskIds.length + ' 个方案');
       } catch (cause) {
-        notify('请检查合并与清理结果，并查看任务诊断');
+        notify('请检查采纳与清理结果，并查看任务诊断');
         throw cause;
       } finally { await refresh(); }
     });
   }
   function remove(task: Task) {
-    if (!confirm('确认删除 ' + task.providerId + ' 的落选记录并丢弃其 Worktree 与任务分支？')) return;
+    if (!confirm('确认删除 ' + task.providerId + ' 的落选记录并丢弃其临时工作区和关联分支？')) return;
     void run(async () => {
       await api.deleteTask(task.id, true);
       await refresh();
@@ -107,7 +109,7 @@ export function RaceComparePanel({ selected, tasks, selectedDiff }: {
       <h2><GitCompareArrows/>同场赛马对比<span className="count">{tasks.length}</span></h2>
       {busy && <Loading text="处理中…"/>}
       {!winner && <label className="row"><input type="checkbox" checked={cleanupLosers} disabled={busy}
-        onChange={e => setCleanupLosers(e.target.checked)}/>合并后自动清理落选方案 Worktree 与记录</label>}
+        onChange={e => setCleanupLosers(e.target.checked)}/>{folder ? '归档后自动清理落选方案工作区与记录' : '合并后自动清理落选方案 Worktree 与记录'}</label>}
     </div>
     <Notice error={error}/>
     <Notice error={costs.error} retry={costs.reload}/>
@@ -119,14 +121,14 @@ export function RaceComparePanel({ selected, tasks, selectedDiff }: {
         remove={winner && !t.mergedTargetCommit && !active(t) ? () => remove(t) : undefined}/>)}
     </div>
     {!winner && <details className="px-4 pb-2">
-      <summary>合并设置 · {strategy} → {project?.defaultBranch}</summary>
+      <summary>{folder ? '归档产出物到项目目录' : '合并设置 · ' + strategy + ' → ' + project?.defaultBranch}</summary>
       <div className="row flex-wrap">
-        <Field label="合并策略"><select disabled={busy} value={strategy} onChange={e => setStrategy(e.target.value as MergeOptions['strategy'])}>
+        {!folder && <Field label="合并策略"><select disabled={busy} value={strategy} onChange={e => setStrategy(e.target.value as MergeOptions['strategy'])}>
           <option value="squash">压缩提交 · squash</option><option value="merge">保留提交 · merge</option>
-        </select></Field>
-        <Field label="提交信息"><input disabled={busy} value={message} placeholder={selected.title} onChange={e => setMessage(e.target.value)}/></Field>
-        <label className="row"><input type="checkbox" disabled={busy} checked={cleanup} onChange={e => setCleanup(e.target.checked)}/>
-          清理获选 Worktree 与任务分支</label>
+        </select></Field>}
+        <Field label={folder ? '归档备注（可选）' : '提交信息'}><input disabled={busy} value={message} placeholder={selected.title} onChange={e => setMessage(e.target.value)}/></Field>
+        {!folder && <label className="row"><input type="checkbox" disabled={busy} checked={cleanup} onChange={e => setCleanup(e.target.checked)}/>
+          清理获选 Worktree 与任务分支</label>}
       </div>
     </details>}
   </section>;

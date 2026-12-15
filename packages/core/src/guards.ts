@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
-import type { PermissionRequest } from '@agentdesk/shared';
+import type { PermissionRequest, WorkspaceMode } from '@agentdesk/shared';
 
 const sensitive = /(?:^|[\\/\s"'=])(?:\.ssh|\.aws|\.gnupg|auth\.json|secrets\.enc|\.env(?:\.[^\\/\s"']*)?|[^\\/\s"']*\.(?:pem|key)|id_rsa|id_ed25519|credentials\.json|\.credentials\.yaml)(?=$|[\\/\s"':])/i;
 const destructive = [
@@ -26,7 +26,9 @@ function isWithin(path: string, prefix: string): boolean {
 
 type Target = { blocked: true } | { blocked: false; relative?: string };
 
-function checkTarget(worktree: string, target: string): Target {
+interface WorkspaceGuard { workspaceMode?: WorkspaceMode; referencesPath?: string }
+
+function checkTarget(worktree: string, target: string, folder: boolean, references?: string): Target {
   const windows = /^[a-z]:\//i.test(worktree) || worktree.startsWith('//');
   const fold = (value: string) => windows ? value.toLowerCase() : value;
   const root = fold(worktree.replace(/\/+$/, ''));
@@ -44,19 +46,39 @@ function checkTarget(worktree: string, target: string): Target {
   const parts: string[] = [];
   const checkLinks = isAbsolute(worktree) && windows === (process.platform === 'win32');
   let linked = false;
+  let reference = false;
   for (const part of relative.split('/')) {
     if (!part || part === '.') continue;
     if (part === '..') {
       // A parent step through a junction need not have the lexical parent as its destination.
-      if (linked || !parts.pop()) return { blocked: true };
+      if (reference || linked || !parts.pop()) return { blocked: true };
       continue;
     }
     if (/:|[. ]$/.test(part)) return { blocked: true };
     parts.push(part);
+    if (folder && parts.length === 1 && part.toLowerCase() === 'references') {
+      if (!references || !checkLinks) return { blocked: true };
+      reference = true;
+    }
+    if (reference && parts.length === 2 && part.toLowerCase() === 'outputs') return { blocked: true };
     if (!checkLinks) continue;
     const current = join(worktree, ...parts);
     try {
-      if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      const entry = lstatSync(current, { throwIfNoEntry: false });
+      if (reference && parts.length === 1 && references) {
+        if (!entry?.isSymbolicLink() || fold(realpathSync.native(current)) !== fold(realpathSync.native(references))) {
+          return { blocked: true };
+        }
+        continue;
+      }
+      if (folder && entry) {
+        const base = reference && references ? references : worktree;
+        if (entry.isSymbolicLink() || (entry.isFile() && entry.nlink !== 1)
+          || !isWithin(fold(portable(realpathSync.native(current))), fold(portable(realpathSync.native(base))))) {
+          return { blocked: true };
+        }
+      }
+      if (entry?.isSymbolicLink()) {
         const destination = fold(portable(realpathSync.native(current)));
         if (!isWithin(destination, root) || sensitive.test(destination)) return { blocked: true };
         linked = true;
@@ -70,7 +92,7 @@ function checkTarget(worktree: string, target: string): Target {
 }
 
 export function inspectRequest(
-  request: PermissionRequest, worktreePath: string, writeScope: readonly string[],
+  request: PermissionRequest, worktreePath: string, writeScope: readonly string[], context: WorkspaceGuard = {},
 ): { block?: string; ask?: boolean } {
   const { action, command, description, targetPath, additionalPaths } = request;
   const shell = action === 'run_command' || action === 'git_push' || action === 'git_commit';
@@ -83,13 +105,17 @@ export function inspectRequest(
   if (!paths.length && (write || read) && sensitive.test(description)) {
     return { block: 'Sensitive host access' };
   }
+  const folder = context.workspaceMode === 'folder_artifacts';
+  if (folder && write && !targetPath) return { block: 'Missing artifact write target' };
+  if (folder && shell && /\breferences\b/i.test(command ?? description)) return { block: 'References are read-only' };
   let ask = (write || read) && !targetPath;
   const worktree = portable(worktreePath);
   const windows = /^[a-z]:\//i.test(worktree);
   for (const path of paths) {
-    const target = checkTarget(worktree, path);
+    const target = checkTarget(worktree, path, folder, folder && read ? context.referencesPath : undefined);
     if (target.blocked) return { block: 'Unsafe path or sensitive host access' };
     const relative = target.relative;
+    if (folder && !read && !relative) return { block: 'Outside artifact workspace' };
     if (read && (relative === undefined || portable(path).split('/').includes('..'))) ask = true;
     if (write && (relative === undefined || !writeScope.some((scope) => {
       const prefix = posix.normalize(portable(scope)).replace(/\/+$/, '');

@@ -1,23 +1,24 @@
 import { useState, type ComponentProps } from 'react';
 import {
-  BookOpenCheck, BookOpenText, Boxes, BrainCircuit, ChartNoAxesColumnIncreasing, Check, Cloud, Cpu, DatabaseZap,
+  BookOpen, CodeXml, PenLine, BookOpenCheck, BookOpenText, Boxes, BrainCircuit, ChartNoAxesColumnIncreasing, Check, Cloud, Cpu, DatabaseZap,
   Download, FilePenLine, FolderOpen, Github, Globe2, Library, Network, NotebookText, PanelsTopLeft, Plus, Radar,
   Search, Terminal, Trash2, type LucideIcon,
 } from 'lucide-react';
 import {
-  type McpServerConfig, RISK_LEVELS, RoleProfileSchema, RuleAssetSchema, type ProbeResult, type RoleProfile,
+  DEPARTMENT_PACKS, type DepartmentId, type McpServerConfig, RISK_LEVELS, RoleProfileSchema, RuleAssetSchema, type ProbeResult, type RoleProfile,
 } from '@agentdesk/shared';
-import type { Asset, Assets, WritableGroup } from '../lib/api';
+import type { Asset, WritableGroup } from '../lib/api';
 import { McpModal } from '../components/McpModal';
 import { formatCommandLine, MCP_CATEGORIES, MCP_PRESETS, type McpPreset } from '../lib/mcp';
 import { useAction, useDesk } from '../lib/desk';
 import { Empty, Field, GuideCallout, HeroKpis, Loading, Meter, MetricTiles, Modal, Notice, PageHeader, Tabs } from '../components/ui';
 
-const labels = { rules: 'Rules / AGENTS.md', skills: 'Skills', mcps: 'MCP Servers', profiles: '角色包 Profiles' };
-const groups = Object.keys(labels) as (keyof Assets)[];
+const labels = { departments: '数字部门包', mcps: 'MCP Servers', rules: 'Rules / AGENTS.md', skills: 'Skills', profiles: '角色包 Profiles' };
+type Group = keyof typeof labels;
+const groups = Object.keys(labels) as Group[];
 type EditorGroup = Exclude<WritableGroup, 'mcps'>;
 
-function ProbeCards() {
+function ProbeCards({ children }: { children: React.ReactNode }) {
   const { state, api, assets, library } = useDesk();
   const [results, setResults] = useState<Record<string, ProbeResult>>({});
   const { busy, run, error } = useAction();
@@ -31,7 +32,7 @@ function ProbeCards() {
   const checked = providers.filter(p => results[p.id]);
   const available = checked.filter(p => results[p.id]?.available).length;
   return <>
-    <PageHeader icon={Boxes} title="资产中心" subtitle="管理模型接入、工具连接与项目规则">
+    <PageHeader icon={Boxes} title="资产中心" subtitle="装备数字部门，管理模型接入、工具连接与项目规则">
       <button disabled={library.loading} onClick={library.reload}><Library/>刷新资产</button>
       <button disabled={busy || !providers.length} className="primary" onClick={() => probe()}>
         {busy ? <Loading text="探测中"/> : <><Radar/>一键探测</>}
@@ -45,9 +46,10 @@ function ProbeCards() {
       { label: 'Rules & 角色包', Icon: Library, value: assets.rules.length + assets.profiles.length, unit: '项',
         note: assets.rules.length + ' 条规则 · ' + assets.profiles.length + ' 个角色包' },
     ]}/>
+    {children}
     <GuideCallout title="模型探测与资产管理" tips={[
       '点击「一键探测」检查所有 Provider，或在单张卡片中检查版本与执行路径。',
-      '在下方资产库管理规则、Skills 和 MCP，再通过角色包为任务分配权限。',
+      '在资产库一键装备数字部门，或管理规则、Skills 和 MCP，再通过角色包为任务分配权限。',
     ]}/>
     <div className="row"><h2><Cpu/>Provider 探测</h2>
       <Meter label="探测进度" value={checked.length} total={providers.length}/>
@@ -247,9 +249,48 @@ export function McpServers() {
   </div>;
 }
 
-export function AssetHubView({ initialGroup = 'rules' }: { initialGroup?: keyof Assets }) {
+type Register = (department: DepartmentId) => void;
+
+export function DepartmentPacks({ register }: { register?: Register }) {
   const { api, assets, library, notify } = useDesk();
-  const [group, select] = useState<keyof Assets>(initialGroup);
+  const { busy, run, error } = useAction();
+  const badges = { software: CodeXml, intelligence: Radar, learning: BookOpen, content: PenLine, operations: Boxes, admin: Library };
+  return <>
+    <Notice error={library.error ?? error} retry={library.reload}/>
+    <div className="pack-grid">
+      {DEPARTMENT_PACKS.map(pack => {
+        const installed = assets.profiles.some(profile => profile.id === pack.profile.id);
+        const Icon = badges[pack.id];
+        return <article className="pack" key={pack.id} data-department={pack.id}>
+          <div className="row flex-wrap"><span className="dept-icon"><Icon/></span><h2>{pack.name}</h2>
+            <span className={'ml-auto pill ' + (installed ? 'emerald' : 'muted')}><i className="dot"/>{installed ? '已装备' : '未装备'}</span>
+          </div>
+          <p>{pack.summary}</p>
+          <div className="row flex-wrap">
+            <span className="pill">{pack.recommendedWorkspaceMode === 'git_worktree' ? 'Git Worktree' : '知识库/产出物模式'}</span>
+            <span className="pill">{pack.rule.name}</span>
+          </div>
+          <div className="row flex-wrap"><small>MCP</small>{pack.mcpIds.map(id => <code key={id}>{id}</code>)}</div>
+          <div className="row flex-wrap mt-auto">
+            <button className={installed ? '' : 'primary'} disabled={busy || library.loading || !!library.error}
+              onClick={() => run(async () => {
+                try {
+                  await api.installDepartment(pack.id);
+                  notify(pack.name + '已装备，派单时可选择场景模板');
+                } finally { library.reload(); }
+              })}>{installed ? <><Check/>补齐缺失资产</> : <><Download/>一键装备部门</>}</button>
+            <button className={installed ? 'primary' : ''} disabled={!register} onClick={() => register?.(pack.id)}>
+              <Plus/>新建该部门工作区</button>
+          </div>
+        </article>;
+      })}
+    </div>
+  </>;
+}
+
+export function AssetHubView({ initialGroup = 'departments', register }: { initialGroup?: Group; register?: Register }) {
+  const { api, assets, library, notify } = useDesk();
+  const [group, select] = useState<Group>(initialGroup);
   const [editor, edit] = useState<{ group: EditorGroup; value?: Asset<EditorGroup> }>();
   const { busy, run, error } = useAction();
   function remove(group: EditorGroup, id: string) {
@@ -260,13 +301,14 @@ export function AssetHubView({ initialGroup = 'rules' }: { initialGroup?: keyof 
     });
   }
   return <div className="page stack">
-    <ProbeCards/>
+    <ProbeCards>
     <div className="row justify-between mt-3"><h2><Library/>资产库</h2>
-      {group !== 'skills' && group !== 'mcps' && <button disabled={library.loading || !!library.error} onClick={() => edit({ group })}>
+      {group !== 'skills' && group !== 'mcps' && <button disabled={library.loading || !!library.error}
+        onClick={() => edit({ group: group === 'departments' ? 'rules' : group })}>
         <Plus/>新建资产</button>}</div>
     <section className="panel">
       <Tabs tabs={groups.map(g => labels[g])} current={labels[group]} onChange={tab => select(groups.find(g => labels[g] === tab)!)}/>
-      {group === 'mcps' ? <McpServers/> : <>
+      {group === 'departments' ? <DepartmentPacks register={register}/> : group === 'mcps' ? <McpServers/> : <>
         <Notice error={library.error ?? error} retry={library.reload}/>
         {library.loading && <div className="p-4"><Loading/></div>}
         {group === 'skills' && <p className="p-4 muted">Skills 由 daemon 读取。请在全局资产目录的 skills 子目录中维护 SKILL.md。</p>}
@@ -284,6 +326,7 @@ export function AssetHubView({ initialGroup = 'rules' }: { initialGroup?: keyof 
         </div>)}
       </>}
     </section>
+    </ProbeCards>
     {editor && <AssetEditor {...editor} close={() => edit(undefined)}/>}
   </div>;
 }

@@ -162,7 +162,8 @@ export class AgentDeskStore {
   private migrate() {
     this.db.exec(schema);
     this.transaction(() => {
-      this.migrateAutomation('projects');
+      const projects = this.migrateAutomation('projects');
+      if (!projects.has('workspace_mode')) this.db.exec('ALTER TABLE projects ADD COLUMN workspace_mode TEXT');
       this.migrateTasks();
       const columns = new Set(this.db.prepare('PRAGMA table_info(usage_records)').all().map((row) => row.name));
       if (!columns.has('context_used')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_used INTEGER');
@@ -256,19 +257,19 @@ export class AgentDeskStore {
     const data = NewProjectSchema.parse(input);
     const p = ProjectSchema.parse({ ...data, id: data.id ?? randomUUID(), createdAt: data.createdAt ?? now() });
     this.run(`INSERT INTO projects (id, name, repo_path, default_branch, data_policy, worktree_root,
-      hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json, department)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json, department, workspace_mode)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       p.id, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
-      p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department);
+      p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department, p.workspaceMode);
     return p;
   }
 
   updateProject(id: string, patch: Partial<Omit<Project, 'id' | 'createdAt'>>): Project {
     const p = ProjectSchema.parse({ ...this.requireProject(id), ...patch });
     this.run(`UPDATE projects SET name=?, repo_path=?, default_branch=?, data_policy=?, worktree_root=?,
-      hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?, department=?
+      hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?, department=?, workspace_mode=?
       WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
-      p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department, id);
+      p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds), p.department, p.workspaceMode, id);
     return p;
   }
 

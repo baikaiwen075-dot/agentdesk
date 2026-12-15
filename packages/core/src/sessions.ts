@@ -188,6 +188,8 @@ export class AgentSessions {
     }
     if (budget) policy.medium = 'ask';
     const decision = await this.gate.requestPermission(request, {
+      workspaceMode: turn.readOnly ? undefined : turn.project.workspaceMode,
+      referencesPath: turn.readOnly ? undefined : turn.project.repoPath,
       roleProfile: { permissionPolicy: policy }, worktreePath: worktree.path, writeScope: task.writeScope, signal,
     });
     let record = this.store.getApproval(request.id);

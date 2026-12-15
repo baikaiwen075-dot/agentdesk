@@ -1,6 +1,6 @@
 import {
   PermissionDecisionSchema, PermissionRequestSchema,
-  type ApprovalRecord, type PermissionDecision, type PermissionRequest, type RoleProfile,
+  type ApprovalRecord, type PermissionDecision, type PermissionRequest, type RoleProfile, type WorkspaceMode,
 } from '@agentdesk/shared';
 import { inspectRequest } from './guards.js';
 
@@ -8,6 +8,8 @@ export interface PermissionContext {
   roleProfile: Pick<RoleProfile, 'permissionPolicy'>;
   worktreePath: string;
   writeScope: readonly string[];
+  workspaceMode?: WorkspaceMode;
+  referencesPath?: string;
   signal?: AbortSignal;
 }
 
@@ -40,7 +42,7 @@ export class PermissionGate {
     const request = PermissionRequestSchema.parse(input);
     const { id } = request;
     if (this.history.has(id)) throw new Error('Duplicate permission request: ' + id);
-    const guard = inspectRequest(request, context.worktreePath, context.writeScope);
+    const guard = inspectRequest(request, context.worktreePath, context.writeScope, context);
     if (guard.block) request.risk = 'high';
     else if (guard.ask && request.risk === 'low') request.risk = 'medium';
     const policy = context.roleProfile.permissionPolicy[request.risk];

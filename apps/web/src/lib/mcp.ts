@@ -1,5 +1,5 @@
 import {
-  McpAssetSchema, parseMcpImport, secretName, secretReference, type McpImport, type McpServerConfig,
+  DEPARTMENT_MCPS, McpAssetSchema, parseMcpImport, secretName, secretReference, type McpImport, type McpServerConfig,
 } from '@agentdesk/shared';
 
 export const MCP_CATEGORIES = ['文档与搜索', '开发与代码', '浏览器与工具', '协作与云服务'] as const;
@@ -23,20 +23,24 @@ function local(id: string, name: string, description: string, pkg: string, hint?
     config: { id, transport: 'stdio', command: 'npx', args: ['-y', pkg], env: {} } };
 }
 
+function preset(id: keyof typeof DEPARTMENT_MCPS, name: string, description: string,
+  category: McpPreset['category'] = '浏览器与工具'): McpPreset {
+  return { id, name, description, category, requiresSetup: false, config: DEPARTMENT_MCPS[id] };
+}
+
 const optionalAuth = '可选认证，可在「其他设置」中添加请求头。';
 export const MCP_PRESETS: readonly McpPreset[] = [
-  remote('context7', 'Context7', '实时检索最新框架与库的官方文档', '文档与搜索', 'https://mcp.context7.com/mcp'),
-  remote('deepwiki', 'DeepWiki', '直接问答 GitHub 开源仓库架构与源码', '开发与代码', 'https://mcp.deepwiki.com/mcp'),
+  preset('context7', 'Context7', '实时检索最新框架与库的官方文档', '文档与搜索'),
+  preset('deepwiki', 'DeepWiki', '直接问答 GitHub 开源仓库架构与源码', '开发与代码'),
   remote('github', 'GitHub', '读写 Issue、PR 与检索代码', '开发与代码', 'https://api.githubcopilot.com/mcp/',
     '请确认 GitHub 令牌的密钥变量名，并仅授予所需权限。', { Authorization: 'Bearer ' + secretReference('GITHUB_TOKEN') }),
   remote('notion', 'Notion', '搜索与编辑 Notion 文档与知识库', '协作与云服务', 'https://mcp.notion.com/mcp', optionalAuth),
   remote('linear', 'Linear', '同步 Issue、项目与冲刺进度', '协作与云服务', 'https://mcp.linear.app/mcp', optionalAuth),
-  remote('cloudflare-docs', 'Cloudflare Docs', '实时检索 Workers、Tunnel、Access 官方文档', '文档与搜索',
-    'https://docs.mcp.cloudflare.com/mcp'),
+  preset('cloudflare-docs', 'Cloudflare Docs', '实时检索 Workers、Tunnel、Access 官方文档', '文档与搜索'),
   remote('supabase', 'Supabase', '管理数据库表、SQL 与认证配置', '协作与云服务', 'https://mcp.supabase.com/mcp', optionalAuth),
-  local('playwright', 'Playwright', '官方浏览器自动化、截图与页面调试', '@playwright/mcp@latest'),
-  local('sequential-thinking', 'Sequential Thinking', '官方结构化分步深度推理工具', '@modelcontextprotocol/server-sequential-thinking'),
-  local('memory', 'Memory', '本地持久化知识图谱记忆', '@modelcontextprotocol/server-memory'),
+  preset('playwright', 'Playwright', '官方浏览器自动化、截图与页面调试'),
+  preset('sequential-thinking', 'Sequential Thinking', '官方结构化分步深度推理工具'),
+  preset('memory', 'Memory', '本地持久化知识图谱记忆'),
   local('filesystem', 'Filesystem', '受控本地目录文件读写', '@modelcontextprotocol/server-filesystem',
     '请在启动命令末尾添加允许访问的目录，含空格时请使用引号，例如 "D:\\My Docs"。'),
 ];

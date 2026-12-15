@@ -18,8 +18,9 @@ export function ReviewFixModal({ task, project, close, done }: {
   const [autoReviewProviderId, setReviewer] = useState<string | null | undefined>(draft.autoReviewProviderId);
   const [automation, setAutomation] = useState<AutomationOptions>({});
   const [mode, setMode] = useState<'revise' | 'new_task'>(task.status === 'reviewing' && task.canPrompt ? 'revise' : 'new_task');
+  const folder = project.workspaceMode === 'folder_artifacts';
   const racing = !!task.raceId && tasks.some(t => t.id !== task.id && t.raceId === task.raceId);
-  const [mergeFirst, setMergeFirst] = useState(!racing);
+  const [mergeFirst, setMergeFirst] = useState(!racing && !folder);
   const [merged, setMerged] = useState(false);
   const [scope, setScope] = useState<string>();
   const cleaned = task.status === 'completed' && task.canOpenTerminal === false;
@@ -78,16 +79,18 @@ export function ReviewFixModal({ task, project, close, done }: {
             <label className="row">
               <input className="shrink-0" type="radio" name="fixMode" checked={mode === 'revise'}
                 onChange={() => setMode('revise')}/>
-              <span><b>在原任务 / 当前 Worktree 原地修复（推荐）</b></span>
+              <span><b>{folder ? '在原工作区修订产出物（推荐）' : '在原任务 / 当前 Worktree 原地修复（推荐）'}</b></span>
             </label>
-            <small className="emerald">不提前合并半成品到 <code>{project.defaultBranch}</code>，直接复用当前分支与 Worktree 修改，改完自动更新 Diff 并可自动复审。</small>
+            {folder ? <small className="emerald">保留已有产出物，修订后可重新预览与审阅。</small> :
+              <small className="emerald">不提前合并半成品到 <code>{project.defaultBranch}</code>，直接复用当前分支与 Worktree 修改，改完自动更新 Diff 并可自动复审。</small>}
             <label className="row mt-1">
               <input className="shrink-0" type="radio" name="fixMode" checked={mode === 'new_task'}
                 onChange={() => setMode('new_task')}/>
-              <span>{racing ? '从主分支另起新任务修复' : '合并初版后另起新任务修复'}</span>
+              <span>{folder ? '另起新任务' : racing ? '从主分支另起新任务修复' : '合并初版后另起新任务修复'}</span>
             </label>
           </div>}
-          {!inPlace && (completed ? <p className="emerald">{merged || current?.mergedTargetCommit ? '初版已合并' : '原任务已完成'}，可直接派发修复任务。</p>
+          {!inPlace && (folder ? <small className="amber">新任务使用独立工作区，需根据参考资料重新生成产出物。</small>
+            : completed ? <p className="emerald">{merged || current?.mergedTargetCommit ? '初版已合并' : '原任务已完成'}，可直接派发修复任务。</p>
             : racing ? <small className="amber">新任务不包含未合并的改动。请在赛马对比中采纳方案后再合并。</small> : <>
             <label className="row">
               <input className="shrink-0" type="checkbox" checked={mergeFirst} onChange={e => setMergeFirst(e.target.checked)}/>

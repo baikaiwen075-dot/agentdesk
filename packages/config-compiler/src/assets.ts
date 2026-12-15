@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import {
-  AgentDeskError, McpAssetSchema, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, SkillAssetSchema,
+  AgentDeskError, DEPARTMENT_PACKS, parseMcpImport, McpAssetSchema, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, SkillAssetSchema,
   type McpServerConfig, type RoleProfile, type RuleAsset, type SkillAsset,
 } from '@agentdesk/shared';
 import { isMissing, writePrivateFile } from './files.js';
@@ -51,6 +51,29 @@ export function saveAsset(root: string, group: WritableAssetGroup, id: string, i
     : JSON.stringify(asset, null, 2) + '\n';
   writePrivateFile(assetPath(root, group, id, true, createOnly), content);
   return asset;
+}
+
+export function installDepartment(globalDir: string, departmentId: string) {
+  const pack = DEPARTMENT_PACKS.find(item => item.id === departmentId);
+  if (!pack) throw new AgentDeskError('NOT_FOUND', '未知部门包');
+  const library = loadAssetLibrary({ globalDir });
+  const rule = library.rules.get(pack.rule.id) ?? pack.rule;
+  if (!library.rules.has(rule.id)) saveAsset(globalDir, 'rules', rule.id, rule, true);
+  const servers = pack.mcps.map(config => {
+    const existing = library.mcpServers.get(config.id)
+      ?? [...library.mcpServers.values()].find(server => server.id.toLowerCase() === config.id);
+    if (existing) return existing;
+    saveAsset(globalDir, 'mcps', config.id, config, true);
+    return config;
+  });
+  const profile = library.profiles.get(pack.profile.id) ?? { ...pack.profile, mcpServerIds: servers.map(server => server.id) };
+  if (!library.profiles.has(profile.id)) saveAsset(globalDir, 'profiles', profile.id, profile, true);
+  // Legacy configurations may contain actual credentials. Return only portable, redacted values.
+  const mcps = servers.flatMap(server => {
+    try { return [parseMcpImport(server.id, server).config]; }
+    catch { return []; }
+  });
+  return { departmentId, rule, mcps, profile };
 }
 
 export function deleteAsset(root: string, group: WritableAssetGroup, id: string) {
@@ -115,7 +138,8 @@ export function loadAssetLibrary(opts: { globalDir: string; projectDir?: string 
     if (directory === undefined) continue;
     const dir = resolve(directory);
     const ids = loadGroup(rules, join(dir, 'rules'), '.md', (path) => RuleAssetSchema.parse(markdown(path, basename(path, '.md'))));
-    if (layer === 0) globalRuleIds.push(...ids);
+    // Department instructions only apply when the task selects their profile.
+    if (layer === 0) globalRuleIds.push(...ids.filter(id => !DEPARTMENT_PACKS.some(pack => pack.rule.id === id)));
     loadGroup(skills, join(dir, 'skills'), undefined, (sourceDir) => {
       const { id, name } = markdown(join(sourceDir, 'SKILL.md'), basename(sourceDir));
       return SkillAssetSchema.parse({ id, name, sourceDir });

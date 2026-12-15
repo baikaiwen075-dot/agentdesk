@@ -14,6 +14,55 @@ import { createDaemonServer, relayConfig, relayFromEnv } from '../index.js';
 const timeout = { timeout: 20_000, interval: 50 };
 const providers = [mock, reviewer, contributor];
 
+describe('department packs and artifact routes', () => {
+  it('installs idempotently, preserves customized MCPs and exposes archived output over REST', async () => {
+    const root = temporaryDirectory();
+    const app = await createDaemonServer({
+      providers, dataDir: root, schedulerIntervalMs: 0,
+      adapterFactory(manifest) {
+        return {
+          manifest, probe: async () => ({ available: true }),
+          async startSession({ worktree }) {
+            write(join(worktree.path, '复习 & 题.md'), '# 测试');
+            return 'session';
+          },
+          async *prompt() {}, closeSession: async () => {}, cancel: async () => {}, decidePermission: async () => {},
+        };
+      },
+    });
+    const send = (method: 'GET' | 'POST' | 'PUT' | 'PATCH', path: string, payload?: object) =>
+      app.inject({ method, url: '/api/v1/' + path, payload });
+    try {
+      const custom = { id: 'context7', transport: 'streamable_http', url: 'https://example.test/mcp' };
+      expect((await send('PUT', 'assets/mcps/context7', custom)).statusCode).toBe(200);
+      const result = await send('POST', 'departments/learning/install', {});
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({ departmentId: 'learning', rule: { id: 'dept-learning-rule' },
+        profile: { id: 'dept-learning-profile' }, mcps: expect.arrayContaining([custom]) });
+      expect((await send('POST', 'departments/learning/install')).json()).toEqual(result.json());
+      expect((await send('GET', 'assets')).json().mcps).toHaveLength(3);
+      expect((await send('POST', 'departments/unknown/install')).statusCode).toBe(404);
+      const project = await send('POST', 'projects', {
+        id: 'p', name: '学习', repoPath: join(root, 'notes'), worktreeRoot: join(root, 'wt'), workspaceMode: 'folder_artifacts',
+      });
+      expect(project.json().workspaceMode).toBe('folder_artifacts');
+      expect((await send('PATCH', 'projects/p', { workspaceMode: 'git_worktree' })).json().workspaceMode).toBe('git_worktree');
+      expect((await send('PATCH', 'projects/p', { workspaceMode: 'folder_artifacts' })).statusCode).toBe(200);
+      const job = await send('POST', 'tasks', {
+        providerId: mock.id, projectId: 'p', title: '题', prompt: '复习', roleProfileId: 'dept-learning-profile',
+      });
+      const path = 'tasks/' + job.json().id + '/artifacts';
+      await vi.waitUntil(async () => (await send('GET', path)).json().archivedDir, timeout);
+      expect((await send('GET', path)).json().files).toMatchObject([{ path: '复习 & 题.md', kind: 'markdown' }]);
+      expect((await send('GET', path + '/content?path=' + encodeURIComponent('复习 & 题.md'))).json())
+        .toMatchObject({ content: '# 测试', truncated: false });
+      const bytes = await send('GET', path + '/download?path=' + encodeURIComponent('复习 & 题.md'));
+      expect(Buffer.from(bytes.json().base64, 'base64').toString('utf8')).toBe('# 测试');
+      expect((await send('GET', path + '/content?path=..%2Fsecret')).statusCode).toBe(400);
+    } finally { await app.close(); }
+  }, 25_000);
+});
+
 describe('schedules and daily briefings', () => {
   it('manages, triggers and lists scoped records and protects webhook credentials', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
