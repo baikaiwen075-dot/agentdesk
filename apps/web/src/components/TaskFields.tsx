@@ -18,13 +18,17 @@ export function ProviderSelect({ value, change, exclude, label = '执行 Provide
   value: string; change: (id: string) => void; exclude?: string; label?: string;
 }) {
   const { state, project } = useDesk();
-  const providers = state.providers.filter(p => p.id !== exclude);
+  const providers = state.providers;
   return <Field label={label}><select value={value} onChange={e => change(e.target.value)} required>
     <option value="" disabled>选择 Provider</option>
     {value && !providers.some(p => p.id === value) && <option value={value}>{value} · 未注册</option>}
-    {providers.map(p => <option key={p.id} value={p.id} disabled={blocked(project, p)}>
-      {p.displayName} · {p.id}{blocked(project, p) ? '（隐私限制）' : ''}
-    </option>)}
+    {providers.map(p => {
+      const same = p.id === exclude;
+      const restricted = blocked(project, p);
+      return <option key={p.id} value={p.id} disabled={same || restricted}>
+        {p.displayName} · {p.id}{same ? '（当前任务执行方，需选其他模型审阅）' : restricted ? '（隐私限制）' : ''}
+      </option>;
+    })}
   </select></Field>;
 }
 type Reviewer = ReviewOptions['autoReviewProviderId'];

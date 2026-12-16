@@ -7,7 +7,7 @@ import {
   DEPARTMENTS, DEPARTMENT_LABELS, type DepartmentId, parseReviewVerdictTag, pendingReviews, type StoredSchedule, type ProbeResult,
 } from '@agentdesk/shared';
 import { NodeBadge, TaskBadges } from '../components/TaskBadges';
-import { GuideCallout, HeroKpis, Loading, Meter, money, Notice, number, PageHeader } from '../components/ui';
+import { GuideCallout, HeroKpis, Loading, Meter, dualMoney, Notice, number, PageHeader } from '../components/ui';
 import type { Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
 import { active, type State } from '../lib/state';
@@ -167,7 +167,7 @@ export function CockpitView({ open, register }: CockpitProps) {
       {latest ? <div className="digest-info">
         <h3>{latest.title}</h3>
         <p>{latest.aiNarrative || latest.highlights[0] || latest.anomalies[0] || '本期没有新增成果或异常。'}</p>
-        <small>完成 {latest.stats.completedTasks} 项　·　{number(latest.stats.totalTokens)} Token　·　API {money(latest.stats.estimatedApiCostUsd)}</small>
+        <small>完成 {latest.stats.completedTasks} 项　·　{number(latest.stats.totalTokens)} Token　·　API {dualMoney(latest.stats.estimatedApiCostUsd)}</small>
       </div> : <p>汇总最近 24 小时的成果、风险、待决策事项和模型用量。</p>}
       <div className="row flex-wrap">
         <button className="primary" disabled={action.busy} onClick={() => action.run(async () => {

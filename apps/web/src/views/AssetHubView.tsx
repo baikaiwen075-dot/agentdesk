@@ -11,7 +11,7 @@ import type { Asset, NodeId, WritableGroup } from '../lib/api';
 import { McpModal } from '../components/McpModal';
 import { formatCommandLine, MCP_CATEGORIES, MCP_PRESETS, type McpPreset } from '../lib/mcp';
 import { useAction, useDesk } from '../lib/desk';
-import { Empty, Field, GuideCallout, HeroKpis, Loading, Meter, MetricTiles, Modal, Notice, PageHeader, Tabs } from '../components/ui';
+import { Empty, Field, GuideCallout, HeroKpis, Loading, Meter, MetricTiles, Modal, Notice, number, PageHeader, Tabs } from '../components/ui';
 
 const labels = { departments: '数字部门包', mcps: 'MCP Servers', rules: 'Rules / AGENTS.md', skills: 'Skills', profiles: '角色包 Profiles' };
 type Group = keyof typeof labels;
@@ -127,18 +127,26 @@ function AssetEditor({ group, value, close }: { group: EditorGroup; value?: Asse
     close();
   }
   return <Modal title={(value ? '编辑 ' : '新建 ') + labels[group]} close={close} busy={busy}>
-    <form className="stack" onSubmit={e => {
+    <form className="stack asset-editor" onSubmit={e => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
       void run(() => submit(data));
     }}>
-      <Field label="资产 ID"><input name="id" className="mono" required defaultValue={value?.id} readOnly={!!value}/></Field>
-      <Field label="名称"><input required name="name" defaultValue={value?.name}/></Field>
-      {group === 'rules' && <Field label="规则正文 · Markdown"><textarea name="content" required rows={10} className="mono"
-        defaultValue={value && 'content' in value ? value.content : ''}/></Field>}
+      <div className="pair">
+        <Field label="资产 ID"><input name="id" className="mono" placeholder="例如：ds-rule-01" required defaultValue={value?.id} readOnly={!!value}/></Field>
+        <Field label="显示名称"><input required name="name" placeholder="例如：DeepSeek 研发规范" defaultValue={value?.name}/></Field>
+      </div>
+      {group === 'rules' && <Field label="规则正文 · Markdown（派单时自动编译至工作区 AGENTS.md / CLAUDE.md）">
+        <textarea name="content" required rows={14} className="mono"
+          placeholder="# 角色与交付规范&#10;- 请在此输入 Markdown 规则内容…"
+          defaultValue={value && 'content' in value ? value.content : ''}/>
+      </Field>}
       {group === 'profiles' && <ProfileFields profile={value && 'permissionPolicy' in value ? value : undefined}/>}
       <Notice error={error}/>
-      <button className="primary" disabled={busy}>{busy ? <Loading text="保存中"/> : '保存资产'}</button>
+      <div className="row justify-end asset-editor-footer">
+        <button type="button" disabled={busy} onClick={close}>取消</button>
+        <button className="primary" disabled={busy}>{busy ? <Loading text="保存中"/> : '保存资产'}</button>
+      </div>
     </form>
   </Modal>;
 }
@@ -318,17 +326,35 @@ export function AssetHubView({ initialGroup = 'departments', register }: { initi
         {library.loading && <div className="p-4"><Loading/></div>}
         {group === 'skills' && <p className="p-4 muted">Skills 由 daemon 读取。请在全局资产目录的 skills 子目录中维护 SKILL.md。</p>}
         {!assets[group].length && !library.loading && <Empty icon={Boxes} title={'暂无 ' + labels[group]}/>}
-        {assets[group].map(asset => <div className="asset-row row" key={asset.id}>
-          <div className="grow min-w-0">
-            <h3>{asset.name}</h3><code className="muted">{asset.id}</code>
-            <p className="truncate">{'content' in asset ? asset.content : 'sourceDir' in asset ? asset.sourceDir :
-              RISK_LEVELS.map(level => level + ' → ' + asset.permissionPolicy[level]).join('　')}</p>
-          </div>
-          {group !== 'skills' && !('sourceDir' in asset) && <>
-            <button disabled={busy} onClick={() => edit({ group, value: asset })}><FilePenLine/>编辑</button>
-            <button disabled={busy} className="danger" onClick={() => remove(group, asset.id)}><Trash2/>删除</button>
-          </>}
-        </div>)}
+        {assets[group].map(asset => {
+          const isRule = 'content' in asset;
+          const isSkill = 'sourceDir' in asset;
+          const preview = isRule
+            ? asset.content.replace(/\s+/g, ' ').trim()
+            : isSkill
+            ? asset.sourceDir
+            : [
+              asset.ruleIds.length ? '规则 ' + asset.ruleIds.join(', ') : '',
+              asset.mcpServerIds.length ? 'MCP ' + asset.mcpServerIds.join(', ') : '',
+              asset.skillIds.length ? 'Skills ' + asset.skillIds.join(', ') : '',
+            ].filter(Boolean).join('　·　') || '未绑定额外规则、MCP 或 Skills';
+          return <div className="asset-row" key={asset.id}>
+            <div className="asset-main">
+              <div className="row flex-wrap asset-title">
+                <h3>{asset.name}</h3>
+                <code className="pill muted">{asset.id}</code>
+                {isRule && <span className="pill">{asset.content.trim().split(/\r?\n/).length} 行 · {number(asset.content.length)} 字</span>}
+                {!isRule && !isSkill && RISK_LEVELS.map(level =>
+                  <span className="pill" key={level}>{level} → {asset.permissionPolicy[level]}</span>)}
+              </div>
+              <p className="asset-preview">{preview}</p>
+            </div>
+            {group !== 'skills' && !isSkill && <div className="asset-actions">
+              <button type="button" disabled={busy} onClick={() => edit({ group, value: asset })}><FilePenLine/>编辑</button>
+              <button type="button" disabled={busy} className="danger" onClick={() => remove(group, asset.id)}><Trash2/>删除</button>
+            </div>}
+          </div>;
+        })}
       </>}
     </section>
     </ProbeCards>

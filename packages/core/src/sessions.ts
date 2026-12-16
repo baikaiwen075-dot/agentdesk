@@ -217,6 +217,7 @@ export class AgentSessions {
     // ACP only supports one outstanding prompt per session. Drain subsequent turns in order.
     session.queue.push(prompt);
     session.followUps?.push(prompt);
+    this.diagnostic(taskId, '追加对话指令：\n' + prompt.trim());
   }
 
   async cancel(taskId: string) {

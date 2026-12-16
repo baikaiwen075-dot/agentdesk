@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare, Trash2, Wrench } from 'lucide-react';
-import type { AgentEvent } from '@agentdesk/shared';
+import type { AgentEvent, ProviderManifest } from '@agentdesk/shared';
 import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { summarizeReviewFindings } from '../lib/reviewFix';
@@ -10,15 +10,48 @@ import { DiffViewer } from './DiffViewer';
 import { ReviewFixModal } from './ReviewFixModal';
 import { ReviewTranslation } from './ReviewTranslation';
 import { TaskBadges } from './TaskBadges';
-import { clock, Loading, Modal, Notice, number, Status, Tabs } from './ui';
+import { clock, dualMoney, Loading, Modal, Notice, number, Status, Tabs } from './ui';
 
-function eventDetails(event: AgentEvent) {
+function formatUsageText(usage: Extract<AgentEvent, { kind: 'usage' }>['usage'], provider?: ProviderManifest) {
+  const total = tokens(usage);
+  const parts = [number(total) + ' Tokens'];
+  if (total > 0) {
+    const breakdown = ['输入 ' + number(usage.inputTokens), '输出 ' + number(usage.outputTokens)];
+    if (usage.cacheReadTokens) breakdown.push('缓存读 ' + number(usage.cacheReadTokens));
+    if (usage.cacheWriteTokens) breakdown.push('缓存写 ' + number(usage.cacheWriteTokens));
+    parts[0] += '（' + breakdown.join(' · ') + '）';
+  }
+  if (provider?.defaults.billingMode === 'api') {
+    const p = provider.defaults.pricingPer1MTokens;
+    const usd = usage.directCostUsd ?? (p ? (
+      usage.inputTokens * p.inputUsd
+      + usage.outputTokens * p.outputUsd
+      + (usage.cacheReadTokens ?? 0) * (p.cacheReadUsd ?? p.inputUsd)
+      + (usage.cacheWriteTokens ?? 0) * (p.cacheWriteUsd ?? p.inputUsd)
+    ) / 1_000_000 : undefined);
+    if (usd !== undefined) parts.push('约 ' + dualMoney(usd));
+  } else if (usage.directCostUsd !== undefined && usage.directCostUsd > 0) {
+    parts.push('约 ' + dualMoney(usage.directCostUsd));
+  }
+  return parts.join(' · ');
+}
+
+function eventDetails(event: AgentEvent, provider?: ProviderManifest): {
+  title: string; text: string; tone: string; collapsible?: boolean;
+} {
   switch (event.kind) {
-    case 'message': return { title: 'Agent', text: event.text, tone: 'cyan' };
+    case 'message':
+      if (event.channel === 'thought') return { title: '思考过程', text: event.text, tone: 'muted', collapsible: true };
+      if (event.channel === 'plan') return { title: '执行计划', text: event.text, tone: 'violet' };
+      return { title: 'Agent', text: event.text, tone: 'cyan' };
     case 'status': return { title: '状态更新', text: statusText[event.status], tone: 'violet' };
-    case 'diagnostic': return { title: '诊断 · ' + event.level, text: event.message, tone: event.level === 'error' ? 'rose' : 'muted' };
+    case 'diagnostic': {
+      const followUp = /^(?:原地追加修改指令(?:（[^）]*）)?|追加对话指令)：\n([\s\S]+)$/.exec(event.message);
+      if (followUp?.[1]) return { title: '追加对话', text: followUp[1], tone: 'user-prompt' };
+      return { title: '诊断 · ' + event.level, text: event.message, tone: event.level === 'error' ? 'rose' : 'muted' };
+    }
     case 'permission_request': return { title: '权限请求 · ' + event.action, text: event.description, tone: 'amber' };
-    case 'usage': return { title: 'Token 用量', text: number(tokens(event.usage)) + ' Tokens', tone: 'muted' };
+    case 'usage': return { title: 'Token 用量', text: formatUsageText(event.usage, provider), tone: 'muted' };
     case 'tool_call': return { title: '调用 · ' + event.name, text: JSON.stringify(event.input, null, 2), tone: 'violet' };
     case 'tool_result': return { title: '工具返回', text: JSON.stringify(event.output, null, 2), tone: event.isError ? 'rose' : 'emerald' };
   }
@@ -49,17 +82,23 @@ function Timeline({ task, mobileScroll, children }: InspectorProps & { children?
       last.text += event.text;
     } else rows.push({ ...event });
   }
+  const provider = state.providers.find(p => p.id === task.providerId);
   const reviewed = rows.findLastIndex(event => event.kind === 'diagnostic' && event.message === 'Cross-review complete');
   return <div ref={ref} className="scroll timeline grow">
     <Notice error={eventError} retry={refresh}/>
-    <div className="entry"><div className="row"><b>任务指令</b><time>{clock(task.createdAt)}</time></div><pre>{task.prompt}</pre></div>
+    <div className="entry user-prompt"><div className="row"><b>任务指令</b><time>{clock(task.createdAt)}</time></div><pre>{task.prompt}</pre></div>
     {events && events.length >= 600 && <small>显示最近 600 条事件</small>}
     {rows.map((event, i) => {
-      const { title, text, tone } = eventDetails(event);
+      const { title, text, tone, collapsible } = eventDetails(event, provider);
       return <Fragment key={i}>
         <div className={'entry ' + tone}>
-          <div className="row"><b>{title}</b><time>{clock(event.timestamp)}</time></div>
-          <pre className={event.kind.startsWith('tool') ? 'code-box' : ''}>{text}</pre>
+          {collapsible ? <details className="thought-box">
+            <summary className="row"><b>{title}</b><small>点击展开</small><time className="ml-auto">{clock(event.timestamp)}</time></summary>
+            <pre>{text}</pre>
+          </details> : <>
+            <div className="row"><b>{title}</b><time>{clock(event.timestamp)}</time></div>
+            <pre className={event.kind.startsWith('tool') ? 'code-box' : ''}>{text}</pre>
+          </>}
         </div>
         {i === reviewed && children}
       </Fragment>;
@@ -207,8 +246,10 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
   const canCleanup = requiredCleanup || ((workerTree || !!canOpenTerminal)
     && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit)));
   const promptHint = !canPrompt ? '当前没有可追加指令的执行会话'
-    : mobile ? (task.status === 'reviewing' ? '输入修改意见…' : '追加指令…')
+    : mobile ? (task.status === 'reviewing' ? '输入修改意见…' : '继续对话或追加指令…')
     : task.status === 'reviewing' ? '输入修改意见，直接在当前工作区原地继续修改…  Ctrl + Enter 发送'
+    : task.status === 'completed' ? '继续在此对话或追加新指令（自动衔接本栏上下文）…  Ctrl + Enter 发送'
+    : task.status === 'failed' || task.status === 'cancelled' ? '输入补充说明，在当前工作区继续执行…  Ctrl + Enter 发送'
     : '追加指令…  Ctrl + Enter 发送';
   function changeTab(next: typeof tab) {
     if (next === tab) return;
@@ -226,7 +267,9 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
       const res = await api.prompt(task.id, prompt.trim());
       setPrompt('');
       await refresh();
-      notify(res.mode === 'revise' ? '已启动原地修改（复用当前工作区）' : '已将追加指令放入队列');
+      notify(res.mode === 'revise'
+        ? (task.status === 'completed' ? '已继续对话（复用当前工作区与历史上下文）' : '已启动原地修改（复用当前工作区）')
+        : '已将追加指令放入队列');
     });
   }
   return <section className="panel inspector">

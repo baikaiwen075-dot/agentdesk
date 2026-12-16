@@ -93,7 +93,7 @@
     line-height: 1.45;
   }
   button {
-    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex-shrink: 0;
     min-height: 35px; padding: 7px 13px; font-size: .94rem; font-weight: 500;
     white-space: nowrap; background: var(--panel); color: var(--secondary); cursor: pointer;
     transition: background .14s, color .14s, border-color .14s;
@@ -327,10 +327,15 @@ details:not([open]) > .group-title:after { transform: none; }
 .timeline { padding: 22px; }
 .entry { border-left: 1px solid var(--line); padding: 0 0 23px 20px; position: relative; margin-left: 3px; }
 .entry:before { content: ''; position: absolute; top: 6px; left: -4px; background: currentColor; height: 7px; width: 7px; border-radius: 50%; box-shadow: 0 0 0 4px var(--panel); }
+.entry.user-prompt { color: var(--accent); }
 .entry b { color: inherit; font-size: .93rem; }
 .entry pre { margin: 6px 0 0; color: var(--text); }
 .entry pre:not(.code-box), .approval p { font: 1rem/1.75 var(--font-sans); white-space: pre-wrap; }
 .entry time { color: var(--muted); }
+.thought-box { background: var(--tile); border: 1px solid var(--border); border-radius: 9px; padding: 6px 12px; }
+.thought-box summary { list-style: none; padding: 2px 0; user-select: none; }
+.thought-box summary::-webkit-details-marker { display: none; }
+.thought-box[open] pre { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); color: var(--secondary); font-size: .92rem; }
 .composer { margin: 14px; padding: 8px; display: flex; gap: 6px; align-items: end; border: 1px solid var(--line); border-radius: 10px; background: var(--input); }
 .composer:focus-within { border-color: var(--accent); }
 .composer textarea { border: none; box-shadow: none; resize: none; }
@@ -368,9 +373,27 @@ details:not([open]) > .group-title:after { transform: none; }
 .page h1 > svg { color: var(--accent); width: 22px; height: 22px; }
 .plan-layout > .page-header { grid-column: 1/-1; }
 .plan-layout { grid-template-columns: minmax(0, 1fr) clamp(305px, 34%, 445px); align-items: start; }
-.asset-row { border-top: 1px solid var(--border); padding: 15px 18px; }
-.asset-row code { font-size: 12px; }
-.asset-row p { color: var(--secondary); }
+.asset-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 18px;
+  border-top: 1px solid var(--border); padding: 16px 20px; transition: background .14s;
+}
+.asset-row:hover { background: color-mix(in srgb, var(--blue-bg) 45%, var(--panel)); }
+.asset-main { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.asset-title { gap: 8px; }
+.asset-title code.pill { font-size: 12px; }
+.asset-preview {
+  color: var(--secondary); font-size: .92rem; line-height: 1.65;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.asset-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.asset-actions button { min-width: 82px; padding: 7px 13px; border-radius: 9px; }
+dialog:has(.asset-editor) { width: min(680px, 94vw); }
+.asset-editor textarea { line-height: 1.65; min-height: 240px; }
+.asset-editor-footer { padding-top: 6px; border-top: 1px solid var(--border); }
+@media (max-width: 600px) {
+  .asset-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .asset-actions { justify-content: flex-end; }
+}
 .mcp-hub { padding: var(--gutter); gap: 26px; container-type: inline-size; }
 .mcp-toolbar { flex-wrap: wrap; }
 .mcp-toolbar button { min-height: 40px; border-radius: 10px; }
@@ -457,7 +480,7 @@ dialog:has(.mcp-form) { width: min(580px, 94vw); border-radius: 19px; }
   .mcp-fields + .mcp-fields { margin-top: 6px; }
 }
 
-.bar { display: grid; grid-template-columns: 24% 1fr 7.5rem; gap: 12px; align-items: center; }
+.bar { display: grid; grid-template-columns: 24% 1fr 8.5rem; gap: 12px; align-items: center; }
 .bar code { text-align: right; }
 .queue .panel-head { padding-inline: 12px; }
 .queue .panel-head h2 { gap: 7px; white-space: nowrap; }

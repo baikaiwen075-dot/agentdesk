@@ -269,6 +269,24 @@ describe('stdio ACP', () => {
     }
     expect(extractUsage({ size: 80, used: 0, cost: { currency: 'EUR', amount: 3 } }))
       .toEqual({ inputTokens: 0, outputTokens: 0, contextSize: 80, contextUsed: 0 });
+    const cursor = { cumulativeUsd: 0 };
+    expect(extractUsage({
+      sessionUpdate: 'usage_update', used: 1200, size: 128000,
+      cost: { currency: 'CNY', amount: 7.25 },
+      _meta: { 'codebuddy.ai/messageId': 'msg-1', usage: { inputTokens: 800, outputTokens: 200, inputTokensDetails: { cachedTokens: 300 } } },
+    }, cursor)).toEqual({
+      inputTokens: 500, outputTokens: 200, cacheReadTokens: 300, contextUsed: 1200, contextSize: 128000, directCostUsd: 1,
+    });
+    // Streaming + turn_end duplicate for the same messageId only charges incremental tokens.
+    expect(extractUsage({
+      sessionUpdate: 'usage_update', used: 1250, size: 128000,
+      _meta: { 'codebuddy.ai/messageId': 'msg-1', usage: { inputTokens: 800, outputTokens: 250, inputTokensDetails: { cachedTokens: 300 } } },
+    }, cursor)).toEqual({
+      inputTokens: 0, outputTokens: 50, cacheReadTokens: 0, contextUsed: 1250, contextSize: 128000,
+    });
+    // DeepSeek prompt_cache_hit_tokens + prompt_cache_miss_tokens split.
+    expect(extractUsage({ prompt_cache_hit_tokens: 400, prompt_cache_miss_tokens: 150, completion_tokens: 90 }))
+      .toEqual({ inputTokens: 150, outputTokens: 90, cacheReadTokens: 400 });
   }, 15_000);
 
   it.each(['refusal', 'max_tokens', 'max_turn_requests', 'unknown', 'cancelled'])('propagates %s', async (reason) => {
@@ -305,6 +323,12 @@ describe('stdio ACP', () => {
       const events = await collect(adapter.prompt(id, 'patch'));
       const expected = Ctor === UniversalAcpAdapter ? [home, ...extraArgs] : ['--json', ...extraArgs, 'patch'];
       expect(events.find((e) => e.kind === 'message')?.text).toBe(JSON.stringify(expected));
+      if (Ctor === UniversalAcpAdapter) {
+        // Minimal ACP servers that omit wire usage still get a positive fallback token estimate.
+        const fallbackUsage = events.find((e) => e.kind === 'usage');
+        expect(fallbackUsage?.kind === 'usage' && fallbackUsage.usage.inputTokens).toBeGreaterThan(0);
+        expect(fallbackUsage?.kind === 'usage' && fallbackUsage.usage.outputTokens).toBeGreaterThan(0);
+      }
       if (Ctor === HeadlessJsonAdapter) expect(events.find((e) => e.kind === 'tool_call')?.input).toMatchObject({ DSH_HOME: home });
     } finally { await adapter.closeSession(id); }
   }, 12_000);

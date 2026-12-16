@@ -86,6 +86,12 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
       first = false;
     }
     if (text === 'no changes') { finish(id); continue; }
+    if (text.startsWith('chat:')) {
+      const agentsMd = existsSync('AGENTS.md') ? readFileSync('AGENTS.md', 'utf8') : '';
+      message('Reply:' + text.slice(5) + '|hasHistory=' + agentsMd.includes('同一任务历史对话上下文'));
+      finish(id);
+      continue;
+    }
     if (text.startsWith('stop:')) { reply(id, { stopReason: text.slice(5) }); continue; }
     if (text === 'direct-cost') {
       send({

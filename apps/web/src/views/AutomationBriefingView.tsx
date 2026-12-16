@@ -8,7 +8,7 @@ import {
 } from '@agentdesk/shared';
 import { BriefingFields, ScheduleModal } from '../components/ScheduleModal';
 import { BriefingWebhookModal } from '../components/BriefingWebhookModal';
-import { Empty, GuideCallout, HeroKpis, Loading, money, Notice, number, PageHeader } from '../components/ui';
+import { Empty, GuideCallout, HeroKpis, Loading, dualMoney, Notice, number, PageHeader } from '../components/ui';
 import { useAction, useDesk } from '../lib/desk';
 import { shortTime } from './CockpitView';
 
@@ -78,7 +78,7 @@ function Report({ value: b }: { value: StoredBriefing }) {
       <span className="pill violet">待审阅 {stats.reviewingTasks}</span>
       <span className="pill amber">待审批 {stats.pendingApprovals}</span>
       <span className="pill cyan">{number(stats.totalTokens)} Token</span>
-      <span className="pill">API {money(stats.estimatedApiCostUsd)}</span>
+      <span className="pill">API {dualMoney(stats.estimatedApiCostUsd)}</span>
     </div>
     {b.webhookStatus && <small className={b.webhookError ? 'rose' : ''}>
       Webhook · {b.webhookError ?? (b.webhookStatus === 'sent' ? '已发送' : '未推送')}</small>}

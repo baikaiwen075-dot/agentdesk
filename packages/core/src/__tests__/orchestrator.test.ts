@@ -821,4 +821,27 @@ describe('AgentDeskOrchestrator', () => {
     expect(store.listTasks({ planId: plan.id })).toEqual([]);
     unsubscribe();
   }, 45_000);
+
+  it('continues multi-turn conversation in an unmerged completed task and carries prior history', async () => {
+    const { engine, store, projectId, status } = setup();
+    const chat = await engine.dispatchSingleTask({
+      projectId, title: 'multi-turn-chat', providerId: mock.id, prompt: 'chat:你好第一轮',
+    });
+    await status(chat.id, 'completed');
+    expect(engine.canPromptTask(chat.id)).toBe(true);
+    const firstTree = store.requireTask(chat.id).worktreePath;
+    expect(engine.sendFollowUpPrompt(chat.id, 'chat:继续第二轮')).toEqual({ queued: true, mode: 'revise' });
+    await vi.waitFor(() => {
+      const latest = store.requireTask(chat.id);
+      expect(latest.status).toBe('completed');
+      expect(engine.canPromptTask(chat.id)).toBe(true);
+      const outputs = store.listTaskEvents(chat.id)
+        .map(r => r.event)
+        .filter((e): e is Extract<typeof e, { kind: 'message' }> => e.kind === 'message')
+        .map(e => e.text)
+        .join('\n');
+      expect(outputs).toContain('Reply:继续第二轮|hasHistory=true');
+    }, timeout);
+    expect(store.requireTask(chat.id).worktreePath).toBe(firstTree);
+  }, 35_000);
 });

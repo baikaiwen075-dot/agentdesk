@@ -3,7 +3,7 @@ import type { CostSummary, NodeDescriptor, ProbeResult } from '@agentdesk/shared
 import { Activity, BarChart3, CircleDollarSign, Cloud, Coins, Database, Layers3, Monitor, Radar, RefreshCw, Server } from 'lucide-react';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { active, tokens } from '../lib/state';
-import { Empty, HeroKpis, Loading, Meter, MetricTiles, money, Notice, number, PageHeader } from '../components/ui';
+import { Empty, HeroKpis, Loading, Meter, MetricTiles, money, Notice, number, PageHeader, rmb } from '../components/ui';
 
 function Chart({ label, data, cost, name }: {
   label: string; data: Record<string, CostSummary>; cost: boolean; name?: (id: string) => string;
@@ -13,7 +13,7 @@ function Chart({ label, data, cost, name }: {
   })).sort((a, b) => b.value - a.value);
   const max = entries[0]?.value || 1;
   return <section className="panel">
-    <div className="panel-head"><h2><BarChart3/>{label}</h2><small>{cost ? 'API · USD' : 'Token'}</small></div>
+    <div className="panel-head"><h2><BarChart3/>{label}</h2><small>{cost ? 'API · RMB (¥)' : 'Token'}</small></div>
     {!entries.length ? <Empty icon={BarChart3} title="暂无用量数据"/> :
       <div className="stack p-5">{entries.map(({ id, value }) => <div className="bar" key={id}>
         <span className="truncate" title={id}>{name?.(id) ?? id}</span>
@@ -21,7 +21,7 @@ function Chart({ label, data, cost, name }: {
           <rect width="100%" height="10" rx="4" fill="var(--track)"/>
           <rect width={value / max * 100 + '%'} height="10" rx="4" fill={cost ? 'var(--accent)' : 'var(--cyan)'}/>
         </svg>
-        <code>{cost ? money(value) : number(value)}</code>
+        <code title={cost ? money(value) : undefined}>{cost ? rmb(value) : number(value)}</code>
       </div>)}</div>}
   </section>;
 }
@@ -101,8 +101,8 @@ export function TelemetryNodesView() {
     {loading && !data && <Loading/>}
     <HeroKpis items={[
       { label: '订阅 Token', Icon: Layers3, value: summary ? number(tokens(summary.subscriptionUsage)) : '—', note: '含缓存读写' },
-      { label: 'API 费用 · USD', Icon: CircleDollarSign, value: summary ? money(summary.estimatedApiCostUsd) : '—',
-        note: summary ? '按定价估算 · ' + summary.unpricedApiRecords + ' 条未定价' : '按定价估算' },
+      { label: 'API 费用 · 人民币', Icon: CircleDollarSign, value: summary ? rmb(summary.estimatedApiCostUsd) : '—',
+        note: summary ? '约 ' + money(summary.estimatedApiCostUsd) + ' · ' + summary.unpricedApiRecords + ' 条未定价' : '按定价估算（含 USD 折算）' },
       { label: 'API Token', Icon: Coins, value: summary ? number(tokens(summary.apiUsage)) : '—',
         note: summary ? '缓存读 ' + number(summary.apiUsage.cacheReadTokens ?? 0)
           + ' / 写 ' + number(summary.apiUsage.cacheWriteTokens ?? 0) : '缓存读写' },
@@ -126,13 +126,14 @@ export function TelemetryNodesView() {
     <section className="panel">
       <div className="panel-head"><h2><Database/>用量明细</h2><small>全部项目 · {data?.records.length ?? 0} 条</small></div>
       {data?.records.length ? <div className="scroll"><table>
-        <thead><tr>{['时间', '项目 / 任务', 'Provider / 模型', '来源', '计费', '输入', '输出', '缓存读', '缓存写', '估算 USD']
+        <thead><tr>{['时间', '项目 / 任务', 'Provider / 模型', '来源', '计费', '输入', '输出', '缓存读', '缓存写', '估算人民币', '估算 USD']
           .map(x => <th key={x}>{x}</th>)}</tr></thead>
         <tbody>{data.records.slice().reverse().map(r => <tr key={r.id}>
           <td>{new Date(r.recordedAt).toLocaleString()}</td><td title={r.taskId}>{project(r.projectId)} / {r.taskId.slice(0, 8)}</td>
           <td>{r.providerId} {r.model}</td><td>{r.source}</td><td>{r.billingMode}</td>
           <td>{number(r.usage.inputTokens)}</td><td>{number(r.usage.outputTokens)}</td>
           <td>{number(r.usage.cacheReadTokens ?? 0)}</td><td>{number(r.usage.cacheWriteTokens ?? 0)}</td>
+          <td>{r.estimatedCostUsd === undefined ? '—' : rmb(r.estimatedCostUsd)}</td>
           <td>{r.estimatedCostUsd === undefined ? '—' : money(r.estimatedCostUsd)}</td>
         </tr>)}</tbody>
       </table></div> : <Empty icon={Database} title="暂无记录"/>}

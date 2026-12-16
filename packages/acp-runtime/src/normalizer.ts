@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  AgentEventSchema, PermissionRequestSchema, TokenUsageSchema,
+  AgentEventSchema, PermissionRequestSchema, TokenUsageSchema, USD_TO_CNY,
   type AgentEvent, type PermissionActionType, type PermissionRequest, type RiskLevel, type TokenUsage,
 } from '@agentdesk/shared';
 import { fields, text, type Fields } from './wire.js';
@@ -11,20 +11,49 @@ export function agentEvent(context: EventContext, data: Fields): AgentEvent {
   return AgentEventSchema.parse({ ...context, timestamp: new Date().toISOString(), ...data });
 }
 
-export interface UsageCursor { cumulativeUsd: number }
+export interface UsageCursor {
+  cumulativeUsd: number;
+  messages?: Map<string, TokenUsage>;
+}
+
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF00-\uFFEF]/gu;
+
+export function estimateTextTokens(value: string): number {
+  if (!value) return 0;
+  let cjk = 0;
+  for (const _ of value.matchAll(CJK_CHAR)) cjk++;
+  const other = Math.max(0, value.length - cjk);
+  return Math.max(1, Math.ceil(cjk * 0.75 + other / 4));
+}
 
 export function extractUsage(value: unknown, cursor?: UsageCursor): TokenUsage | undefined {
   const data = fields(value);
-  const u = fields(data.usage ?? data.stats ?? data.tokenUsage ?? data.token_usage ?? data);
-  const inputTokens = u.inputTokens ?? u.input_tokens ?? u.input ?? u.prompt_tokens ?? u.promptTokenCount;
-  const outputTokens = u.outputTokens ?? u.output_tokens ?? u.output ?? u.completion_tokens ?? u.candidatesTokenCount;
+  const meta = fields(data._meta);
+  const response = fields(data.response);
+  const u = fields(
+    data.usage ?? data.stats ?? data.tokenUsage ?? data.token_usage
+    ?? meta.usage ?? meta.rawUsage ?? meta.billingUsage ?? meta.tokenUsage ?? meta.token_usage
+    ?? response.usage ?? data,
+  );
+  const inputDetails = fields(u.prompt_tokens_details ?? u.inputTokensDetails ?? u.input_token_details);
+  const deepseekSplit = typeof u.prompt_cache_miss_tokens === 'number' || typeof u.prompt_cache_hit_tokens === 'number'
+    ? Number(u.prompt_cache_miss_tokens ?? 0) + Number(u.prompt_cache_hit_tokens ?? 0) : undefined;
+  const inputTokens = u.inputTokens ?? u.input_tokens ?? u.promptTokens ?? u.prompt_tokens
+    ?? u.input ?? u.promptTokenCount ?? deepseekSplit;
+  const outputTokens = u.outputTokens ?? u.output_tokens ?? u.completionTokens ?? u.completion_tokens
+    ?? u.output ?? u.candidatesTokenCount;
+  const nestedCached = inputDetails.cached_tokens ?? inputDetails.cachedTokens;
   const cacheReadTokens = u.cacheReadTokens ?? u.cachedReadTokens ?? u.cache_read_tokens ?? u.cached_read_tokens
-    ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? u.cached ?? u.cachedContentTokenCount;
+    ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? u.cached ?? u.cachedContentTokenCount
+    ?? u.prompt_cache_hit_tokens ?? nestedCached;
   const cacheWriteTokens = u.cacheWriteTokens ?? u.cachedWriteTokens ?? u.cache_write_tokens
     ?? u.cached_write_tokens ?? u.cache_creation_input_tokens;
   const cost = fields(u.cost ?? data.cost);
-  const usd = text(cost.currency)?.toUpperCase() === 'USD' && typeof cost.amount === 'number'
-    && Number.isFinite(cost.amount) && cost.amount >= 0 ? cost.amount : undefined;
+  const currency = text(cost.currency)?.toUpperCase();
+  const rawAmount = typeof cost.amount === 'number' && Number.isFinite(cost.amount) && cost.amount >= 0 ? cost.amount : undefined;
+  const usd = rawAmount === undefined ? undefined
+    : currency === 'USD' ? rawAmount
+    : currency === 'CNY' || currency === 'RMB' ? rawAmount / USD_TO_CNY : undefined;
   const previous = cursor?.cumulativeUsd ?? 0;
   // Context occupancy is a gauge. A growing window does not imply billable input.
   const contextUsed = u.used ?? data.used;
@@ -40,10 +69,37 @@ export function extractUsage(value: unknown, cursor?: UsageCursor): TokenUsage |
     ...(usd !== undefined && { directCostUsd: Math.max(0, usd - previous) }),
   });
   if (!result.success) return;
-  // Both live and JSONL consumers charge uncached input separately. Only Codex's
-  // cached_input_tokens is included in input_tokens. Claude's cache fields are additive.
-  if (u.cached_input_tokens !== undefined && u.input_tokens !== undefined) {
+  // Both live and JSONL consumers charge uncached input separately. Codex, OpenAI/Cordis
+  // prompt_tokens_details, and DeepSeek prompt_cache_hit_tokens include cached tokens in total input.
+  const includesCachedInInput = (u.cached_input_tokens !== undefined && u.input_tokens !== undefined)
+    || (u.prompt_cache_hit_tokens !== undefined && (u.prompt_tokens !== undefined || deepseekSplit !== undefined))
+    || (nestedCached !== undefined && (u.prompt_tokens !== undefined || u.inputTokens !== undefined || u.input_tokens !== undefined));
+  if (includesCachedInInput) {
     result.data.inputTokens = Math.max(0, result.data.inputTokens - (result.data.cacheReadTokens ?? 0));
+  }
+  const messageId = text(meta.messageId ?? meta['codebuddy.ai/messageId'] ?? data.messageId ?? u.messageId);
+  const hasTokenCounts = result.data.inputTokens > 0 || result.data.outputTokens > 0
+    || (result.data.cacheReadTokens ?? 0) > 0 || (result.data.cacheWriteTokens ?? 0) > 0;
+  if (cursor && messageId && hasTokenCounts) {
+    cursor.messages ??= new Map();
+    const seen = cursor.messages.get(messageId);
+    const next: TokenUsage = {
+      inputTokens: Math.max(seen?.inputTokens ?? 0, result.data.inputTokens),
+      outputTokens: Math.max(seen?.outputTokens ?? 0, result.data.outputTokens),
+      cacheReadTokens: Math.max(seen?.cacheReadTokens ?? 0, result.data.cacheReadTokens ?? 0),
+      cacheWriteTokens: Math.max(seen?.cacheWriteTokens ?? 0, result.data.cacheWriteTokens ?? 0),
+    };
+    cursor.messages.set(messageId, next);
+    if (seen) {
+      result.data.inputTokens = Math.max(0, result.data.inputTokens - seen.inputTokens);
+      result.data.outputTokens = Math.max(0, result.data.outputTokens - seen.outputTokens);
+      if (result.data.cacheReadTokens !== undefined) {
+        result.data.cacheReadTokens = Math.max(0, result.data.cacheReadTokens - (seen.cacheReadTokens ?? 0));
+      }
+      if (result.data.cacheWriteTokens !== undefined) {
+        result.data.cacheWriteTokens = Math.max(0, result.data.cacheWriteTokens - (seen.cacheWriteTokens ?? 0));
+      }
+    }
   }
   if (cursor && usd !== undefined) cursor.cumulativeUsd = Math.max(previous, usd);
   return result.data;

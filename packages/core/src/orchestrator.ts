@@ -96,6 +96,7 @@ interface Workspace {
   checkpoint: boolean;
   artifacts?: boolean;
   spec?: PlanSpec;
+  conversation?: string;
 }
 type FollowUpOptions = Omit<z.input<typeof FollowUpSchema>, 'prompt'>;
 type Automation = Pick<StoredTask, 'autoReviewProviderId' | 'autoReviewLoop' | 'autoReviewMaxRounds' | 'fallbackProviderIds'>;
@@ -218,7 +219,8 @@ export class AgentDeskOrchestrator {
   }
 
   private canReviseTask(task: StoredTask): boolean {
-    if (this.closing || task.status !== 'reviewing' || this.jobs.has(task.id) || this.mutating.has(task.id)) return false;
+    if (this.closing || !['reviewing', 'completed', 'failed', 'cancelled'].includes(task.status)
+      || !!task.mergedTargetCommit || this.jobs.has(task.id) || this.mutating.has(task.id)) return false;
     if (!task.worktreePath || (!task.branchName && this.store.requireProject(task.projectId).workspaceMode !== 'folder_artifacts')
       || !task.providerId || (task.nodeId !== this.nodeId && !this.remote?.isNodeOnline(task.nodeId))
       || ((task.nodeId === this.nodeId || !task.branchName) && !existsSync(task.worktreePath))) return false;
@@ -288,7 +290,7 @@ export class AgentDeskOrchestrator {
       this.jobs.delete(id);
       if (planId) this.schedulePlan(planId);
       const latest = this.store.getTask(id);
-      if (latest && (preserveStatus || latest.status === 'reviewing')) this.sessions.publishTask(latest);
+      if (latest && (preserveStatus || latest.status === 'reviewing' || this.canReviseTask(latest))) this.sessions.publishTask(latest);
     });
     this.jobs.set(id, { controller, done, preserveStatus });
     return done;
@@ -302,7 +304,7 @@ export class AgentDeskOrchestrator {
 
   refreshNodeTasks(nodeId: StoredTask['nodeId']) {
     for (const task of this.store.listTasks()) {
-      if (task.nodeId === nodeId && task.status === 'reviewing') this.sessions.publishTask(task);
+      if (task.nodeId === nodeId && (task.status === 'reviewing' || this.canReviseTask(task))) this.sessions.publishTask(task);
     }
   }
 
@@ -751,7 +753,7 @@ export class AgentDeskOrchestrator {
   }
 
   private async runRemote(task: StoredTask, project: Project, assignment: Assignment, prompt: string, signal: AbortSignal,
-    execution?: { followUps: string[]; artifacts?: boolean; spec?: PlanSpec }) {
+    execution?: { followUps: string[]; artifacts?: boolean; spec?: PlanSpec; conversation?: string }) {
     const { id: taskId, nodeId } = task;
     const { provider, profile, library } = assignment;
     const worker = this.worker(nodeId);
@@ -759,8 +761,9 @@ export class AgentDeskOrchestrator {
     await worker.call(nodeId, 'check_policy', { providerId: provider.id, projectPolicy: project.dataPolicy });
     signal.throwIfAborted();
     const root = execution?.artifacts ? artifactRoot(project, task) : undefined;
-    const assets = execution && await portableAssets(library, profile,
-      contractBrief(execution.spec, task.writeScope, execution.artifacts), this.options.resolveSecret);
+    const brief = execution && [contractBrief(execution.spec, task.writeScope, execution.artifacts), execution.conversation]
+      .filter(Boolean).join('\n\n');
+    const assets = execution && await portableAssets(library, profile, brief ?? '', this.options.resolveSecret);
     if (root) await this.cancellable(task, signal, bridge => bridge.call(nodeId, 'create_workspace', {
       taskId, defaultBranch: project.defaultBranch, parents: [],
     }));
@@ -800,19 +803,20 @@ export class AgentDeskOrchestrator {
 
   private async runWorkspaceTurn(
     task: StoredTask, { provider, profile, library }: Assignment, prompt: string, followUps: string[],
-    { worktree, allocatedPort, signal, spec, artifacts }: Workspace,
+    { worktree, allocatedPort, signal, spec, artifacts, conversation }: Workspace,
   ) {
     if (task.nodeId !== this.nodeId) {
       const project = this.store.requireProject(task.projectId);
-      return this.runRemote(task, project, { provider, profile, library }, prompt, signal, { followUps, artifacts, spec });
+      return this.runRemote(task, project, { provider, profile, library }, prompt, signal, { followUps, artifacts, spec, conversation });
     }
     await this.scratch(async (runtimeDir) => {
       signal.throwIfAborted();
       const project = this.store.requireProject(task.projectId);
       if (artifacts) artifactRoot(project, task);
+      const brief = [contractBrief(spec, task.writeScope, artifacts), conversation].filter(Boolean).join('\n\n');
       const config = compileWorkspaceConfig({
         provider, worktreePath: worktree.path, runtimeDir, roleProfile: profile, library,
-        contractBriefMarkdown: contractBrief(spec, task.writeScope, artifacts), resolveSecret: this.options.resolveSecret ?? (() => undefined),
+        contractBriefMarkdown: brief, resolveSecret: this.options.resolveSecret ?? (() => undefined),
       });
       try {
         if (artifacts) mountReferences(project, task);
@@ -1017,6 +1021,46 @@ export class AgentDeskOrchestrator {
     }
   }
 
+  private buildConversationContext(task: StoredTask): string | undefined {
+    const rows = this.store.listTaskEvents(task.id);
+    if (!rows.length) return undefined;
+    const turns: { role: '用户' | 'Assistant'; text: string }[] = [{ role: '用户', text: task.prompt.trim() }];
+    let lastSession: string | undefined;
+    for (const { event } of rows) {
+      if (event.kind === 'diagnostic') {
+        const match = /^(?:原地追加修改指令(?:（[^）]*）)?|追加对话指令)：\n([\s\S]+)$/.exec(event.message);
+        if (match?.[1]?.trim()) {
+          turns.push({ role: '用户', text: match[1].trim() });
+          lastSession = undefined;
+        }
+      } else if (event.kind === 'message' && (!event.channel || event.channel === 'output') && event.text) {
+        const prev = turns.at(-1);
+        if (prev?.role === 'Assistant' && lastSession === event.sessionId) prev.text += event.text;
+        else {
+          turns.push({ role: 'Assistant', text: event.text });
+          lastSession = event.sessionId;
+        }
+      }
+    }
+    const cleaned = turns
+      .map(t => ({ role: t.role, text: t.text.trim().slice(0, 2400) }))
+      .filter(t => t.text.length > 0);
+    if (!cleaned.some(t => t.role === 'Assistant')) return undefined;
+    const selected: string[] = [];
+    let budget = 12_000;
+    for (let i = cleaned.length - 1; i >= 0; i--) {
+      const line = `**${cleaned[i]!.role}**：\n${cleaned[i]!.text}`;
+      if (selected.length > 0 && line.length > budget) break;
+      selected.unshift(line);
+      budget -= line.length;
+    }
+    return [
+      '## 同一任务历史对话上下文',
+      '以下为当前任务此前已完成的对话记录（仅供上下文衔接参考，请结合工作区现状直接回应用户的最新指令）：',
+      ...selected,
+    ].join('\n\n');
+  }
+
   private async reviseTask(
     task: StoredTask, assignment: Assignment, prompt: string, signal: AbortSignal,
     settings: Automation, checkpoint: boolean, spec?: PlanSpec,
@@ -1027,6 +1071,7 @@ export class AgentDeskOrchestrator {
     const worktree = artifacts ? {
       repoPath: project.repoPath, path: artifactRoot(project, task), branch: '', baseCommit: '',
     } : await this.tree(task);
+    const conversation = this.buildConversationContext(task);
     const activeTask = this.sessions.update(task.id, {
       status: 'running',
       providerId: assignment.provider.id,
@@ -1038,7 +1083,7 @@ export class AgentDeskOrchestrator {
     // Checkpoint prior uncommitted changes so the worktree starts clean and retains an undo point on the task branch.
     if (!artifacts) await this.checkpoint(task, worktree, 'Checkpoint before revision');
     const allocatedPort = await allocateFreePort();
-    await this.executeAndReview(activeTask, assignment, { worktree, allocatedPort, signal, checkpoint, spec, artifacts }, prompt);
+    await this.executeAndReview(activeTask, assignment, { worktree, allocatedPort, signal, checkpoint, spec, artifacts, conversation }, prompt);
   }
 
   private async tree(task: StoredTask): Promise<WorktreeInfo> {

@@ -9,7 +9,8 @@ import {
 import { AcpClient } from './acp-client.js';
 import { runWithTimeout, type ExecutionOptions } from './execution.js';
 import {
-  agentEvent, extractUsage, normalizeAcpUpdate, normalizeHeadlessLine, normalizePermissionRequest, type EventContext,
+  agentEvent, estimateTextTokens, extractUsage, normalizeAcpUpdate, normalizeHeadlessLine, normalizePermissionRequest,
+  type EventContext, type UsageCursor,
 } from './normalizer.js';
 import { probeProvider } from './probe.js';
 import { killProcessTree, spawnSafeProcess, type SpawnOptions } from './spawner.js';
@@ -198,7 +199,17 @@ export class UniversalAcpAdapter extends Adapter {
     signal?.throwIfAborted();
     let sessionId: string | undefined;
     let lastUsage: string | undefined;
-    const cursor = { cumulativeUsd: 0 };
+    let sawBillableUsage = false;
+    let emittedOutputTokens = 0;
+    let toolInputTokens = 0;
+    let toolTurns = 0;
+    let baselineContextUsed: number | undefined;
+    const gauge: { contextUsed?: number; contextSize?: number } = {};
+    const cursor: UsageCursor = { cumulativeUsd: 0 };
+    const isBillable = (u: {
+      inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; directCostUsd?: number;
+    }) => u.inputTokens > 0 || u.outputTokens > 0 || (u.cacheReadTokens ?? 0) > 0
+      || (u.cacheWriteTokens ?? 0) > 0 || u.directCostUsd !== undefined;
     const client = new AcpClient({
       ...this.manifest.acp, args: [...this.manifest.acp.args, ...spawnOptions.extraArgs], spawnOptions,
       signal, timeoutMs, idleTimeoutMs,
@@ -206,7 +217,20 @@ export class UniversalAcpAdapter extends Adapter {
       onUpdate: (params) => {
         if (!sessionId || params.sessionId !== sessionId) return;
         for (const event of normalizeAcpUpdate(params, session.context, cursor)) {
-          if (event.kind === 'usage') lastUsage = JSON.stringify(event.usage);
+          if (event.kind === 'usage') {
+            if (event.usage.contextUsed !== undefined) gauge.contextUsed = event.usage.contextUsed;
+            if (event.usage.contextSize !== undefined) gauge.contextSize = event.usage.contextSize;
+            if (!isBillable(event.usage)) continue;
+            sawBillableUsage = true;
+            lastUsage = JSON.stringify(event.usage);
+          } else if (event.kind === 'message') {
+            emittedOutputTokens += estimateTextTokens(event.text);
+          } else if (event.kind === 'tool_call') {
+            emittedOutputTokens += estimateTextTokens(event.name) + estimateTextTokens(JSON.stringify(event.input ?? ''));
+          } else if (event.kind === 'tool_result') {
+            toolInputTokens += estimateTextTokens(JSON.stringify(event.output ?? ''));
+            toolTurns++;
+          }
           session.emit(event);
         }
       },
@@ -224,14 +248,48 @@ export class UniversalAcpAdapter extends Adapter {
       return {
         async prompt(prompt) {
           lastUsage = undefined;
+          sawBillableUsage = false;
+          emittedOutputTokens = 0;
+          toolInputTokens = 0;
+          toolTurns = 0;
+          gauge.contextUsed = undefined;
+          gauge.contextSize = undefined;
           const result = await client.prompt({ sessionId: remote.sessionId, prompt });
           const usage = extractUsage(result, cursor);
-          if (usage && JSON.stringify(usage) !== lastUsage) {
-            session.emit(agentEvent(session.context, { kind: 'usage', usage }));
+          if (usage) {
+            if (usage.contextUsed !== undefined) gauge.contextUsed = usage.contextUsed;
+            if (usage.contextSize !== undefined) gauge.contextSize = usage.contextSize;
+            if (isBillable(usage) && JSON.stringify(usage) !== lastUsage) {
+              sawBillableUsage = true;
+              session.emit(agentEvent(session.context, { kind: 'usage', usage }));
+            }
           }
           if (result.stopReason === 'cancelled') return 'cancelled' as const;
           if (result.stopReason !== undefined && result.stopReason !== 'end_turn') {
             throw new Error('ACP prompt stopped: ' + String(result.stopReason));
+          }
+          // Fallback for minimal ACP bridges (such as @deepseek-ai/dsh-acp) or gauge-only updates
+          // that omit token breakdowns on the wire.
+          if (!sawBillableUsage && (emittedOutputTokens > 0 || (gauge.contextUsed ?? 0) > (baselineContextUsed ?? 0))) {
+            const promptTokens = estimateTextTokens(prompt) + toolInputTokens;
+            const outputTokens = Math.max(1, emittedOutputTokens);
+            const deltaGauge = gauge.contextUsed !== undefined && gauge.contextUsed > (baselineContextUsed ?? 0)
+              ? gauge.contextUsed - (baselineContextUsed ?? 0) : undefined;
+            const inputTokens = deltaGauge !== undefined
+              ? Math.max(promptTokens, deltaGauge - outputTokens)
+              : promptTokens * Math.max(1, toolTurns + 1);
+            baselineContextUsed = gauge.contextUsed ?? ((baselineContextUsed ?? 0) + inputTokens + outputTokens);
+            session.emit(agentEvent(session.context, {
+              kind: 'usage',
+              usage: {
+                inputTokens,
+                outputTokens,
+                ...(gauge.contextUsed !== undefined && { contextUsed: gauge.contextUsed }),
+                ...(gauge.contextSize !== undefined && { contextSize: gauge.contextSize }),
+              },
+            }));
+          } else if (gauge.contextUsed !== undefined) {
+            baselineContextUsed = gauge.contextUsed;
           }
         },
         close: (cancel) => cancel ? client.cancel(remote) : client.close(),

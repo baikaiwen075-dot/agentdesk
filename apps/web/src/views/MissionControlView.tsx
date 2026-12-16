@@ -3,7 +3,7 @@ import { Box, ChartNoAxesCombined, FolderPlus, GitBranch, Plus, Workflow } from 
 import { Approvals } from '../components/ApprovalCard';
 import { TaskQueue } from '../components/TaskQueue';
 import { TaskInspector } from '../components/TaskInspector';
-import { Loading, money, Notice, number } from '../components/ui';
+import { dualMoney, Loading, Notice, number } from '../components/ui';
 import { useDesk, useResource } from '../lib/desk';
 import { tokens } from '../lib/state';
 
@@ -20,9 +20,9 @@ function Budget() {
       <Notice error={error} retry={reload}/>
       <div className="row muted">Token 总量<b className="ml-auto mono">{data ?
         number(tokens(data.subscriptionUsage) + tokens(data.apiUsage)) : loading ? <Loading/> : '—'}</b></div>
-      <div className="row muted">API 估算费用<code className="ml-auto">{data ? money(cost) : '—'}</code></div>
+      <div className="row muted">API 估算费用<code className="ml-auto">{data ? dualMoney(cost) : '—'}</code></div>
       <div className="meter"><div style={{ width: ratio + '%' }}/></div>
-      <div className="row justify-between"><small>{limit === undefined ? '未设置预算' : '预算 ' + money(limit)}</small>
+      <div className="row justify-between"><small>{limit === undefined ? '未设置预算' : '预算 ' + dualMoney(limit)}</small>
         <small>{limit === undefined ? '—' : Math.round(ratio) + '%'}</small></div>
       {!!data?.unpricedApiRecords && <small className="amber">{data.unpricedApiRecords} 条 API 用量未定价</small>}
     </div>

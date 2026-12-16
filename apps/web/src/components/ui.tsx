@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { AlertCircle, ChevronDown, Lightbulb, LoaderCircle, RefreshCw, X, type LucideIcon } from 'lucide-react';
-import type { TaskStatus } from '@agentdesk/shared';
+import { USD_TO_CNY, type TaskStatus } from '@agentdesk/shared';
 import { statusText } from '../lib/state';
 
 export const number = (value: number) => value.toLocaleString('zh-CN');
 export const money = (value: number) => '$' + value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+export const rmb = (usd: number) => '¥' + (usd * USD_TO_CNY).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+export const dualMoney = (usd: number) => rmb(usd) + ' (' + money(usd) + ')';
 export const clock = (date: string) => new Date(date).toLocaleTimeString('zh-CN', { hour12: false });
 export function Status({ status }: { status: TaskStatus }) {
   return <span className={'pill ' + status}><i className="dot"/>{statusText[status]}</span>;

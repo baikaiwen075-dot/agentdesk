@@ -22,7 +22,7 @@ import {
   deriveMcpIdFromCommand, deriveMcpIdFromUrl, formatCommandLine, MCP_PRESETS, parseMcpJsonSnippet,
   planMcpImports, recordToRows, rowsToRecord, splitCommandLine, validateMcp,
 } from '../lib/mcp';
-import { AutoReviewSelect, emptyExecution, executionOptions } from '../components/TaskFields';
+import { AutoReviewSelect, ProviderSelect, emptyExecution, executionOptions } from '../components/TaskFields';
 import { ProjectModal, projectSlug, RepositoryHint, windowsGitRegistration } from '../components/ProjectModal';
 import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
 import { RaceComparePanel } from '../components/RaceComparePanel';
@@ -33,7 +33,7 @@ import { ReviewFixModal } from '../components/ReviewFixModal';
 import { TaskBadges } from '../components/TaskBadges';
 import { TaskInspector } from '../components/TaskInspector';
 import { TaskQueue } from '../components/TaskQueue';
-import { GuideCallout, Tabs } from '../components/ui';
+import { dualMoney, GuideCallout, rmb, Tabs } from '../components/ui';
 import { DeskContext, loadEvents, syncSnapshot, useDeskModel } from '../lib/desk';
 import * as deskHooks from '../lib/desk';
 import { createApi, type Task } from '../lib/api';
@@ -1493,5 +1493,52 @@ describe('SSR shell', () => {
     const html = renderToStaticMarkup(createElement(App, { initialMobile: true }));
     for (const label of ['移动导航', '驾驶舱', '审批', '任务', '派单', 'MCP', '最新简报', '立即生成首份简报']) expect(html).toContain(label);
     expect(html).not.toContain('手机预览');
+  });
+
+  it('formats RMB dual-currency costs, collapses thoughts, renders asset actions, and explains excluded reviewers', () => {
+    expect(rmb(1)).toBe('¥7.25');
+    expect(dualMoney(0.01)).toContain('¥0.0725 ($0.01)');
+    const dshProvider: ProviderManifest = {
+      id: 'deepseek-harness', displayName: 'DeepSeek Harness', tier: 'L1',
+      acp: { transport: 'stdio', command: 'dsh', args: ['--profile', 'acp'] }, headless: null,
+      configTargets: { rulesFile: 'AGENTS.md', skillsDir: '.agents/skills', mcpFormat: 'dsh-cordis-yaml' },
+      defaults: { billingMode: 'api', pricingPer1MTokens: { inputUsd: 1.32, outputUsd: 3.96, cacheReadUsd: 0.044 }, dataPolicy: 'private' },
+    };
+    const codebuddyProvider: ProviderManifest = {
+      id: 'codebuddy', displayName: 'CodeBuddy Code (WorkBuddy)', tier: 'L1',
+      acp: { transport: 'stdio', command: 'codebuddy', args: ['--acp'] }, headless: null,
+      configTargets: { rulesFile: 'AGENTS.md', skillsDir: '.agents/skills', mcpFormat: 'claude-json' },
+      defaults: { billingMode: 'subscription', dataPolicy: 'private' },
+    };
+    const completedChat: Task = {
+      ...task, id: 'chat-1', providerId: 'deepseek-harness', status: 'completed', canPrompt: true, canOpenTerminal: true,
+    };
+    const events: AgentEvent[] = [
+      { taskId: 'chat-1', sessionId: 's1', timestamp, kind: 'message', channel: 'thought', text: 'Internal chain of thought' },
+      { taskId: 'chat-1', sessionId: 's1', timestamp, kind: 'message', channel: 'output', text: '中文正式回答' },
+      { taskId: 'chat-1', sessionId: 's1', timestamp, kind: 'usage', usage: { inputTokens: 1000, outputTokens: 500 } },
+      { taskId: 'chat-1', sessionId: 'orchestrator', timestamp, kind: 'diagnostic', level: 'info', message: '原地追加修改指令（deepseek-harness）：\n继续展开讲讲' },
+    ];
+    function ChatView() {
+      const base = useDeskModel('');
+      const state: State = {
+        ...base.state, projects: [project], projectId: project.id, providers: [dshProvider, codebuddyProvider],
+        tasks: [completedChat], events: { 'chat-1': events },
+      };
+      return createElement(DeskContext.Provider, {
+        value: { ...base, state, assets: { ...base.assets, rules: [{ id: 'ds-rule', name: 'ds规范', content: '# Title\nLong markdown rule content' }] } },
+      },
+      createElement(TaskInspector, { task: completedChat, review: () => undefined }),
+      createElement(ProviderSelect, { value: 'deepseek-harness', change: () => undefined, exclude: 'codebuddy', label: '审阅 Provider' }),
+      createElement(AssetHubView, { initialGroup: 'rules' }));
+    }
+    const html = renderToStaticMarkup(createElement(ChatView));
+    expect(html).toContain('class="thought-box"');
+    expect(html).toContain('思考过程');
+    expect(html).toContain('追加对话');
+    expect(html).toContain('继续在此对话或追加新指令');
+    expect(html).toContain('1,500 Tokens（输入 1,000 · 输出 500） · 约 ¥');
+    expect(html).toContain('CodeBuddy Code (WorkBuddy) · codebuddy（当前任务执行方，需选其他模型审阅）');
+    expect(html).toContain('class="asset-actions"');
   });
 });

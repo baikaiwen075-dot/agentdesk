@@ -13,6 +13,7 @@ export function inheritedEnvironment(base: Record<string, string | undefined>) {
 }
 
 export const PROTOCOL_VERSION = '0.1.0';
+export const USD_TO_CNY = 7.25;
 
 export const RISK_LEVELS = ['low', 'medium', 'high'] as const;
 export const TASK_STATUSES = [

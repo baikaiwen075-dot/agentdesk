@@ -6,7 +6,7 @@ import { useAction, useDesk, useResource } from '../lib/desk';
 import { active, tokens } from '../lib/state';
 import { Patch, useTaskDiff } from './DiffViewer';
 import { TaskBadges } from './TaskBadges';
-import { Field, Loading, money, Notice, number, Status } from './ui';
+import { Field, Loading, dualMoney, Notice, number, Status } from './ui';
 
 function Contestant({ task, selected, usage, busy, adopt, remove, cleanupLosers, selectedDiff }: {
   task: Task; selected: boolean; usage?: CostSummary; busy: boolean; cleanupLosers: boolean;
@@ -51,7 +51,7 @@ function Contestant({ task, selected, usage, busy, adopt, remove, cleanupLosers,
     </div>
     <div className="row"><small>Token 总量</small>
       <code>{usage ? number(tokens(usage.apiUsage) + tokens(usage.subscriptionUsage)) : '—'}</code>
-      <small className="ml-auto">USD</small><code>{usage ? money(usage.estimatedApiCostUsd) : '—'}</code>
+      <small className="ml-auto">费用 · RMB/USD</small><code>{usage ? dualMoney(usage.estimatedApiCostUsd) : '—'}</code>
     </div>
     {!!usage?.unpricedApiRecords && <small className="amber">{usage.unpricedApiRecords} 条 API 用量未定价</small>}
     <Notice error={diff.error} retry={diff.reload}/>
