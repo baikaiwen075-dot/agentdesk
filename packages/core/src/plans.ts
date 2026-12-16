@@ -20,10 +20,10 @@ const automation = {
   fallbackProviderIds: ProjectSchema.shape.fallbackProviderIds,
 };
 export const FollowUpSchema = z.object({
-  prompt: text, providerId: provider.optional(), ...automation,
+  prompt: text, providerId: provider.optional(), permissionMode: ProjectSchema.shape.permissionMode, ...automation,
 }).strict();
 const execution = {
-  ...automation, useMemory: z.boolean().optional(),
+  ...automation, useMemory: z.boolean().optional(), permissionMode: ProjectSchema.shape.permissionMode,
   verifyCommand: VerifyCommandSchema.optional(), budgetLimitUsd: z.number().finite().nonnegative().optional(),
 };
 export const DispatchPlanSchema = z.object({

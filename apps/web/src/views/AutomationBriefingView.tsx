@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import {
-  AlarmClock, CalendarClock, Copy, FileText, Moon, Pencil, Play, Plus, ScanLine, Sparkles, Sunrise, Trash2, Webhook,
+  AlarmClock, CalendarClock, Copy, FileText, Pencil, Play, Plus, Radar, ScanLine, Send, Server, Sparkles, Sunrise, Trash2,
 } from 'lucide-react';
 import {
   DEPARTMENT_LABELS, describeCronZh, SchedulePatchSchema, type BriefingInput, type ScheduleInput,
@@ -13,14 +13,15 @@ import { useAction, useDesk } from '../lib/desk';
 import { shortTime } from './CockpitView';
 
 export const templates: ScheduleInput[] = [
-  { name: '个人早间简报', kind: 'briefing', cronExpr: '30 7 * * *' },
-  { name: '全天成果与成本晚报', kind: 'briefing', cronExpr: '0 22 * * *', pushWebhook: true },
-  { name: '代码库健康巡检', kind: 'task', cronExpr: '0 10 * * *', department: 'software',
-    prompt: '只读检查项目构建、依赖和测试状态。列出风险、证据和处理建议，不修改代码。' },
-  { name: '夜间自动化测试回归', kind: 'task', cronExpr: '0 3 * * *', department: 'software',
-    prompt: '按项目说明运行自动化回归测试，汇总通过率和失败用例，给出复现步骤。不修改代码。' },
+  { name: '个人早间简报', kind: 'briefing', cronExpr: '30 7 * * *', pushWebhook: true },
+  { name: '02 情报研究每日产线', kind: 'task', cronExpr: '0 8 * * *', department: 'intelligence', permissionMode: 'auto', pushWebhook: true,
+    prompt: '按今日日期收集最近 24 小时 AI 动态与 GitHub 热门开源项目，核对发布页、许可证与活跃度，按价值排序写入 tech-intelligence-brief.md，并输出简明中文核心摘要。' },
+  { name: '03 甲骨文云与服务运维巡检', kind: 'task', cronExpr: '0 9 * * *', department: 'operations', permissionMode: 'auto', pushWebhook: true,
+    prompt: '只读巡检甲骨文云主机 CPU/内存/磁盘、agentdesk-relay 与 agentdesk-daemon 服务及关键端口状态，分析异常日志与安全风险，生成 ops-health-report.md。' },
+  { name: '01 夜间自动化测试与代码巡检', kind: 'task', cronExpr: '0 3 * * *', department: 'software', permissionMode: 'auto', pushWebhook: true,
+    prompt: '按项目约定运行类型检查与自动化回归测试，汇总通过率、失败用例和风险点，给出复现步骤与修复建议，不修改业务代码。' },
 ];
-const templateIcons = [Sunrise, Moon, ScanLine, AlarmClock];
+const templateIcons = [Sunrise, Radar, Server, ScanLine];
 const statuses = { running: '执行中', succeeded: '成功', failed: '失败' };
 
 function ScheduleCard({ schedule: s, edit, read }: {
@@ -36,7 +37,7 @@ function ScheduleCard({ schedule: s, edit, read }: {
     <div>
       <div className="row flex-wrap"><h3>{s.name}</h3><span className="pill violet">{DEPARTMENT_LABELS[department]}</span></div>
       <small>{describeCronZh(s.cronExpr)} · {project?.name ?? '全部项目'} · {s.kind === 'task' ? s.providerId : '综合简报'}
-        {s.pushWebhook && ' · Webhook'}</small>
+        {s.pushWebhook && ' · Telegram 推送'}</small>
     </div>
     <div>
       <p>下次执行　<time>{s.enabled ? shortTime(s.nextRunAt) : '已暂停'}</time></p>
@@ -81,7 +82,7 @@ function Report({ value: b }: { value: StoredBriefing }) {
       <span className="pill">API {dualMoney(stats.estimatedApiCostUsd)}</span>
     </div>
     {b.webhookStatus && <small className={b.webhookError ? 'rose' : ''}>
-      Webhook · {b.webhookError ?? (b.webhookStatus === 'sent' ? '已发送' : '未推送')}</small>}
+      Telegram 推送 · {b.webhookError ?? (b.webhookStatus === 'sent' ? '已发送' : '未推送')}</small>}
     {b.aiNarrative && <p className="box">{b.aiNarrative}</p>}
     {([['成果亮点', b.highlights, 'emerald'], ['异常与风险', b.anomalies, 'rose'],
       ['待决策事项', b.pendingDecisions, 'amber']] as const).map(([title, items, color]) =>
@@ -132,14 +133,14 @@ export function AutomationBriefingView() {
         note: count === 30 ? '列表仅显示最近 30 份' : briefings.data?.[0] ? '最新 ' + shortTime(briefings.data[0].windowEnd) : '每日综合汇报中心' },
       { label: '下次自动执行', Icon: AlarmClock, value: shortTime(next?.nextRunAt), note: next?.name ?? '暂无下次执行' },
     ]}/>
-    <GuideCallout title="定时任务与汇报设置" tips={[
-      '选择早报或晚报模板即可创建定时简报。巡检和回归测试需要先选择项目与模型。',
-      '在汇报中心选择时间范围并生成简报。如需推送，请先配置 Webhook。',
+    <GuideCallout title="自动化生产线与 Telegram 推送" tips={[
+      '优先落地「01 软件研发」「02 情报研究」「03 基础设施运维」等定时生产线，建议设为「智能自动」审批模式以无人值守运行。',
+      '点击下方「Telegram 推送设置」绑定 Bot Token 与 Chat ID 后，简报与定时产线成果都会自动直达你的 Telegram。',
     ]}/>
-    <h2><Sparkles/>精选定时模板</h2>
+    <h2><Sparkles/>精选产线与简报模板</h2>
     <div className="schedule-templates">
       {templates.map((item, i) => {
-        const Icon = templateIcons[i]!;
+        const Icon = templateIcons[i] ?? AlarmClock;
         const exists = item.kind === 'briefing' && schedules.data?.some(s =>
           s.kind === item.kind && s.cronExpr === item.cronExpr && !s.projectId && s.name === item.name);
         return <button key={item.name} disabled={action.busy || exists} onClick={() => {
@@ -148,7 +149,7 @@ export function AutomationBriefingView() {
         }}>
           <span className="row"><Icon/>{describeCronZh(item.cronExpr)}</span>
           <strong>{item.name}</strong>
-          <small>{exists ? '已创建' : item.kind === 'task' ? '选择项目和模型 →' : item.pushWebhook ? '一键创建 · 含 Webhook 推送' : '一键创建 +'}</small>
+          <small>{exists ? '已创建' : item.kind === 'task' ? '绑定项目和模型（含 Telegram 推送）→' : item.pushWebhook ? '一键创建 · 含 Telegram 推送' : '一键创建 +'}</small>
         </button>;
       })}
     </div>
@@ -161,14 +162,14 @@ export function AutomationBriefingView() {
     <section id="briefing-center" ref={center} className="panel">
       <div className="panel-head flex-wrap">
         <h2><FileText/>每日综合汇报中心</h2>
-        <button onClick={() => setWebhook(true)}><Webhook/>Webhook 推送设置</button>
+        <button onClick={() => setWebhook(true)}><Send/>Telegram 推送设置</button>
       </div>
       <div className="generate-row">
         <BriefingFields value={params} change={setParams}/>
         <button className="primary" disabled={generate.busy} onClick={() => generate.run(async () => {
           const briefing = await api.generateBriefing(params);
           select(briefing.id); briefings.reload();
-          notify(params.pushWebhook && briefing.webhookStatus === 'skipped' ? '已生成，Webhook 未启用' : '已生成简报');
+          notify(params.pushWebhook && briefing.webhookStatus === 'skipped' ? '已生成，Telegram 推送尚未启用' : '已生成简报');
         })}>{generate.busy ? <Loading text="生成中"/> : <><Sparkles/>立即生成简报</>}</button>
       </div>
       <Notice error={generate.error || briefings.error} retry={briefings.reload}/>

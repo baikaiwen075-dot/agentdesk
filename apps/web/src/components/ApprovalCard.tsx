@@ -28,6 +28,22 @@ export function ApprovalCard({ request, mobile = false }: { request: PermissionR
       }
     });
   }
+  function approveAndAuto() {
+    void run(async () => {
+      try {
+        const saved = await api.decide(request.id, {
+          decision: 'allow', reason: reason.trim() || '批准并切换至智能自动模式', decidedVia: mobile ? 'mobile' : 'desktop',
+        });
+        if (saved.decision) push({ type: 'approval_decision', version: PROTOCOL_VERSION, decision: saved.decision });
+        if (task) await api.updateTask(task.id, { permissionMode: 'auto' });
+        await refresh();
+        notify('已批准并切换本任务为「智能自动」模式');
+      } catch (e) {
+        void refresh();
+        throw e;
+      }
+    });
+  }
   return <article id={'approval-' + request.id} className="approval stack">
     <div className="row">
       <span className={'pill ' + request.risk}>{({ low: '低', medium: '中', high: '高' })[request.risk]}风险</span>
@@ -50,6 +66,11 @@ export function ApprovalCard({ request, mobile = false }: { request: PermissionR
       <button disabled={busy} className="danger" onClick={() => decide('deny')}><X/>拒绝</button>
       <button disabled={busy} className="approve" onClick={() => decide('allow')}>{busy ? <Loading/> : <><Check/>批准</>}</button>
     </div>
+    {task && task.permissionMode !== 'auto' && task.permissionMode !== 'full_access' && (
+      <button type="button" disabled={busy} onClick={approveAndAuto}>
+        <ShieldCheck/>批准并切换本任务为「智能自动」
+      </button>
+    )}
   </article>;
 }
 

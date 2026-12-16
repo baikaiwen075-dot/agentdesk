@@ -1,12 +1,15 @@
 import { useMemo, useState } from 'react';
 import { CalendarClock } from 'lucide-react';
 import {
-  CreateScheduleSchema, describeCronZh, nextCronRunAt, type BriefingInput, type DepartmentId, type ScheduleInput,
+  CreateScheduleSchema, describeCronZh, nextCronRunAt, type BriefingInput, type DepartmentId, type PermissionMode, type ScheduleInput,
 } from '@agentdesk/shared';
 import { useAction, useDesk } from '../lib/desk';
 import type { AutomationOptions } from '../lib/api';
 import { blocked } from '../lib/state';
-import { AutomationFields, DepartmentSelect, executionOptions, ExecutionSettings, paths, ProfileSelect, type ExecutionFields } from './TaskFields';
+import {
+  AutomationFields, DepartmentSelect, executionOptions, ExecutionSettings, paths, PermissionModeBar, ProfileSelect,
+  type ExecutionFields,
+} from './TaskFields';
 import { Field, Loading, Modal, Notice } from './ui';
 
 const frequencyLabels = ['每天固定时间', '工作日固定时间', '每隔 N 小时', '自定义 Cron'] as const;
@@ -48,8 +51,8 @@ export function BriefingFields({ value, change, schedule = false }: {
       </option>)}
     </select></Field>
     <label className="row"><input type="checkbox" checked={value.pushWebhook ?? false}
-      onChange={e => change({ ...value, pushWebhook: e.target.checked })}/>同时推送到 Webhook</label>
-    {value.pushWebhook && <small className="amber">将把所选范围的完整简报发送到已配置并启用的外部地址。</small>}
+      onChange={e => change({ ...value, pushWebhook: e.target.checked })}/>同时推送到 Telegram</label>
+    {value.pushWebhook && <small className="amber">将把所选范围的简报推送到已绑定的 Telegram 机器人（需先在汇报中心配置）。</small>}
   </>;
 }
 
@@ -66,6 +69,8 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
   const [providerId, setProvider] = useState(value?.kind === 'task' ? value.providerId : '');
   const [reviewer, setReviewer] = useState(value?.autoReviewProviderId);
   const [profile, setProfile] = useState(value?.roleProfileId);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode | undefined>(value?.permissionMode);
+  const [pushTaskTelegram, setPushTaskTelegram] = useState(value?.kind === 'task' ? (value.pushWebhook ?? false) : false);
   const [automation, setAutomation] = useState<AutomationOptions>({
     autoReviewLoop: value?.autoReviewLoop, autoReviewMaxRounds: value?.autoReviewMaxRounds,
     fallbackProviderIds: value?.fallbackProviderIds,
@@ -97,6 +102,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
             projectId, providerId, prompt: field('prompt'), taskTitle: field('title') || undefined,
             roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...automation,
             autoReviewProviderId: reviewer, ...executionOptions(execution),
+            ...(permissionMode && { permissionMode }), pushWebhook: pushTaskTelegram,
           }),
         });
         if (!parsed.success) throw new Error('请检查名称、指令、时间和写入范围');
@@ -144,6 +150,10 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
           </div>
           <Field label="任务标题"><input name="title" defaultValue={value?.taskTitle} placeholder="默认使用定时任务名称"/></Field>
           <Field label="任务指令"><textarea rows={3} name="prompt" defaultValue={value?.prompt} required/></Field>
+          <PermissionModeBar value={permissionMode ?? target?.permissionMode ?? 'auto'} change={setPermissionMode}
+            label="定时执行审批模式（无人值守产线推荐「智能自动」或「完全访问」）"/>
+          <label className="row"><input type="checkbox" checked={pushTaskTelegram}
+            onChange={e => setPushTaskTelegram(e.target.checked)}/>完成后推送结果摘要到 Telegram</label>
           <details>
             <summary>执行节点、记忆、写入范围、角色、自动审阅与预算</summary>
             <div className="stack mt-3">

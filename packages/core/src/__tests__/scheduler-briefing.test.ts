@@ -205,4 +205,41 @@ describe('webhook wire format', () => {
     const failure = await deliverBriefingWebhook(webhook, webhookTestMessage(), { fetchImpl, resolveSecret: () => 'resolved' });
     expect(failure.webhookError).not.toContain('resolved');
   });
+
+  it('truncates long Telegram messages at 4000 chars and pushes scheduled task completions', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    const longMsg = { ...webhookTestMessage(), markdown: 'A'.repeat(4500) };
+    const tgHook = {
+      enabled: true,
+      kind: 'telegram' as const,
+      url: 'https://api.telegram.org/bot${secret:TELEGRAM_BOT_TOKEN}/sendMessage',
+      telegramChatId: '998877',
+    };
+    expect(await deliverBriefingWebhook(tgHook, longMsg, { fetchImpl, resolveSecret: () => 'tok' })).toEqual({ webhookStatus: 'sent' });
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as { chat_id: string; text: string };
+    expect(body.chat_id).toBe('998877');
+    expect(body.text.length).toBeLessThanOrEqual(4000);
+    expect(body.text).toContain('完整内容请在 AgentDesk 查看');
+
+    const { repoPath, worktreeRoot } = gitFixture();
+    const store = new AgentDeskStore();
+    const engine = new AgentDeskOrchestrator({
+      store, providers: [mock], schedulerIntervalMs: 0,
+      fetchImpl, resolveSecret: () => 'tok',
+    });
+    onTestFinished(async () => { await engine.close(); store.close(); });
+    store.setBriefingWebhook(tgHook);
+    const projectId = store.createProject({ name: '运维产线', repoPath, worktreeRoot, department: 'operations' }).id;
+    const sched = engine.createSchedule({
+      ...daily, projectId, kind: 'task', providerId: 'mock', taskTitle: '每日巡检',
+      prompt: 'no changes', pushWebhook: true, permissionMode: 'auto',
+    });
+    await engine.runScheduleNow(sched.id);
+    await vi.waitFor(() => expect(store.requireSchedule(sched.id).lastStatus).toBe('succeeded'), { timeout: 20_000 });
+    await vi.waitFor(() => expect(fetchImpl.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    const pushPayload = JSON.parse(String(fetchImpl.mock.calls.at(-1)?.[1]?.body)) as { chat_id: string; text: string };
+    expect(pushPayload.chat_id).toBe('998877');
+    expect(pushPayload.text).toContain('每日巡检');
+    expect(pushPayload.text).toContain('运维产线');
+  }, 45_000);
 });

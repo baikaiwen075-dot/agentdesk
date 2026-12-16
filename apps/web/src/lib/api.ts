@@ -1,6 +1,7 @@
 import type {
   CreateMemory, MemoryEntry, MemoryQuery, MemorySearchHit, RecallMemory, UpdateMemory,
-  TaskArtifactFile, TaskArtifactContent, BriefingInput, BriefingWebhookConfig, DepartmentId, ScheduleInput, StoredBriefing, StoredSchedule,
+  TaskArtifactFile, TaskArtifactContent, BriefingInput, BriefingWebhookConfig, DepartmentId, PermissionMode,
+  SaveTelegramConfig, ScheduleInput, StoredBriefing, StoredSchedule, TelegramConfig, TelemetryInsights, TestTelegramConfig,
   AgentEvent, ApprovalRecord, CostSummary, DiscoveredMcpServer, McpServerConfig, NodeDescriptor, PermissionDecision,
   OperationProgress, PermissionRequest, PlanSpec, ProbeResult, Project, ProviderManifest, RoleProfile, RuleAsset,
   RepositoryInspection, SkillAsset, SubTaskSpec, TaskRecord, UsageRecord, PROTOCOL_VERSION,
@@ -17,8 +18,8 @@ export type AutomationOptions = Pick<Project, 'autoReviewLoop' | 'autoReviewMaxR
 export type ReviewOptions = AutomationOptions & { autoReviewProviderId?: string | null };
 export type ProjectPatch = Partial<Pick<Project, 'name' | 'defaultBranch' | 'dataPolicy' | 'worktreeRoot' | 'workspaceMode' | 'memoryEnabled'>>
   & Omit<ReviewOptions, 'autoReviewMaxRounds'> & { autoReviewMaxRounds?: number | null; department?: DepartmentId | null;
-    defaultNodeId?: NodeId | null; cloudRepoPath?: string | null };
-export interface Execution { nodeId?: NodeId; useMemory?: boolean; verifyCommand?: string[]; budgetLimitUsd?: number }
+    permissionMode?: PermissionMode | null; defaultNodeId?: NodeId | null; cloudRepoPath?: string | null };
+export interface Execution { nodeId?: NodeId; useMemory?: boolean; permissionMode?: PermissionMode; verifyCommand?: string[]; budgetLimitUsd?: number }
 export interface Task extends TaskRecord, Execution, AutomationOptions {
   department?: DepartmentId;
   canPrompt?: boolean;
@@ -190,6 +191,10 @@ export function createApi(token = '') {
     saveWebhook: (data: BriefingWebhookConfig) => request<BriefingWebhookConfig>('/briefings/webhook', 'PUT', data),
     testWebhook: (data: BriefingWebhookConfig) => request<Pick<StoredBriefing, 'webhookStatus' | 'webhookError'>>(
       '/briefings/webhook/test', 'POST', data),
+    telegram: () => request<TelegramConfig>('/briefings/telegram'),
+    saveTelegram: (data: SaveTelegramConfig) => request<TelegramConfig>('/briefings/telegram', 'PUT', data),
+    testTelegram: (data: TestTelegramConfig) => request<Pick<StoredBriefing, 'webhookStatus' | 'webhookError'>>(
+      '/briefings/telegram/test', 'POST', data),
     plans: (projectId?: string) => request<Plan[]>('/plans' + query({ projectId })),
     createPlan: (data: NewPlan) => request<Plan>('/plans', 'POST', data),
     generatePlan: (data: { projectId: string; objective: string; plannerProviderId: string; useMemory?: boolean }) =>
@@ -202,6 +207,8 @@ export function createApi(token = '') {
     adoptRace: (raceId: string, data: MergeOptions & { winnerTaskId: string; cleanupLosers?: boolean }) =>
       request<{ task: Task; commit: string; cleanedTaskIds: string[] }>('/races/' + segment(raceId) + '/adopt', 'POST', data, true),
     task: (id: string) => request<Task>(taskPath(id)),
+    updateTask: (id: string, patch: { department?: DepartmentId | null; permissionMode?: PermissionMode | null }) =>
+      request<Task>(taskPath(id), 'PATCH', patch),
     deleteTask: (id: string, cleanup = false) => request<void>(taskPath(id) + (cleanup ? '?cleanup=1' : ''), 'DELETE'),
     events: (id: string, filter: { afterSeq?: number; beforeSeq?: number; limit?: number } = {}) =>
       request<TaskEvent[]>(taskPath(id) + '/events' + query({ ...filter, limit: filter.limit ?? 200 })),
@@ -234,6 +241,8 @@ export function createApi(token = '') {
     deleteAsset: (group: WritableGroup, id: string) => request<void>('/assets/' + group + '/' + segment(id), 'DELETE'),
     summary: (filter: UsageFilter = {}) => request<Summary>('/telemetry/summary' + query(filter)),
     usage: (filter: UsageFilter = {}) => request<Usage[]>('/telemetry/usage' + query(filter)),
+    insights: (filter: { projectId?: string; providerId?: string; days?: number } = {}) =>
+      request<TelemetryInsights>('/telemetry/insights' + query(filter)),
   };
 }
 export type Api = ReturnType<typeof createApi>;

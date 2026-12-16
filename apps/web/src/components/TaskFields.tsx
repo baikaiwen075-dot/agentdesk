@@ -1,9 +1,47 @@
 import { useId } from 'react';
-import { DEPARTMENTS, DEPARTMENT_LABELS, type DepartmentId, VerifyCommandSchema, type DataPolicy } from '@agentdesk/shared';
+import { Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
+import {
+  DEPARTMENTS, DEPARTMENT_LABELS, PERMISSION_MODE_META, PERMISSION_MODES, type DepartmentId, type PermissionMode,
+  VerifyCommandSchema, type DataPolicy,
+} from '@agentdesk/shared';
 import { useDesk } from '../lib/desk';
 import type { AutomationOptions, Execution, ReviewOptions } from '../lib/api';
 import { blocked } from '../lib/state';
 import { Field } from './ui';
+
+const permissionIcons = { review: Lock, auto: ShieldCheck, full_access: ShieldAlert };
+
+export function PermissionModeBar({ value, change, disabled = false, compact = false, label = '执行审批模式' }: {
+  value?: PermissionMode; change: (mode: PermissionMode) => void; disabled?: boolean; compact?: boolean; label?: string;
+}) {
+  const current: PermissionMode = value ?? 'review';
+  if (compact) {
+    const Icon = permissionIcons[current];
+    return <label className={'perm-pill ' + current} title={PERMISSION_MODE_META[current].description}>
+      <Icon/>
+      <select aria-label={label} disabled={disabled} value={current}
+        onChange={e => change(e.target.value as PermissionMode)}>
+        {PERMISSION_MODES.map(mode => (
+          <option key={mode} value={mode}>{PERMISSION_MODE_META[mode].label}</option>
+        ))}
+      </select>
+    </label>;
+  }
+  return <div className="field perm-group">
+    <span>{label}</span>
+    <div className="perm-bar" role="group" aria-label={label}>
+      {PERMISSION_MODES.map(mode => {
+        const Icon = permissionIcons[mode];
+        const meta = PERMISSION_MODE_META[mode];
+        return <button key={mode} type="button" disabled={disabled} aria-pressed={current === mode}
+          className={'perm-option ' + mode} onClick={() => change(mode)}>
+          <span className="row"><Icon/><strong>{meta.shortLabel}</strong></span>
+          <small>{meta.description}</small>
+        </button>;
+      })}
+    </div>
+  </div>;
+}
 
 export function DepartmentSelect({ value, change, fallback }: {
   value?: DepartmentId; change: (id?: DepartmentId) => void; fallback?: DepartmentId;
@@ -121,7 +159,7 @@ export function PrivacyHint() {
   return <p className="amber">私有项目已禁用允许训练的 Provider。账号权限由 daemon 在执行前复核。</p>;
 }
 
-export type ExecutionFields = Pick<Execution, 'nodeId' | 'useMemory'> & { command: string; budget: string };
+export type ExecutionFields = Pick<Execution, 'nodeId' | 'useMemory' | 'permissionMode'> & { command: string; budget: string };
 export const emptyExecution: ExecutionFields = { command: '', budget: '', useMemory: true };
 
 export function executionOptions(fields: ExecutionFields): Execution {
@@ -129,6 +167,7 @@ export function executionOptions(fields: ExecutionFields): Execution {
   const budget = fields.budget.trim();
   const result: Execution = fields.nodeId ? { nodeId: fields.nodeId } : {};
   if (fields.useMemory !== undefined) result.useMemory = fields.useMemory;
+  if (fields.permissionMode !== undefined) result.permissionMode = fields.permissionMode;
   if (command) {
     let args: unknown;
     if (command.startsWith('[')) {

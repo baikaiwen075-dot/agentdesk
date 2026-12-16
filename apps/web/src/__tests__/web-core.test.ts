@@ -22,7 +22,10 @@ import {
   deriveMcpIdFromCommand, deriveMcpIdFromUrl, formatCommandLine, MCP_PRESETS, parseMcpJsonSnippet,
   planMcpImports, recordToRows, rowsToRecord, splitCommandLine, validateMcp,
 } from '../lib/mcp';
-import { AutoReviewSelect, ProviderSelect, emptyExecution, executionOptions } from '../components/TaskFields';
+import { AutoReviewSelect, PermissionModeBar, ProviderSelect, emptyExecution, executionOptions } from '../components/TaskFields';
+import { BriefingWebhookModal } from '../components/BriefingWebhookModal';
+import { ApprovalCard } from '../components/ApprovalCard';
+import { TelemetryNodesView } from '../views/TelemetryNodesView';
 import { ProjectModal, projectSlug, RepositoryHint, windowsGitRegistration } from '../components/ProjectModal';
 import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
 import { RaceComparePanel } from '../components/RaceComparePanel';
@@ -1476,8 +1479,8 @@ describe('SSR shell', () => {
         createElement(AutomationBriefingView), createElement(ScheduleModal, { close: vi.fn() }));
     }
     const html = renderToStaticMarkup(createElement(View));
-    for (const label of [...templates.map(t => t.name), '每日综合汇报中心', 'Webhook 推送设置', '最近 7 天',
-      '工作日固定时间', '自定义 Cron', '接下来 3 次触发时间', 'type="time"']) expect(html).toContain(label);
+    for (const label of [...templates.map(t => t.name), '每日综合汇报中心', 'Telegram 推送设置', '最近 7 天',
+      '工作日固定时间', '自定义 Cron', '接下来 3 次触发时间', 'type="time"', '同时推送到 Telegram']) expect(html).toContain(label);
     expect(cronPreview('30 7 * * *', new Date(2026, 11, 15, 8)).dates.map(d => d.getDate())).toEqual([16, 17, 18]);
     expect(cronPreview('坏表达式').error).toBeTruthy();
   });
@@ -1540,5 +1543,62 @@ describe('SSR shell', () => {
     expect(html).toContain('1,500 Tokens（输入 1,000 · 输出 500） · 约 ¥');
     expect(html).toContain('CodeBuddy Code (WorkBuddy) · codebuddy（当前任务执行方，需选其他模型审阅）');
     expect(html).toContain('class="asset-actions"');
+  });
+
+  it('renders V0.7 3-tier permission modes, turnkey Telegram modal, 5 production lines and dsh-context insights', () => {
+    expect(DEPARTMENT_PACKS).toHaveLength(5);
+    expect(DEPARTMENT_PACKS.map(pack => pack.id)).toContain('operations');
+    const permHtml = renderToStaticMarkup(createElement(PermissionModeBar, { value: 'auto', change: () => undefined }));
+    for (const label of ['请求审查', '智能自动', '完全访问']) expect(permHtml).toContain(label);
+
+    const insightsData = {
+      windowDays: 30,
+      kpis: {
+        totalTasks: 5, completedTasks: 3, archivedTasks: 1, totalSessions: 6, totalTokens: 120000,
+        estimatedCostUsd: 0.25, pricedRecords: 6, unpricedRecords: 0, cacheHitRate: 0.818,
+        totalToolCalls: 42, toolErrorCount: 1, activeDurationMs: 3660000,
+      },
+      tokenBreakdown: {
+        uncachedInputTokens: 20000, cacheReadTokens: 90000, cacheWriteTokens: 0, outputTokens: 10000,
+        peakContextUsed: 50000, peakContextSize: 128000,
+      },
+      daily: [{ date: '2026-12-16', tokens: 120000, costUsd: 0.25, tasks: 5, toolCalls: 42 }],
+      byProject: [{ id: 'p', name: 'AgentDesk', tokens: 120000, costUsd: 0.25, tasks: 5 }],
+      byProvider: [{ id: 'deepseek-harness', tokens: 120000, costUsd: 0.25, tasks: 5 }],
+      byDepartment: [{ id: 'operations' as const, label: '03 基础设施运维', total: 5, completed: 3, tokens: 120000 }],
+      topTools: [{ name: 'run_command', count: 24, errors: 0 }],
+      topCommands: [{ command: 'git', count: 15 }],
+      recentTasks: [{
+        id: 't', title: '巡检', projectId: 'p', projectName: 'AgentDesk', providerId: 'deepseek-harness',
+        department: 'operations' as const, nodeId: 'oci-phoenix' as const, status: 'completed' as const,
+        updatedAt: timestamp, turns: 3, toolCalls: 42, inputTokens: 20000, outputTokens: 10000,
+        cacheReadTokens: 90000, totalTokens: 120000, costUsd: 0.25,
+      }],
+    };
+    const resSpy = vi.spyOn(deskHooks, 'useResource').mockImplementation((key) => {
+      if (key === 'briefingTelegram') return { data: { enabled: false, chatId: '', hasBotToken: false }, loading: false, reload: vi.fn() };
+      if (key.startsWith('telemetry:')) return { data: { insights: insightsData, records: [] }, loading: false, reload: vi.fn() };
+      return { data: [], loading: false, reload: vi.fn() };
+    });
+    function CombinedV07View() {
+      const base = useDeskModel('');
+      return createElement(DeskContext.Provider, { value: { ...base, state: { ...base.state, projects: [project], tasks: [task] } } },
+        createElement(ApprovalCard, { request }),
+        createElement(BriefingWebhookModal, { close: () => undefined }),
+        createElement(TelemetryNodesView));
+    }
+    try {
+      const html = renderToStaticMarkup(createElement(CombinedV07View));
+      for (const label of [
+        '批准并切换本任务为「智能自动」',
+        'Telegram 机器人推送设置', 'Telegram Bot Token', 'Telegram Chat ID', '发送 Telegram 测试消息',
+        '上下文与产线洞察', '缓存命中率', '81.8%', '范围用量', '活跃度', 'Token 构成统计',
+        '五大生产线分布', '项目分布', '模型分布', '工具调用排行', '命令执行排行', 'run_command', 'git',
+      ]) {
+        expect(html).toContain(label);
+      }
+    } finally {
+      resSpy.mockRestore();
+    }
   });
 });

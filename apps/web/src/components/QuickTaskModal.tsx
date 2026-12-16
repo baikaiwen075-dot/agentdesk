@@ -1,12 +1,12 @@
 import { useState } from 'react';
-import { DEPARTMENT_PACKS } from '@agentdesk/shared';
+import { DEPARTMENT_PACKS, type PermissionMode } from '@agentdesk/shared';
 import { Send, Sparkles } from 'lucide-react';
 import type { AutomationOptions, Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
 import { blocked } from '../lib/state';
 import {
-  AutomationFields, AutoReviewSelect, DepartmentSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint,
-  ProfileSelect, ProviderChoices, ProviderSelect,
+  AutomationFields, AutoReviewSelect, DepartmentSelect, emptyExecution, executionOptions, ExecutionSettings, paths,
+  PermissionModeBar, PrivacyHint, ProfileSelect, ProviderChoices, ProviderSelect,
 } from './TaskFields';
 import { Field, Loading, Modal, Notice, Tabs } from './ui';
 
@@ -30,6 +30,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0], mobile }: Q
   const [prompt, setPrompt] = useState('');
   const pack = DEPARTMENT_PACKS.find(p => p.id === (department ?? project?.department ?? 'software'));
   const [profile, setProfile] = useState('');
+  const [permissionMode, setPermissionMode] = useState<PermissionMode | undefined>(project?.permissionMode);
   const [execution, setExecution] = useState(emptyExecution);
   const { run, busy, error, mounted } = useAction();
   const reviewer = autoReviewProviderId === undefined ? project?.autoReviewProviderId : autoReviewProviderId;
@@ -46,7 +47,8 @@ export function QuickTaskForm({ done, close, initialMode = modes[0], mobile }: Q
       if (!field('title') || !field('prompt')) throw new Error('请填写任务标题和指令');
       const shared = {
         projectId: project.id, department, title: field('title'), prompt: field('prompt'), autoReviewProviderId, ...automation,
-        roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...executionOptions(execution),
+        roleProfileId: profile || undefined, writeScope: paths(field('scope')),
+        ...executionOptions(execution), ...(permissionMode && { permissionMode }),
       };
       const tasks = racing ? (await api.dispatchRace({ ...shared, providerIds })).tasks
         : [await api.dispatchTask({ ...shared, providerId })];
@@ -89,6 +91,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0], mobile }: Q
       }}/>}
       <ProfileSelect value={profile} change={setProfile}/>
     </div>
+    <PermissionModeBar value={permissionMode ?? project?.permissionMode ?? 'review'} change={setPermissionMode}/>
     <AutoReviewSelect value={autoReviewProviderId} change={setReviewer} exclude={racing ? undefined : providerId}/>
     <AutomationFields value={automation} change={setAutomation} defaults={project}/>
     <PrivacyHint/>

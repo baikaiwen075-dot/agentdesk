@@ -941,4 +941,70 @@ describe('AgentDesk local daemon', () => {
       expect(store.getNode('local-win')?.status).toBe('offline');
     } finally { store.close(); }
   });
+
+  it('persists Telegram bot config without exposing tokens, switches live task permissionMode, and serves telemetry insights', async () => {
+    const { root, repoPath, worktreeRoot } = gitFixture();
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    const app = await createDaemonServer({ dataDir: root, providers, fetchImpl, schedulerIntervalMs: 0 });
+    try {
+      // 1. Turnkey Telegram config CRUD + test without leaking botToken
+      expect((await app.inject('/api/v1/briefings/telegram')).json()).toEqual({ enabled: false, chatId: '', hasBotToken: false });
+      const saved = await app.inject({
+        method: 'PUT', url: '/api/v1/briefings/telegram',
+        payload: { enabled: true, chatId: '12345678', botToken: '999:SUPER_SECRET_BOT_TOKEN' },
+      });
+      expect(saved.statusCode).toBe(200);
+      expect(saved.json()).toEqual({ enabled: true, chatId: '12345678', hasBotToken: true });
+      expect(saved.body).not.toContain('SUPER_SECRET_BOT_TOKEN');
+      const testRes = await app.inject({ method: 'POST', url: '/api/v1/briefings/telegram/test', payload: { chatId: '12345678' } });
+      expect(testRes.statusCode).toBe(200);
+      expect(testRes.json()).toEqual({ webhookStatus: 'sent' });
+      expect(String(fetchImpl.mock.calls[0]?.[0])).toBe('https://api.telegram.org/bot999:SUPER_SECRET_BOT_TOKEN/sendMessage');
+
+      // 2. Live PATCH /api/v1/tasks/:id permissionMode unblocks pending approval
+      app.store.createProject({ id: 'p', name: '工厂', repoPath, worktreeRoot, department: 'operations' });
+      const submit = await app.inject({
+        method: 'POST', url: '/api/v1/tasks',
+        payload: { projectId: 'p', title: 'live-perm', providerId: mock.id, prompt: 'pause', permissionMode: 'review' },
+      });
+      expect(submit.statusCode).toBe(202);
+      const taskId = submit.json<{ id: string }>().id;
+      await vi.waitUntil(() => app.orchestrator.permissionGate.listPending(taskId).length === 1, timeout);
+      const patched = await app.inject({
+        method: 'PATCH', url: '/api/v1/tasks/' + taskId,
+        payload: { permissionMode: 'full_access' },
+      });
+      expect(patched.statusCode).toBe(200);
+      expect(patched.json().permissionMode).toBe('full_access');
+      await vi.waitUntil(() => app.orchestrator.permissionGate.listPending(taskId).length === 0, timeout);
+
+      // 3. Telemetry insights endpoint aggregates cache hit rate, tool/command rankings and daily buckets
+      const session = app.store.createSession({ taskId, nodeId: 'local-win', providerId: mock.id, worktreePath: repoPath });
+      app.store.recordUsage({
+        projectId: 'p', taskId, sessionId: session.id, providerId: mock.id, billingMode: 'api',
+        estimatedCostUsd: 0.1, usage: { inputTokens: 200, outputTokens: 100, cacheReadTokens: 800 },
+      });
+      const ts = new Date().toISOString();
+      app.store.appendEvent({ taskId, sessionId: session.id, timestamp: ts, kind: 'tool_call', callId: 'c1', name: 'run_command', input: { command: 'git status' } });
+      app.store.appendEvent({ taskId, sessionId: session.id, timestamp: ts, kind: 'tool_call', callId: 'c2', name: 'read_file', input: { path: 'README.md' } });
+      const insights = (await app.inject('/api/v1/telemetry/insights?projectId=p')).json();
+      expect(insights.kpis.totalTokens).toBeGreaterThanOrEqual(1100);
+      expect(insights.kpis.cacheHitRate).toBeCloseTo(0.8, 1);
+      expect(insights.kpis.totalToolCalls).toBeGreaterThanOrEqual(2);
+      expect(insights.topTools[0]).toMatchObject({ name: expect.any(String), count: expect.any(Number) });
+      expect(insights.topCommands.some((c: { command: string }) => c.command === 'git')).toBe(true);
+      expect(insights.daily).toHaveLength(84);
+      expect(insights.recentTasks.length).toBeGreaterThanOrEqual(1);
+    } finally { await app.close(); }
+
+    // 4. Managed Telegram secret persists across daemon restart
+    const reloaded = await createDaemonServer({ dataDir: root, providers, fetchImpl, schedulerIntervalMs: 0 });
+    try {
+      expect((await reloaded.inject('/api/v1/briefings/telegram')).json()).toEqual({
+        enabled: true, chatId: '12345678', hasBotToken: true,
+      });
+      expect((await reloaded.inject({ method: 'POST', url: '/api/v1/briefings/telegram/test', payload: { chatId: '12345678' } })).json())
+        .toEqual({ webhookStatus: 'sent' });
+    } finally { await reloaded.close(); }
+  }, 30_000);
 });

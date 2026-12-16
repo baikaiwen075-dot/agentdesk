@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,9 +44,23 @@ const reserved = (url: string) => /^\/(?:api|ws)(?:[/?]|$)/i.test(url);
 const authFrame = RelayAuthSchema.omit({ nodeId: true }).partial({ version: true });
 const bearer = (header?: string) => /^Bearer +([^\s,]+)$/i.exec(header ?? '')?.[1];
 
-function takeSecrets() {
+function takeSecrets(dataDir: string) {
   const store = new SecretStore();
+  const managed = new Map<string, string>();
+  const secretsPath = join(dataDir, 'managed-secrets.json');
   const normalize = (name: string) => process.platform === 'win32' ? name.toUpperCase() : name;
+  try {
+    const raw = JSON.parse(readFileSync(secretsPath, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === 'string' && v.trim()) {
+          const key = normalize(k);
+          managed.set(key, v);
+          store.set(key, v);
+        }
+      }
+    }
+  } catch { /* No managed secrets persisted yet. */ }
   for (const [key, value] of Object.entries(process.env)) {
     if (!DAEMON_CREDENTIAL.test(key)) continue;
     if (/^AGENTDESK_SECRET_/i.test(key) && value !== undefined) {
@@ -54,7 +68,15 @@ function takeSecrets() {
     }
     delete process.env[key];
   }
-  return (name: string) => store.get(normalize(name));
+  const get = (name: string) => store.get(normalize(name));
+  const set = (name: string, value: string) => {
+    const key = normalize(name);
+    managed.set(key, value);
+    store.set(key, value);
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(secretsPath, JSON.stringify(Object.fromEntries(managed), null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  };
+  return { get, set };
 }
 
 function daemonDigest(host: string, token?: string, hash?: string) {
@@ -73,7 +95,6 @@ function daemonDigest(host: string, token?: string, hash?: string) {
 
 export async function createDaemonServer(options: DaemonOptions = {}) {
   const { relay = relayFromEnv(), authToken = process.env.AGENTDESK_DAEMON_AUTH_TOKEN, authTokenHash, ...localOptions } = options;
-  const secrets = takeSecrets();
   const host = options.host === '[::1]' ? '::1' : options.host ?? '127.0.0.1';
   const digest = daemonDigest(host, authToken, authTokenHash);
   const tunnel = relay && relayConfig(relay);
@@ -81,13 +102,15 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const nodeId = NodeIdSchema.parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
     ?? (tunnel || process.platform === 'win32' ? 'local-win' : 'oci-phoenix'));
   const dataDir = resolve(options.dataDir ?? join(homedir(), '.agentdesk'));
+  const secrets = takeSecrets(dataDir);
+  const resolveSecret = (name: string) => secrets.get(name) ?? options.resolveSecret?.(name);
   const assetsDir = resolve(options.assetsDir ?? join(dataDir, 'assets'));
   const providers = options.providers ?? await loadProviderManifests(options.providersDir
     ?? fileURLToPath(new URL('../../../providers/', import.meta.url)));
   const store = options.store ?? new AgentDeskStore(options.dbPath ?? join(dataDir, 'agentdesk.db'));
   const orchestrator = new AgentDeskOrchestrator({
     ...localOptions, store, providers, nodeId, runtimeDir: options.runtimeDir ?? join(dataDir, 'runtime'),
-    resolveSecret: options.resolveSecret ?? secrets,
+    resolveSecret,
     library: () => loadAssetLibrary({ globalDir: assetsDir }),
   });
 
@@ -246,6 +269,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
 
   await app.register(async (api) => registerApi(api, {
     orchestrator, providers, probeLocal, nodeId, assetsDir,
+    resolveSecret, setManagedSecret: secrets.set,
     currentNode: () => currentNode, canDispatch: () => failures < failureLimit,
     onProgress: operation => {
       const frame = { type: 'operation_updated', version: PROTOCOL_VERSION, operation } as const;

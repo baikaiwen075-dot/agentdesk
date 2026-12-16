@@ -182,9 +182,11 @@ export class AgentSessions {
 
   private async permission(turn: Turn, request: PermissionRequest, signal: AbortSignal, budget = false) {
     const { task, worktree, profile } = turn;
+    const latest = this.store.getTask(task.id) ?? task;
+    const permissionMode = !turn.readOnly && !budget ? (latest.permissionMode ?? turn.project.permissionMode) : undefined;
     const policy = { ...profile.permissionPolicy };
     // The worker promotes unsafe filesystem targets to high risk after inspecting real links.
-    if (task.nodeId !== this.localNodeId) policy.high = 'deny';
+    if (task.nodeId !== this.localNodeId && (!permissionMode || permissionMode === 'review')) policy.high = 'deny';
     if (turn.readOnly) {
       // Planners and reviewers only need low-risk reads inside their isolated scratch directory.
       policy.medium = policy.high = 'deny';
@@ -194,6 +196,7 @@ export class AgentSessions {
     const decision = await this.gate.requestPermission(request, {
       workspaceMode: turn.readOnly ? undefined : turn.project.workspaceMode,
       referencesPath: turn.readOnly ? undefined : turn.project.repoPath,
+      permissionMode,
       roleProfile: { permissionPolicy: policy }, worktreePath: worktree.path, writeScope: task.writeScope, signal,
     });
     let record = this.store.getApproval(request.id);

@@ -11,7 +11,7 @@ import {
   AgentDeskError, assertDataPolicyCompatible, parseReviewVerdictTag, peerNodeId, PrivacyPolicyViolationError,
   CreateMemorySchema, UpdateMemorySchema, type CreateMemory, type UpdateMemory, type MemoryQuery, type RecallMemory,
   ProviderUnavailableError, reviewLines, ScopeConflictError, WorktreeError,
-  type NodeDescriptor, type PermissionDecision, type PlanSpec, type Project, type ProviderManifest,
+  type NodeDescriptor, type PermissionDecision, type PermissionMode, type PlanSpec, type Project, type ProviderManifest,
   type RoleProfile, type WorktreeInfo, type ScheduleInput,
 } from '@agentdesk/shared';
 import {
@@ -30,7 +30,11 @@ import {
 } from './store.js';
 import { Scheduler } from './scheduler.js';
 import { backfillMemories, ingestTaskMemory, recallMemories } from './memory.js';
-import { buildBriefing, deliverBriefingWebhook, webhookTestMessage, type GenerateBriefingInput } from './briefings.js';
+import {
+  buildBriefing, deliverBriefingWebhook, formatScheduledTaskPushMessage, webhookTestMessage,
+  type GenerateBriefingInput, type WebhookOptions,
+} from './briefings.js';
+import { buildTelemetryInsights } from './cost-calculator.js';
 import { remoteAdapter, portableAssets, uploadArtifacts } from './remote-worker.js';
 import type { RemoteWorkerTransport, WorkerInput } from './worker-contract.js';
 import { verify } from './verify.js';
@@ -129,10 +133,41 @@ export class AgentDeskOrchestrator {
       completion: id => this.jobs.get(id)?.done,
       dispatch: s => this.dispatchSingleTask({
         nodeId: s.nodeId, projectId: s.projectId!, providerId: s.providerId!, prompt: s.prompt!, title: s.taskTitle ?? s.name,
-        department: s.department, roleProfileId: s.roleProfileId, writeScope: s.writeScope, useMemory: s.useMemory,
+        department: s.department, roleProfileId: s.roleProfileId, permissionMode: s.permissionMode,
+        writeScope: s.writeScope, useMemory: s.useMemory,
         verifyCommand: s.verifyCommand, budgetLimitUsd: s.budgetLimitUsd, autoReviewProviderId: s.autoReviewProviderId,
         autoReviewLoop: s.autoReviewLoop, autoReviewMaxRounds: s.autoReviewMaxRounds, fallbackProviderIds: s.fallbackProviderIds,
       }),
+      notifyTask: async (schedule, task) => {
+        const webhook = this.store.getBriefingWebhook();
+        if (!webhook?.enabled) return;
+        const project = this.store.getProject(task.projectId);
+        if (!project) return;
+        const events = this.store.listTaskEvents(task.id, undefined, 200);
+        let reply = '';
+        let lastSession: string | undefined;
+        for (const { event } of events) {
+          if (event.kind === 'message' && (!event.channel || event.channel === 'output')) {
+            if (lastSession === event.sessionId) reply += event.text;
+            else {
+              reply = event.text;
+              lastSession = event.sessionId;
+            }
+          }
+        }
+        const delivery = await deliverBriefingWebhook(
+          webhook,
+          formatScheduledTaskPushMessage(schedule, task, project, reply),
+          this.options,
+        );
+        this.sessions.diagnostic(
+          task.id,
+          delivery.webhookStatus === 'sent'
+            ? '已将定时任务执行结果推送至 Telegram / 外部渠道'
+            : '定时任务推送失败：' + (delivery.webhookError ?? '未知错误'),
+          delivery.webhookStatus === 'sent' ? 'info' : 'warning',
+        );
+      },
     }, options.schedulerIntervalMs);
   }
 
@@ -172,8 +207,39 @@ export class AgentDeskOrchestrator {
   runScheduleNow(id: string) { return this.scheduler.run(id); }
   tickSchedules(now = new Date()) { return this.scheduler.tick(now); }
 
-  testBriefingWebhook(config = this.store.getBriefingWebhook()) {
-    return deliverBriefingWebhook(config, webhookTestMessage(), this.options);
+  testBriefingWebhook(config = this.store.getBriefingWebhook(), overrideOptions?: WebhookOptions) {
+    return deliverBriefingWebhook(config, webhookTestMessage(), { ...this.options, ...overrideOptions });
+  }
+
+  getTelemetryInsights(filter: { projectId?: string; providerId?: string; days?: number } = {}) {
+    return buildTelemetryInsights(this.store, filter);
+  }
+
+  setTaskPermissionMode(taskId: string, permissionMode: PermissionMode | null) {
+    const task = this.store.requireTask(taskId);
+    const next = permissionMode ?? undefined;
+    const updated = this.sessions.update(taskId, { permissionMode: next });
+    if (next === 'full_access' || next === 'auto') {
+      const pending = this.permissionGate.listPending().filter(r => r.taskId === taskId);
+      for (const req of pending) {
+        const autoEligible = next === 'full_access'
+          || (req.risk !== 'high' && (
+            task.writeScope.length === 0
+            || ['run_command', 'network', 'mcp_call', 'git_commit', 'read_file'].includes(req.action)
+          ));
+        if (!autoEligible) continue;
+        try {
+          this.decideApproval({
+            requestId: req.id,
+            decision: 'allow',
+            decidedBy: next === 'full_access' ? 'operator:full_access' : 'operator:auto_mode',
+            reason: next === 'full_access' ? '已切换为完全访问模式，自动放行' : '已切换为智能自动模式，自动放行',
+            decidedAt: new Date().toISOString(),
+          }, 'api');
+        } catch { /* Already resolved concurrently. */ }
+      }
+    }
+    return this.store.requireTask(taskId) ?? updated;
   }
 
   async generateBriefing(input: GenerateBriefingInput = {}) {
@@ -358,6 +424,7 @@ export class AgentDeskOrchestrator {
     defaultNodeId?: Project['defaultNodeId'] | null;
     cloudRepoPath?: string | null;
     department?: Project['department'] | null;
+    permissionMode?: Project['permissionMode'] | null;
     autoReviewProviderId?: string | null;
     autoReviewMaxRounds?: number | null;
   }) {
@@ -367,14 +434,16 @@ export class AgentDeskOrchestrator {
       && this.store.listTasks({ projectId: id }).some(t => t.worktreePath || this.jobs.has(t.id))) {
       throw invalid('项目已有任务工作区，请新建项目以切换模式或工作区根目录');
     }
-    const { department = project.department, autoReviewProviderId, autoReviewMaxRounds = project.autoReviewMaxRounds,
+    const { department = project.department, permissionMode = project.permissionMode,
+      autoReviewProviderId, autoReviewMaxRounds = project.autoReviewMaxRounds,
       defaultNodeId = project.defaultNodeId, cloudRepoPath = project.cloudRepoPath, ...rest } = patch;
     const settings = { ...rest, defaultNodeId: defaultNodeId ?? undefined, cloudRepoPath: cloudRepoPath ?? undefined };
     const updated = { ...project, ...settings };
     const reviewer = this.resolveReviewer(updated, autoReviewProviderId);
     for (const providerId of updated.fallbackProviderIds ?? []) this.provider(updated, providerId);
     return this.store.updateProject(id, {
-      ...settings, department: department ?? undefined, autoReviewProviderId: reviewer, autoReviewMaxRounds: autoReviewMaxRounds ?? undefined,
+      ...settings, department: department ?? undefined, permissionMode: permissionMode ?? undefined,
+      autoReviewProviderId: reviewer, autoReviewMaxRounds: autoReviewMaxRounds ?? undefined,
     });
   }
 
@@ -606,6 +675,7 @@ export class AgentDeskOrchestrator {
         providerId: assignments[i]!.provider.id, roleProfileId: s.roleProfileId ?? options.roleProfileId,
         ...settings, autoReviewRound: 0, autoReviewProviderId: reviewer === assignments[i]!.provider.id ? undefined : reviewer,
         verifyCommand: options.verifyCommand, budgetLimitUsd: options.budgetLimitUsd, useMemory: options.useMemory,
+        permissionMode: options.permissionMode,
       }));
     });
 
@@ -1171,6 +1241,7 @@ export class AgentDeskOrchestrator {
     const executorId = opts.providerId ?? task.providerId;
     const settings = this.automation(project, opts, task);
     if (settings.autoReviewProviderId === executorId) settings.autoReviewProviderId = undefined;
+    if (opts.permissionMode !== undefined) this.setTaskPermissionMode(taskId, opts.permissionMode);
     if (this.sessions.canPrompt(taskId)) {
       if (opts.providerId && opts.providerId !== task.providerId) {
         throw invalid('Cannot switch provider while a session is already running');

@@ -9,6 +9,7 @@ interface Runner {
   dispatch: (schedule: StoredSchedule) => Promise<StoredTask>;
   completion: (taskId: string) => Promise<unknown> | undefined;
   briefing: (input: GenerateBriefingInput) => Promise<StoredBriefing>;
+  notifyTask?: (schedule: StoredSchedule, task: StoredTask) => Promise<void>;
 }
 
 function next(expr: string, now: Date) {
@@ -102,13 +103,18 @@ export class Scheduler {
   private async finishTask(id: string, taskId: string) {
     try {
       await this.runner.completion(taskId)?.catch(() => undefined);
-      if (!this.store.getSchedule(id)) return;
-      const status = this.store.getTask(taskId)?.status;
+      const schedule = this.store.getSchedule(id);
+      if (!schedule) return;
+      const task = this.store.getTask(taskId);
+      const status = task?.status;
       const success = status === 'reviewing' || status === 'completed';
       this.store.updateSchedule(id, {
         lastStatus: success ? 'succeeded' : 'failed',
         lastError: success ? undefined : status === 'cancelled' ? '任务已取消' : '任务失败，请查看执行日志',
       });
+      if (schedule.pushWebhook && task) {
+        await this.runner.notifyTask?.(schedule, task)?.catch(() => undefined);
+      }
     } finally { this.runningSchedules.delete(id); }
   }
 

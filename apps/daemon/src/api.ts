@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   BriefingWebhookConfigSchema, CreateScheduleSchema, GenerateBriefingSchema, SchedulePatchSchema,
   CreateMemorySchema, MemoryQuerySchema, RecallMemorySchema, UpdateMemorySchema,
+  SaveTelegramConfigSchema, TelegramConfigSchema, TestTelegramConfigSchema,
   AgentDeskError, parseMcpImport, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProbeResult, type ProviderManifest,
 } from '@agentdesk/shared';
@@ -48,6 +49,7 @@ const projectPatch = ProjectSchema.pick({
   defaultNodeId: ProjectSchema.shape.defaultNodeId.nullable(),
   cloudRepoPath: ProjectSchema.shape.cloudRepoPath.nullable(),
   department: ProjectSchema.shape.department.nullable(),
+  permissionMode: ProjectSchema.shape.permissionMode.nullable(),
   autoReviewProviderId: ProjectSchema.shape.autoReviewProviderId.nullable(),
   autoReviewMaxRounds: ProjectSchema.shape.autoReviewMaxRounds.nullable(),
 });
@@ -58,6 +60,10 @@ const memoryFilter = MemoryQuerySchema.extend({
   limit: z.string().regex(/^\d+$/).transform(Number).pipe(MemoryQuerySchema.shape.limit).optional(),
 });
 const usageFilter = projectFilter.merge(taskFilter).extend({ providerId: text.optional() }).strict();
+const insightsFilter = projectFilter.extend({
+  providerId: text.optional(),
+  days: z.coerce.number().int().min(0).max(365).optional(),
+}).strict();
 const decisionBody = PermissionDecisionSchema.extend({
   requestId: text.optional(), decidedBy: text.default('operator'), decidedAt: PermissionDecisionSchema.shape.decidedAt.optional(),
   decidedVia: z.enum(['desktop', 'mobile', 'api']).default('api'),
@@ -70,13 +76,15 @@ interface ApiOptions {
   probeLocal: (selected: readonly ProviderManifest[]) => Promise<Record<string, ProbeResult>>;
   nodeId: NodeDescriptor['id'];
   assetsDir: string;
+  resolveSecret: (name: string) => string | undefined;
+  setManagedSecret: (name: string, value: string) => void;
   currentNode: () => NodeDescriptor;
   canDispatch: () => boolean;
   onProgress: (progress: OperationProgress) => void;
 }
 
 export function registerApi(app: FastifyInstance, {
-  orchestrator, providers, probeLocal, nodeId, assetsDir, currentNode, canDispatch, onProgress,
+  orchestrator, providers, probeLocal, nodeId, assetsDir, resolveSecret, setManagedSecret, currentNode, canDispatch, onProgress,
 }: ApiOptions) {
   const { store } = orchestrator;
   const taskView = orchestrator.taskView.bind(orchestrator);
@@ -189,6 +197,40 @@ export function registerApi(app: FastifyInstance, {
   app.put('/briefings/webhook', async req => store.setBriefingWebhook(BriefingWebhookConfigSchema.parse(req.body)));
   action('/briefings/webhook/test', 200, req => orchestrator.testBriefingWebhook(
     empty.safeParse(req.body).success ? undefined : BriefingWebhookConfigSchema.parse(req.body)));
+  const telegramUrl = 'https://api.telegram.org/bot${secret:TELEGRAM_BOT_TOKEN}/sendMessage';
+  app.get('/briefings/telegram', async () => {
+    const hook = store.getBriefingWebhook();
+    return TelegramConfigSchema.parse({
+      enabled: Boolean(hook?.enabled && hook.kind === 'telegram'),
+      chatId: hook?.kind === 'telegram' ? (hook.telegramChatId ?? '') : '',
+      hasBotToken: Boolean(resolveSecret('TELEGRAM_BOT_TOKEN')),
+    });
+  });
+  app.put('/briefings/telegram', async req => {
+    const body = SaveTelegramConfigSchema.parse(req.body);
+    if (body.botToken) setManagedSecret('TELEGRAM_BOT_TOKEN', body.botToken);
+    if (!resolveSecret('TELEGRAM_BOT_TOKEN')) {
+      throw new AgentDeskError('INVALID_INPUT', '请先填写 Telegram Bot Token（从 @BotFather 获取）');
+    }
+    store.setBriefingWebhook({
+      enabled: body.enabled,
+      kind: 'telegram',
+      url: telegramUrl,
+      telegramChatId: body.chatId,
+    });
+    return TelegramConfigSchema.parse({ enabled: body.enabled, chatId: body.chatId, hasBotToken: true });
+  });
+  action('/briefings/telegram/test', 200, req => {
+    const body = TestTelegramConfigSchema.parse(req.body);
+    const hasToken = Boolean(body.botToken || resolveSecret('TELEGRAM_BOT_TOKEN'));
+    if (!hasToken) throw new AgentDeskError('INVALID_INPUT', '请先填写 Telegram Bot Token');
+    return orchestrator.testBriefingWebhook(
+      { enabled: true, kind: 'telegram', url: telegramUrl, telegramChatId: body.chatId },
+      body.botToken
+        ? { resolveSecret: name => name === 'TELEGRAM_BOT_TOKEN' ? body.botToken : resolveSecret(name) }
+        : undefined,
+    );
+  });
 
   app.get('/plans', async (req) => store.listPlans(projectFilter.strict().parse(req.query).projectId));
   action('/plans', 201, req => orchestrator.createPlan(CreatePlanSchema.parse(req.body)));
@@ -216,8 +258,15 @@ export function registerApi(app: FastifyInstance, {
   }, { dispatch: true });
   app.get('/tasks/:id', async (req) => taskView(store.requireTask(pathId(req))));
   app.patch('/tasks/:id', async req => {
-    const { department } = z.object({ department: ProjectSchema.shape.department.unwrap().nullable() }).strict().parse(req.body);
-    return taskView(store.updateTask(pathId(req), { department: department ?? undefined }));
+    const body = z.object({
+      department: ProjectSchema.shape.department.unwrap().nullable().optional(),
+      permissionMode: ProjectSchema.shape.permissionMode.unwrap().nullable().optional(),
+    }).strict().refine(v => v.department !== undefined || v.permissionMode !== undefined, 'Expected a task field to update').parse(req.body);
+    const id = pathId(req);
+    let task = store.requireTask(id);
+    if (body.department !== undefined) task = store.updateTask(id, { department: body.department ?? undefined });
+    if (body.permissionMode !== undefined) task = orchestrator.setTaskPermissionMode(id, body.permissionMode);
+    return taskView(task);
   });
   app.delete('/tasks/:id', async (req, reply) => {
     empty.parse(req.body);
@@ -329,4 +378,5 @@ export function registerApi(app: FastifyInstance, {
 
   app.get('/telemetry/usage', async (req) => store.listUsageRecords(usageFilter.parse(req.query)));
   app.get('/telemetry/summary', async (req) => summarizeUsage(store.listUsageRecords(usageFilter.parse(req.query))));
+  app.get('/telemetry/insights', async (req) => orchestrator.getTelemetryInsights(insightsFilter.parse(req.query)));
 }

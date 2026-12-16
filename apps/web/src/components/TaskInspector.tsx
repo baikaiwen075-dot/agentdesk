@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Activity, ArrowUp, Bot, Braces, CircleStop, Copy, FileSearch, GitBranch, TerminalSquare, Trash2, Wrench } from 'lucide-react';
-import type { AgentEvent, ProviderManifest } from '@agentdesk/shared';
+import { PERMISSION_MODE_META, type AgentEvent, type PermissionMode, type ProviderManifest } from '@agentdesk/shared';
 import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { summarizeReviewFindings } from '../lib/reviewFix';
@@ -10,6 +10,7 @@ import { DiffViewer } from './DiffViewer';
 import { ReviewFixModal } from './ReviewFixModal';
 import { ReviewTranslation } from './ReviewTranslation';
 import { TaskBadges } from './TaskBadges';
+import { PermissionModeBar } from './TaskFields';
 import { clock, dualMoney, Loading, Modal, Notice, number, Status, Tabs } from './ui';
 
 function formatUsageText(usage: Extract<AgentEvent, { kind: 'usage' }>['usage'], provider?: ProviderManifest) {
@@ -272,6 +273,13 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
         : '已将追加指令放入队列');
     });
   }
+  function changePermissionMode(mode: PermissionMode) {
+    void run(async () => {
+      await api.updateTask(task.id, { permissionMode: mode });
+      await refresh();
+      notify('已切换本任务审批模式为：' + PERMISSION_MODE_META[mode].label);
+    });
+  }
   return <section className="panel inspector">
     <div ref={head} className="task-head stack">
       <div className="row"><Status status={task.status}/><h2 className="truncate" title={task.title}>{task.title}</h2></div>
@@ -314,17 +322,24 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
     {tab === '实时 Diff' && <DiffViewer task={task} mobile={mobile}/>}
     {tab === '审阅报告' && <ReviewReport task={task} findings={findings} review={review} action={action}/>}
     {tab === '契约与信息' && <Contract task={task}/>}
-    {(mobile || tab === '审阅报告' || tab === '产出物预览' ? canPrompt : review) && <div className="composer">
-      <textarea rows={mobile ? 1 : 2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
-        title={promptHint} placeholder={promptHint} onKeyDown={e => {
-          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
-            e.preventDefault();
-            send();
-          }
-        }}/>
-      <button aria-label="发送追加指令" title={promptHint} disabled={!canPrompt || busy || !prompt.trim()} className="primary" onClick={send}>
-        {busy ? <Braces/> : <ArrowUp/>}
-      </button>
+    {(mobile || tab === '审阅报告' || tab === '产出物预览' ? canPrompt : review) && <div className="composer-wrap">
+      <div className="composer-bar row">
+        <PermissionModeBar compact disabled={busy} value={task.permissionMode ?? project?.permissionMode ?? 'review'}
+          change={changePermissionMode} label="当前对话审批模式"/>
+        <small className="truncate">{PERMISSION_MODE_META[task.permissionMode ?? project?.permissionMode ?? 'review'].description}</small>
+      </div>
+      <div className="composer">
+        <textarea rows={mobile ? 1 : 2} disabled={!canPrompt || busy} value={prompt} onChange={e => setPrompt(e.target.value)}
+          title={promptHint} placeholder={promptHint} onKeyDown={e => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              send();
+            }
+          }}/>
+        <button aria-label="发送追加指令" title={promptHint} disabled={!canPrompt || busy || !prompt.trim()} className="primary" onClick={send}>
+          {busy ? <Braces/> : <ArrowUp/>}
+        </button>
+      </div>
     </div>}
     {terminal && <TerminalBox spec={terminal} close={() => setTerminal(undefined)}/>}
     {deleting === task.id && !active(task) && <Modal title="删除任务" busy={busy} close={() => setDeleting(undefined)}>

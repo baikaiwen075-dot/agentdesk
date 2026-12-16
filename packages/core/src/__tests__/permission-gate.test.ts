@@ -202,6 +202,56 @@ describe('PermissionGate', () => {
     expect(gate.listHistory()[1]?.request.risk).toBe('medium');
     expect(gate.listPending()).toEqual([]);
   });
+
+  it('supports three-tier permissionMode (review, auto, full_access) while keeping hard blocks active', async () => {
+    const gate = new PermissionGate();
+    const emptyScope: PermissionContext = { ...context, writeScope: [] };
+
+    // review mode asks for medium-risk commands and writes when writeScope is empty
+    const reviewCmd = request({ action: 'run_command', command: 'git status', risk: 'medium' });
+    const reviewWait = gate.requestPermission(reviewCmd, { ...emptyScope, permissionMode: 'review' });
+    expect(gate.listPending()).toHaveLength(1);
+    gate.resolveDecision(decide(reviewCmd.id, 'allow'));
+    expect((await reviewWait).decidedBy).toBe('mobile:operator');
+
+    // auto mode allows safe commands and workspace-internal writes without prompting
+    const autoCmd = await gate.requestPermission(
+      request({ action: 'run_command', command: 'git status', risk: 'medium' }),
+      { ...emptyScope, permissionMode: 'auto' },
+    );
+    expect(autoCmd).toMatchObject({ decision: 'allow', decidedBy: 'policy:auto_mode' });
+
+    const autoWrite = await gate.requestPermission(
+      request({ action: 'write_file', targetPath: 'docs/notes.md', risk: 'low' }),
+      { ...emptyScope, permissionMode: 'auto' },
+    );
+    expect(autoWrite).toMatchObject({ decision: 'allow', decidedBy: 'policy:auto_mode' });
+
+    // auto mode still prompts for high-risk non-blocked commands
+    const autoHigh = request({ action: 'run_command', command: 'npm publish', risk: 'high' });
+    const autoHighWait = gate.requestPermission(autoHigh, { ...emptyScope, permissionMode: 'auto' });
+    expect(gate.listPending()).toHaveLength(1);
+    gate.resolveDecision(decide(autoHigh.id, 'deny'));
+    expect((await autoHighWait).decision).toBe('deny');
+
+    // full_access auto-allows high-risk non-blocked operations
+    const fullHigh = await gate.requestPermission(
+      request({ action: 'run_command', command: 'npm publish', risk: 'high' }),
+      { ...emptyScope, permissionMode: 'full_access' },
+    );
+    expect(fullHigh).toMatchObject({ decision: 'allow', decidedBy: 'policy:full_access' });
+
+    // full_access STILL hard-blocks host secrets and destructive commands
+    for (const blockedReq of [
+      request({ action: 'read_file', targetPath: '~/.ssh/id_ed25519' }),
+      request({ action: 'run_command', command: 'rm -rf ./build' }),
+      request({ action: 'run_command', command: 'git push --force origin main' }),
+    ]) {
+      expect(await gate.requestPermission(blockedReq, { ...emptyScope, permissionMode: 'full_access' }))
+        .toMatchObject({ decision: 'deny', decidedBy: 'policy:deny' });
+    }
+    expect(gate.listPending()).toEqual([]);
+  });
 });
 
 describe('MockAcpAgent → UniversalAcpAdapter → PermissionGate', () => {

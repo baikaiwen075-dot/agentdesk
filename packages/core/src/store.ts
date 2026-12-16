@@ -25,7 +25,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS schedules (
     id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects ON DELETE CASCADE, name TEXT NOT NULL,
     kind TEXT NOT NULL, enabled INTEGER NOT NULL, cron_expr TEXT NOT NULL, department TEXT, provider_id TEXT,
-    prompt TEXT, task_title TEXT, role_profile_id TEXT, write_scope_json TEXT NOT NULL, verify_command TEXT,
+    prompt TEXT, task_title TEXT, role_profile_id TEXT, permission_mode TEXT, write_scope_json TEXT NOT NULL, verify_command TEXT,
     budget_limit_usd REAL, auto_review_provider_id TEXT, auto_review_loop INTEGER, auto_review_max_rounds INTEGER,
     fallback_provider_ids_json TEXT, window_hours INTEGER NOT NULL, push_webhook INTEGER NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, next_run_at TEXT, last_status TEXT,
@@ -138,7 +138,7 @@ export type StoredUsageRecord = z.infer<typeof usageSchema>;
 export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
 export interface StoredTaskEvent { seq: number; event: AgentEvent }
 export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
-type TaskPatch = Partial<Pick<StoredTask, 'department' | 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
+type TaskPatch = Partial<Pick<StoredTask, 'department' | 'permissionMode' | 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
   | 'autoReviewLoop' | 'autoReviewMaxRounds' | 'autoReviewRound' | 'fallbackProviderIds' | 'verificationStatus'
   | 'reviewSummary' | 'reviewProviderId' | 'mergedSourceCommit' | 'mergedTargetCommit'>>;
 type Generated<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
@@ -189,8 +189,13 @@ export class AgentDeskStore {
         this.db.exec('ALTER TABLE schedules ADD COLUMN node_id TEXT');
       }
       if (!projects.has('memory_enabled')) this.db.exec('ALTER TABLE projects ADD COLUMN memory_enabled INTEGER');
-      if (!this.db.prepare('PRAGMA table_info(schedules)').all().some(row => row.name === 'use_memory')) {
+      if (!projects.has('permission_mode')) this.db.exec('ALTER TABLE projects ADD COLUMN permission_mode TEXT');
+      const scheduleColumns = new Set(this.db.prepare('PRAGMA table_info(schedules)').all().map(row => row.name));
+      if (!scheduleColumns.has('use_memory')) {
         this.db.exec('ALTER TABLE schedules ADD COLUMN use_memory INTEGER');
+      }
+      if (!scheduleColumns.has('permission_mode')) {
+        this.db.exec('ALTER TABLE schedules ADD COLUMN permission_mode TEXT');
       }
       this.migrateTasks();
       const columns = new Set(this.db.prepare('PRAGMA table_info(usage_records)').all().map((row) => row.name));
@@ -214,6 +219,7 @@ export class AgentDeskStore {
   private migrateTasks() {
     const columns = this.migrateAutomation('tasks');
     if (!columns.has('use_memory')) this.db.exec('ALTER TABLE tasks ADD COLUMN use_memory INTEGER');
+    if (!columns.has('permission_mode')) this.db.exec('ALTER TABLE tasks ADD COLUMN permission_mode TEXT');
     if (!columns.has('race_id')) this.db.exec('ALTER TABLE tasks ADD COLUMN race_id TEXT');
     this.db.exec('CREATE INDEX IF NOT EXISTS tasks_by_race ON tasks(race_id)');
     if (!columns.has('auto_review_round')) this.db.exec('ALTER TABLE tasks ADD COLUMN auto_review_round INTEGER');
@@ -287,10 +293,10 @@ export class AgentDeskStore {
     const p = ProjectSchema.parse({ ...data, id: data.id ?? randomUUID(), createdAt: data.createdAt ?? now() });
     this.run(`INSERT INTO projects (id, name, repo_path, default_branch, data_policy, worktree_root,
       hooks_json, created_at, auto_review_provider_id, auto_review_loop, auto_review_max_rounds, fallback_provider_ids_json,
-      department, workspace_mode, memory_enabled, default_node_id, cloud_repo_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      department, workspace_mode, memory_enabled, permission_mode, default_node_id, cloud_repo_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       p.id, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
       p.createdAt, p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds),
-      p.department, p.workspaceMode, sqlBoolean(p.memoryEnabled), p.defaultNodeId, p.cloudRepoPath);
+      p.department, p.workspaceMode, sqlBoolean(p.memoryEnabled), p.permissionMode, p.defaultNodeId, p.cloudRepoPath);
     return p;
   }
 
@@ -298,10 +304,10 @@ export class AgentDeskStore {
     const p = ProjectSchema.parse({ ...this.requireProject(id), ...patch });
     this.run(`UPDATE projects SET name=?, repo_path=?, default_branch=?, data_policy=?, worktree_root=?,
       hooks_json=?, auto_review_provider_id=?, auto_review_loop=?, auto_review_max_rounds=?, fallback_provider_ids_json=?,
-      department=?, workspace_mode=?, memory_enabled=?, default_node_id=?, cloud_repo_path=?
+      department=?, workspace_mode=?, memory_enabled=?, permission_mode=?, default_node_id=?, cloud_repo_path=?
       WHERE id=?`, p.name, p.repoPath, p.defaultBranch, p.dataPolicy, p.worktreeRoot, JSON.stringify(p.hooks),
       p.autoReviewProviderId, sqlBoolean(p.autoReviewLoop), p.autoReviewMaxRounds, JSON.stringify(p.fallbackProviderIds),
-      p.department, p.workspaceMode, sqlBoolean(p.memoryEnabled), p.defaultNodeId, p.cloudRepoPath, id);
+      p.department, p.workspaceMode, sqlBoolean(p.memoryEnabled), p.permissionMode, p.defaultNodeId, p.cloudRepoPath, id);
     return p;
   }
 
@@ -408,7 +414,7 @@ export class AgentDeskStore {
 
   private writeSchedule(s: StoredSchedule, update: boolean) {
     this.writeRow('schedules', s.id, {
-      node_id: s.nodeId, use_memory: sqlBoolean(s.useMemory),
+      node_id: s.nodeId, use_memory: sqlBoolean(s.useMemory), permission_mode: s.permissionMode,
       project_id: s.projectId, name: s.name, kind: s.kind, enabled: Number(s.enabled), cron_expr: s.cronExpr,
       department: s.department, provider_id: s.providerId, prompt: s.prompt, task_title: s.taskTitle,
       role_profile_id: s.roleProfileId, write_scope_json: JSON.stringify(s.writeScope), verify_command: JSON.stringify(s.verifyCommand),
@@ -531,13 +537,13 @@ export class AgentDeskStore {
       role_profile_id, node_id, branch_name, worktree_path, write_scope_json, verify_command, budget_limit_usd,
       review_summary, created_at, updated_at, depends_on_task_ids_json, merged_source_commit, merged_target_commit,
       auto_review_provider_id, review_provider_id, race_id, auto_review_loop, auto_review_max_rounds, auto_review_round,
-      fallback_provider_ids_json, verification_status, department, use_memory) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      fallback_provider_ids_json, verification_status, department, use_memory, permission_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       t.id, t.projectId, t.planId, t.parentTaskId, t.title, t.prompt, t.status, t.providerId, t.roleProfileId, t.nodeId,
       t.branchName, t.worktreePath, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand),
       t.budgetLimitUsd, t.reviewSummary, t.createdAt, t.updatedAt, JSON.stringify(t.dependsOnTaskIds),
       t.mergedSourceCommit, t.mergedTargetCommit, t.autoReviewProviderId, t.reviewProviderId, t.raceId,
       sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds, t.autoReviewRound, JSON.stringify(t.fallbackProviderIds),
-      t.verificationStatus, t.department, sqlBoolean(t.useMemory));
+      t.verificationStatus, t.department, sqlBoolean(t.useMemory), t.permissionMode);
     return t;
   }
 
@@ -555,10 +561,10 @@ export class AgentDeskStore {
     const t = taskSchema.parse({ ...this.requireTask(id), ...patch, updatedAt: now() });
     this.run(`UPDATE tasks SET status=?, provider_id=?, auto_review_provider_id=?, branch_name=?, worktree_path=?,
       review_summary=?, updated_at=?, merged_source_commit=?, merged_target_commit=?, review_provider_id=?,
-      auto_review_loop=?, auto_review_max_rounds=?, auto_review_round=?, fallback_provider_ids_json=?, verification_status=?, department=? WHERE id=?`,
+      auto_review_loop=?, auto_review_max_rounds=?, auto_review_round=?, fallback_provider_ids_json=?, verification_status=?, department=?, permission_mode=? WHERE id=?`,
       t.status, t.providerId, t.autoReviewProviderId, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt,
       t.mergedSourceCommit, t.mergedTargetCommit, t.reviewProviderId, sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds,
-      t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department, id);
+      t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department, t.permissionMode, id);
     return t;
   }
   deleteTask(id: string) { return this.run('DELETE FROM tasks WHERE id=?', id).changes === 1; }
@@ -573,6 +579,35 @@ export class AgentDeskStore {
   getSession(id: string) { return this.one(sessionSchema, 'SELECT * FROM sessions WHERE id=?', id); }
   listSessions(taskId: string) {
     return this.many(sessionSchema, 'SELECT * FROM sessions WHERE task_id=? ORDER BY rowid', taskId);
+  }
+  listAllSessions(filter: { projectId?: string; providerId?: string; since?: string } = {}) {
+    const { projectId = null, providerId = null, since = null } = filter;
+    return this.db.prepare(`SELECT s.id, s.task_id, t.project_id, s.provider_id, s.started_at, s.ended_at
+      FROM sessions s JOIN tasks t ON s.task_id=t.id
+      WHERE (? IS NULL OR t.project_id=?) AND (? IS NULL OR s.provider_id=?) AND (? IS NULL OR s.started_at>=?)
+      ORDER BY s.rowid`).all(projectId, projectId, providerId, providerId, since, since).map((row) => ({
+      id: String(row.id),
+      taskId: String(row.task_id),
+      projectId: String(row.project_id),
+      providerId: String(row.provider_id),
+      startedAt: String(row.started_at),
+      endedAt: row.ended_at === null ? undefined : String(row.ended_at),
+    }));
+  }
+  listToolEvents(filter: { projectId?: string; providerId?: string; since?: string } = {}) {
+    const { projectId = null, providerId = null, since = null } = filter;
+    return this.db.prepare(`SELECT e.task_id, e.kind, e.timestamp, e.event_json
+      FROM task_events e JOIN tasks t ON e.task_id=t.id
+      WHERE e.kind IN ('tool_call', 'tool_result')
+        AND (? IS NULL OR t.project_id=?)
+        AND (? IS NULL OR t.provider_id=?)
+        AND (? IS NULL OR e.timestamp>=?)
+      ORDER BY e.seq DESC LIMIT 5000`).all(projectId, projectId, providerId, providerId, since, since).map((row) => ({
+      taskId: String(row.task_id),
+      kind: String(row.kind) as 'tool_call' | 'tool_result',
+      timestamp: String(row.timestamp),
+      event: AgentEventSchema.parse(JSON.parse(String(row.event_json))),
+    }));
   }
   endSession(id: string, exitCode: number): StoredSession {
     this.run('UPDATE sessions SET ended_at=?, exit_code=? WHERE id=?', now(), exitCode, id);

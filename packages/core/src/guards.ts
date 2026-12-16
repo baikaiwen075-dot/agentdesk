@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
-import type { PermissionRequest, WorkspaceMode } from '@agentdesk/shared';
+import type { PermissionMode, PermissionRequest, WorkspaceMode } from '@agentdesk/shared';
 
 const sensitive = /(?:^|[\\/\s"'=])(?:\.ssh|\.aws|\.gnupg|auth\.json|secrets\.enc|\.env(?:\.[^\\/\s"']*)?|[^\\/\s"']*\.(?:pem|key)|id_rsa|id_ed25519|credentials\.json|\.credentials\.yaml)(?=$|[\\/\s"':])/i;
 const destructive = [
@@ -26,7 +26,7 @@ function isWithin(path: string, prefix: string): boolean {
 
 type Target = { blocked: true } | { blocked: false; relative?: string };
 
-interface WorkspaceGuard { workspaceMode?: WorkspaceMode; referencesPath?: string }
+interface WorkspaceGuard { workspaceMode?: WorkspaceMode; referencesPath?: string; permissionMode?: PermissionMode }
 
 function checkTarget(worktree: string, target: string, folder: boolean, references?: string): Target {
   const windows = /^[a-z]:\//i.test(worktree) || worktree.startsWith('//');
@@ -117,10 +117,13 @@ export function inspectRequest(
     const relative = target.relative;
     if (folder && !read && !relative) return { block: 'Outside artifact workspace' };
     if (read && (relative === undefined || portable(path).split('/').includes('..'))) ask = true;
-    if (write && (relative === undefined || !writeScope.some((scope) => {
-      const prefix = posix.normalize(portable(scope)).replace(/\/+$/, '');
-      return isWithin(relative, windows ? prefix.toLowerCase() : prefix);
-    }))) ask = true;
+    if (write && (relative === undefined || (writeScope.length === 0
+      ? context.permissionMode !== 'auto' && context.permissionMode !== 'full_access'
+      : !writeScope.some((scope) => {
+        const prefix = posix.normalize(portable(scope)).replace(/\/+$/, '');
+        return isWithin(relative, windows ? prefix.toLowerCase() : prefix);
+      })))) ask = true;
   }
+  if (context.permissionMode === 'full_access') return { ask: false };
   return { ask };
 }

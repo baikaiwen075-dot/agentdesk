@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { isValidCronExpression } from './cron.js';
 import {
-  BILLING_MODES, DATA_POLICIES, INTEGRATION_TIERS, PROTOCOL_VERSION, RISK_LEVELS, TASK_STATUSES,
+  BILLING_MODES, DATA_POLICIES, INTEGRATION_TIERS, PERMISSION_MODES, PROTOCOL_VERSION, RISK_LEVELS, TASK_STATUSES,
 } from './constants.js';
 
 const text = z.string().regex(/\S/, 'Expected non-blank text');
@@ -33,6 +33,25 @@ export const DataPolicySchema = z.enum(DATA_POLICIES);
 export type DataPolicy = z.infer<typeof DataPolicySchema>;
 export const TaskStatusSchema = z.enum(TASK_STATUSES);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+export const PermissionModeSchema = z.enum(PERMISSION_MODES);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+export const PERMISSION_MODE_META: Record<PermissionMode, { label: string; shortLabel: string; description: string }> = {
+  review: {
+    label: '请求人工审查',
+    shortLabel: '请求审查',
+    description: '在沙盒中运行；执行命令、联网或范围外写入前询问',
+  },
+  auto: {
+    label: '智能自动',
+    shortLabel: '智能自动',
+    description: '自动放行工作区内读写、常规命令与联网，仅询问越界或高风险操作',
+  },
+  full_access: {
+    label: '完全访问（无限制）',
+    shortLabel: '完全访问',
+    description: '无限制自动运行所有命令、联网与读写（仍拦截宿主机核心私钥访问）',
+  },
+};
 export const RiskLevelSchema = z.enum(RISK_LEVELS);
 export type RiskLevel = z.infer<typeof RiskLevelSchema>;
 
@@ -362,6 +381,7 @@ export const ProjectSchema = z.object({
   cloudRepoPath: text.refine(path => /^(?:\/|[a-zA-Z]:[\\/])/.test(path) && !/[\0\r\n]/.test(path),
     'Expected absolute Linux or Windows drive path').optional(),
   memoryEnabled: z.boolean().optional(),
+  permissionMode: PermissionModeSchema.optional(),
   workspaceMode: WorkspaceModeSchema.optional(),
   department: DepartmentIdSchema.optional(),
   ...automation,
@@ -421,6 +441,7 @@ export const VerifyCommandSchema = z.array(z.string().refine((s) => !s.includes(
   .min(1).refine(([cmd]) => !!cmd?.trim() && !/[\r\n]/.test(cmd), 'Expected an executable and arguments');
 export const StoredTaskSchema = TaskRecordSchema.extend({
   useMemory: z.boolean().optional(),
+  permissionMode: PermissionModeSchema.optional(),
   department: DepartmentIdSchema.optional(),
   ...automation,
   raceId: text.optional(), autoReviewRound: count.optional(),
@@ -458,6 +479,7 @@ export type BriefingInput = z.input<typeof GenerateBriefingSchema>;
 const scheduleFields = z.object({
   nodeId: nodeId.optional(),
   useMemory: z.boolean().optional(),
+  permissionMode: PermissionModeSchema.optional(),
   ...automation, ...briefingFields, kind: z.enum(['task', 'briefing']), name: text, enabled: z.boolean(),
   cronExpr: text.refine(isValidCronExpression, 'Cron 表达式无效'), department: DepartmentIdSchema.optional(),
   prompt: text.optional(), taskTitle: text.optional(), roleProfileId: text.optional(),
@@ -539,6 +561,108 @@ export const BriefingWebhookConfigSchema = z.object({
   }
 });
 export type BriefingWebhookConfig = z.infer<typeof BriefingWebhookConfigSchema>;
+
+const telegramBotToken = z.string().trim().regex(/^\d+:[A-Za-z0-9_-]{10,}$/, 'Telegram Bot Token 格式无效（形如 123456789:ABC-DEF...）');
+export const TelegramConfigSchema = z.object({
+  enabled: z.boolean(),
+  chatId: z.string(),
+  hasBotToken: z.boolean(),
+}).strict();
+export type TelegramConfig = z.infer<typeof TelegramConfigSchema>;
+export const SaveTelegramConfigSchema = z.object({
+  enabled: z.boolean(),
+  chatId: text,
+  botToken: telegramBotToken.optional(),
+}).strict();
+export type SaveTelegramConfig = z.infer<typeof SaveTelegramConfigSchema>;
+export const TestTelegramConfigSchema = z.object({
+  chatId: text,
+  botToken: telegramBotToken.optional(),
+}).strict();
+export type TestTelegramConfig = z.infer<typeof TestTelegramConfigSchema>;
+
+export const TelemetryInsightsSchema = z.object({
+  windowDays: count,
+  kpis: z.object({
+    totalTasks: count,
+    completedTasks: count,
+    archivedTasks: count,
+    totalSessions: count,
+    totalTokens: count,
+    estimatedCostUsd: usd,
+    pricedRecords: count,
+    unpricedRecords: count,
+    cacheHitRate: z.number().finite().min(0).max(1),
+    totalToolCalls: count,
+    toolErrorCount: count,
+    activeDurationMs: count,
+  }).strict(),
+  tokenBreakdown: z.object({
+    uncachedInputTokens: count,
+    cacheReadTokens: count,
+    cacheWriteTokens: count,
+    outputTokens: count,
+    peakContextUsed: count,
+    peakContextSize: count,
+  }).strict(),
+  daily: z.array(z.object({
+    date: text,
+    tokens: count,
+    costUsd: usd,
+    tasks: count,
+    toolCalls: count,
+  }).strict()),
+  byProject: z.array(z.object({
+    id: text,
+    name: text,
+    tasks: count,
+    tokens: count,
+    costUsd: usd,
+  }).strict()),
+  byProvider: z.array(z.object({
+    id: text,
+    tasks: count,
+    tokens: count,
+    costUsd: usd,
+  }).strict()),
+  byDepartment: z.array(z.object({
+    id: DepartmentIdSchema,
+    label: text,
+    total: count,
+    completed: count,
+    tokens: count,
+  }).strict()),
+  topTools: z.array(z.object({
+    name: text,
+    count: count,
+    errors: count,
+  }).strict()),
+  topCommands: z.array(z.object({
+    command: text,
+    count: count,
+  }).strict()),
+  recentTasks: z.array(z.object({
+    id: text,
+    title: text,
+    projectId: text,
+    projectName: text,
+    department: DepartmentIdSchema.optional(),
+    providerId: providerId.optional(),
+    nodeId,
+    status: TaskStatusSchema,
+    updatedAt: timestamp,
+    turns: count,
+    toolCalls: count,
+    inputTokens: count,
+    outputTokens: count,
+    cacheReadTokens: count,
+    totalTokens: count,
+    costUsd: usd,
+    contextUsed: count.optional(),
+    contextSize: count.optional(),
+  }).strict()),
+}).strict();
+export type TelemetryInsights = z.infer<typeof TelemetryInsightsSchema>;
 
 export const SessionRecordSchema = z.object({
   id: text,

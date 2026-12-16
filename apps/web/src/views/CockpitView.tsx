@@ -25,7 +25,7 @@ export function departmentProgress(state: State, schedules: StoredSchedule[]) {
     const tasks = state.tasks.filter(t => (projects.get(t.projectId)?.department ?? t.department ?? 'software') === id)
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const schedule = schedules.find(s => (s.department ?? projects.get(s.projectId ?? '')?.department ?? 'software') === id);
-    if (index >= 4 && !project && !tasks.length && !schedule) return [];
+    if (index >= 5 && !project && !tasks.length && !schedule) return [];
     const task = tasks.find(active) ?? tasks[0];
     const completed = tasks.filter(green).length;
     const percent = tasks.length ? Math.round(completed * 100 / tasks.length) : 0;
@@ -109,9 +109,9 @@ export function CockpitView({ open, register }: CockpitProps) {
     <Notice error={errors.tasks || errors.pending} retry={refresh}/>
     <Notice error={schedules.error} retry={schedules.reload}/>
     <HeroKpis items={kpis}/>
-    <GuideCallout title="任务进度与人工决策" tips={[
-      '点击部门查看最近的任务。进度条统计已完成或自动审阅通过的任务占比。',
-      '在「待你决策」中处理权限请求、审阅代码或选择赛马方案。',
+    <GuideCallout title="Personal AI Factory · 个人自动化生产线驾驶舱" tips={[
+      '围绕五大核心生产线运转：01 软件研发（P0）、02 情报研究（P0）、03 基础设施运维（P1）、04 自媒体内容（P1）、05 学习与个人事务（P1）。',
+      '点击任意部门卡片直接进入对应产线任务；在「待你决策」中统一审批或采纳成果，已配置定时产线将自动推送至 Telegram。',
     ]}/>
     <div className="deck-columns">
       <section className="panel departments">

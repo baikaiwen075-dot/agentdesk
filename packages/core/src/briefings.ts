@@ -3,12 +3,13 @@ import { BlockList, isIP } from 'node:net';
 import { resolveSecretTemplates } from '@agentdesk/config-compiler';
 import {
   AgentDeskError, BriefingWebhookConfigSchema, DEPARTMENTS, DEPARTMENT_LABELS, GenerateBriefingSchema,
-  pendingReviews, type BriefingInput, type BriefingWebhookConfig, type Project, type StoredBriefing, type TokenUsage,
+  pendingReviews, USD_TO_CNY, type BriefingInput, type BriefingWebhookConfig, type Project, type StoredBriefing,
+  type StoredSchedule, type TokenUsage,
 } from '@agentdesk/shared';
 import { summarizeUsage } from './cost-calculator.js';
 import { ingestBriefingMemory } from './memory.js';
 import { assessReviewVerdict } from './review-verdict.js';
-import type { AgentDeskStore } from './store.js';
+import type { AgentDeskStore, StoredTask } from './store.js';
 
 type Stats = StoredBriefing['stats'];
 const tokens = (u: TokenUsage) => u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
@@ -34,7 +35,8 @@ function markdown(report: Report) {
     '', '## 工作概览', '共 ' + s.totalTasks + ' 项任务，完成 ' + s.completedTasks + '，运行中 ' + s.activeTasks
       + '，待审阅 ' + s.reviewingTasks + '，失败 ' + s.failedTasks + '。',
     '当前待审批 ' + s.pendingApprovals + ' 项，已启用定时任务 ' + s.activeSchedules + ' 项。',
-    '用量 ' + s.totalTokens.toLocaleString('zh-CN') + ' Token，API 估算费用 $' + Number(s.estimatedApiCostUsd.toFixed(6)) + '。',
+    '用量 ' + s.totalTokens.toLocaleString('zh-CN') + ' Token，API 估算费用 ¥'
+      + Number((s.estimatedApiCostUsd * USD_TO_CNY).toFixed(4)) + ' ($' + Number(s.estimatedApiCostUsd.toFixed(6)) + ')。',
     '', '## 各部门生产进度', ...bullets(progress), '', '## 成果亮点', ...bullets(report.highlights),
     '', '## 异常与风险', ...bullets(report.anomalies), '', '## 待决策事项', ...bullets(report.pendingDecisions),
   ].join('\n');
@@ -62,8 +64,40 @@ function privateAddress(address: string) {
 type Delivery = Pick<StoredBriefing, 'webhookStatus' | 'webhookError'>;
 type Message = Pick<StoredBriefing, 'title' | 'markdown' | 'stats' | 'createdAt'>;
 export const webhookTestMessage = (): Message => ({
-  title: 'AgentDesk 测试推送', markdown: 'AgentDesk 测试推送 · 简报通道已连接', stats: blankStats(), createdAt: new Date().toISOString(),
+  title: 'AgentDesk 测试推送', markdown: 'AgentDesk 测试推送 · Telegram / 简报通道已连接', stats: blankStats(), createdAt: new Date().toISOString(),
 });
+
+export function formatScheduledTaskPushMessage(
+  schedule: StoredSchedule, task: StoredTask, project: Project, assistantReply?: string,
+): Message {
+  const dept = DEPARTMENT_LABELS[task.department ?? project.department ?? 'software'];
+  const statusLabel = task.status === 'completed' ? '已完成'
+    : task.status === 'reviewing' ? '待审阅'
+    : task.status === 'cancelled' ? '已取消' : '执行失败';
+  const badge = task.status === 'completed' || task.status === 'reviewing' ? '【产线完成】' : '【产线异常】';
+  const lines = [
+    `${badge} ${schedule.name}`,
+    `部门/项目：${dept} · ${project.name}`,
+    `任务：${task.title}`,
+    `状态：${statusLabel} · 节点 ${task.nodeId} · 模型 ${task.providerId ?? '未记录'}`,
+  ];
+  if (task.verificationStatus) lines.push(`自动验证：${task.verificationStatus === 'passed' ? '通过' : '未通过'}`);
+  if (task.reviewSummary) {
+    const verdict = assessReviewVerdict(task.reviewSummary);
+    lines.push(`交叉审阅：${verdict.passed ? '绿灯通过' : verdict.severity === 'high_or_medium' ? '发现中高危问题' : '已完成'}`);
+  }
+  const summary = assistantReply?.trim();
+  if (summary) {
+    const clipped = summary.length > 2600 ? summary.slice(0, 2600) + '\n…（已截断）' : summary;
+    lines.push('', '执行摘要：', clipped);
+  }
+  return {
+    title: `${badge} ${schedule.name}`,
+    markdown: lines.join('\n'),
+    stats: blankStats(),
+    createdAt: new Date().toISOString(),
+  };
+}
 
 export async function deliverBriefingWebhook(config: BriefingWebhookConfig | undefined, briefing: Message,
   { resolveSecret = () => undefined, fetchImpl }: WebhookOptions = {}): Promise<Delivery> {
@@ -82,8 +116,9 @@ export async function deliverBriefingWebhook(config: BriefingWebhookConfig | und
     const headers = new Headers({ 'Content-Type': 'application/json' });
     for (const [key, value] of Object.entries(config.headers ?? {})) headers.set(key, resolveSecretTemplates(value, resolve));
     const { title, markdown: text, stats, createdAt } = briefing;
+    const tgText = text.length > 4000 ? text.slice(0, 3970) + '\n\n…（完整内容请在 AgentDesk 查看）' : text;
     const payload = {
-      feishu: { msg_type: 'text', content: { text } }, telegram: { chat_id: config.telegramChatId, text },
+      feishu: { msg_type: 'text', content: { text } }, telegram: { chat_id: config.telegramChatId, text: tgText },
       discord: { content: text.slice(0, 1950) }, generic: { title, markdown: text, stats, createdAt },
     }[config.kind];
     const signal = AbortSignal.timeout(10_000);

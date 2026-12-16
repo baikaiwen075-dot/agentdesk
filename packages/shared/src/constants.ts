@@ -16,6 +16,7 @@ export const PROTOCOL_VERSION = '0.1.0';
 export const USD_TO_CNY = 7.25;
 
 export const RISK_LEVELS = ['low', 'medium', 'high'] as const;
+export const PERMISSION_MODES = ['review', 'auto', 'full_access'] as const;
 export const TASK_STATUSES = [
   'queued', 'planning', 'running', 'awaiting_approval', 'reviewing',
   'completed', 'failed', 'cancelled',

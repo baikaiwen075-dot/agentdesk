@@ -276,6 +276,7 @@ export function DepartmentPacks({ register }: { register?: Register }) {
         const Icon = badges[pack.id];
         return <article className="pack" key={pack.id} data-department={pack.id}>
           <div className="row flex-wrap"><span className="dept-icon"><Icon/></span><h2>{pack.name}</h2>
+            <span className={'pill ' + (pack.priority === 'P0' ? 'cyan' : 'muted')}>{pack.pipelineCode} {pack.pipelineName} · {pack.priority}</span>
             <span className={'ml-auto pill ' + (installed ? 'emerald' : 'muted')}><i className="dot"/>{installed ? '已装备' : '未装备'}</span>
           </div>
           <p>{pack.summary}</p>

@@ -1,6 +1,6 @@
 import {
   PermissionDecisionSchema, PermissionRequestSchema,
-  type ApprovalRecord, type PermissionDecision, type PermissionRequest, type RoleProfile, type WorkspaceMode,
+  type ApprovalRecord, type PermissionDecision, type PermissionMode, type PermissionRequest, type RoleProfile, type WorkspaceMode,
 } from '@agentdesk/shared';
 import { inspectRequest } from './guards.js';
 
@@ -10,6 +10,7 @@ export interface PermissionContext {
   writeScope: readonly string[];
   workspaceMode?: WorkspaceMode;
   referencesPath?: string;
+  permissionMode?: PermissionMode;
   signal?: AbortSignal;
 }
 
@@ -45,7 +46,15 @@ export class PermissionGate {
     const guard = inspectRequest(request, context.worktreePath, context.writeScope, context);
     if (guard.block) request.risk = 'high';
     else if (guard.ask && request.risk === 'low') request.risk = 'medium';
-    const policy = context.roleProfile.permissionPolicy[request.risk];
+    const mode = context.permissionMode;
+    const effectivePolicy: RoleProfile['permissionPolicy'] = mode === 'full_access'
+      ? { low: 'allow', medium: 'allow', high: 'allow' }
+      : mode === 'auto'
+      ? { low: 'allow', medium: 'allow', high: 'ask' }
+      : mode === 'review'
+      ? { low: 'allow', medium: 'ask', high: context.roleProfile.permissionPolicy.high === 'deny' ? 'deny' : 'ask' }
+      : context.roleProfile.permissionPolicy;
+    const policy = effectivePolicy[request.risk];
     const record: ApprovalRecord = { request };
     this.history.set(id, record);
 
@@ -54,8 +63,15 @@ export class PermissionGate {
       record.decision = deny('policy:deny', guard.block ?? 'Denied by role policy');
     } else if (context.signal?.aborted) {
       record.decision = deny('policy:cancelled', 'Task cancelled');
+    } else if (mode === 'full_access') {
+      record.decision = policyDecision(id, 'allow', 'policy:full_access', 'Allowed by full_access permission mode');
     } else if (!guard.ask && policy === 'allow') {
-      record.decision = policyDecision(id, 'allow', 'policy:auto', 'Allowed by role policy');
+      record.decision = policyDecision(
+        id,
+        'allow',
+        mode === 'auto' ? 'policy:auto_mode' : 'policy:auto',
+        mode === 'auto' ? 'Allowed by auto permission mode' : 'Allowed by role policy',
+      );
     }
     if (record.decision) {
       this.remember(id);

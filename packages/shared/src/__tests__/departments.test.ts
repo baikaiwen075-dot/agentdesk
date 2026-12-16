@@ -3,9 +3,11 @@ import {
   DEPARTMENT_PACKS, McpAssetSchema, McpServerConfigSchema, RoleProfileSchema, RuleAssetSchema, WorkspaceModeSchema,
 } from '../index.js';
 
-it('ships four complete, internally consistent department packs', () => {
-  expect(DEPARTMENT_PACKS.map(pack => pack.id)).toEqual(['software', 'intelligence', 'learning', 'content']);
+it('ships five complete, internally consistent department production-line packs', () => {
+  expect(DEPARTMENT_PACKS.map(pack => pack.id)).toEqual(['software', 'intelligence', 'learning', 'content', 'operations']);
   for (const pack of DEPARTMENT_PACKS) {
+    expect(pack.pipelineCode).toMatch(/^0[1-5]$/);
+    expect(pack.pipelineName).toContain('生产线');
     expect(WorkspaceModeSchema.parse(pack.recommendedWorkspaceMode)).toBe(pack.id === 'software' ? 'git_worktree' : 'folder_artifacts');
     expect(pack.taskTemplates).toHaveLength(2);
     expect(RuleAssetSchema.parse(pack.rule).id).toBe('dept-' + pack.id + '-rule');
