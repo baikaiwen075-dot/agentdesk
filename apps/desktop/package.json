@@ -1,6 +1,6 @@
 {
   "name": "@agentdesk/desktop",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "AgentDesk Windows desktop shell (Electron + system tray + managed local daemon)",
@@ -16,9 +16,12 @@
   },
   "dependencies": {
     "@agentdesk/daemon": "workspace:*",
-    "@agentdesk/shared": "workspace:*"
+    "@agentdesk/shared": "workspace:*",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@agentdesk/relay": "workspace:*",
+    "@types/ws": "^8.18.0",
     "electron": "45.7.0",
     "electron-builder": "26.18.0",
     "esbuild": "^0.25.12"

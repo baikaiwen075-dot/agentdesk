@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { FileCode2, Files, GitCompareArrows, RefreshCw, WrapText } from 'lucide-react';
 import type { Task } from '../lib/api';
 import { useDesk, useResource } from '../lib/desk';
-import { active, parseDiff } from '../lib/state';
+import { active, canReadWorktree, parseDiff } from '../lib/state';
 import { Empty, Loading, Notice } from './ui';
 
 export function Patch({ patch, snippet = false, wrap = false }: { patch: string; snippet?: boolean; wrap?: boolean }) {
@@ -17,8 +17,8 @@ export function Patch({ patch, snippet = false, wrap = false }: { patch: string;
 }
 
 export function useTaskDiff(task?: Task) {
-  const { api, revision } = useDesk();
-  const id = task?.worktreePath && (task.nodeId === 'oci-phoenix' || task.canOpenTerminal !== false) ? task.id : '';
+  const { api, revision, state } = useDesk();
+  const id = task && canReadWorktree(task, state.health) ? task.id : '';
   const polling = task && active(task);
   const key = id && JSON.stringify([id, task?.worktreePath, polling ? 'active' : task?.updatedAt]);
   return useResource(key, () => api.diff(id), revision, polling ? 4000 : 0);
@@ -27,6 +27,7 @@ export function useTaskDiff(task?: Task) {
 export function DiffViewer({ task, resource, mobile = false }: {
   task: Task; resource?: ReturnType<typeof useTaskDiff>; mobile?: boolean;
 }) {
+  const { state } = useDesk();
   const [file, select] = useState('');
   const [wrap, setWrap] = useState(mobile);
   const local = useTaskDiff(resource ? undefined : task);
@@ -34,7 +35,7 @@ export function DiffViewer({ task, resource, mobile = false }: {
   const index = data?.files.findIndex(f => f.path === file) ?? -1;
   const patch = data?.patch ?? '';
   const selected = useMemo(() => index < 0 ? patch : patch.split(/(?=^diff --git )/m)[index] ?? patch, [patch, index]);
-  if (!task.worktreePath || (task.nodeId !== 'oci-phoenix' && task.canOpenTerminal === false)) return <Empty icon={GitCompareArrows} title="暂无 Worktree"/>;
+  if (!canReadWorktree(task, state.health)) return <Empty icon={GitCompareArrows} title="暂无 Worktree"/>;
   return <div className="diff-view">
     <div className="diff-toolbar row px-4 py-2 border-b">
       <Files/>{data ? data.files.length + ' 个文件' : 'Worktree Diff'}

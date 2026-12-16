@@ -38,6 +38,7 @@ export function parseFrame(raw: string): Push {
 
 export function connectSocket(options: {
   token: string;
+  primaryNodeId?: () => NodeDescriptor['id'] | undefined;
   onPush: (push: Push) => void;
   onStatus: (status: Connection) => void;
   onError: (error: string) => void;
@@ -72,7 +73,10 @@ export function connectSocket(options: {
         options.onPush(push);
         // The relay can remain connected while the daemon restarts. Refresh the
         // snapshot on recovery to pick up approvals missed during the outage.
-        if (push.type === 'node_heartbeat' && push.node.id === 'local-win' && options.token) {
+        // Legacy callers without health discovery use the original Windows primary.
+        // With discovery, ignore early heartbeats until health identifies the daemon.
+        const primary = options.primaryNodeId ? options.primaryNodeId() : options.token ? 'local-win' : undefined;
+        if (push.type === 'node_heartbeat' && push.node.id === primary) {
           const offline = push.node.status === 'offline';
           if (daemonOffline !== offline) options.onStatus(offline ? 'offline' : 'online');
           daemonOffline = offline;

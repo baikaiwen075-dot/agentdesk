@@ -97,7 +97,7 @@ export function QuickTaskForm({ done, close, initialMode = modes[0], mobile }: Q
     <ExecutionSettings value={execution} change={setExecution} mobile={mobile}/>
     </fieldset>
     {invalidAutomation && <small className="amber">审阅或备选模型已不可用，请重新选择或清空备选。</small>}
-    {state.health?.ok === false && <small className="amber">本机服务暂不可用，恢复后可继续派单。</small>}
+    {state.health?.ok === false && <small className="amber">主控服务暂不可用，恢复后可继续派单。</small>}
     <Notice error={error}/>
     <button className="primary" disabled={busy || invalid || invalidAutomation || !project || !state.health?.ok}>
       {busy ? <Loading text="派发中"/> : <><Send/>{racing ? '发起多模型赛马' : '派发任务'}</>}

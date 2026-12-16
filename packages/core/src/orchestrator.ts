@@ -8,7 +8,7 @@ import { killProcessTree } from '@agentdesk/acp-runtime';
 import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
 import { allocateFreePort, WorktreeManager } from '@agentdesk/git-worktree';
 import {
-  AgentDeskError, assertDataPolicyCompatible, parseReviewVerdictTag, PrivacyPolicyViolationError,
+  AgentDeskError, assertDataPolicyCompatible, parseReviewVerdictTag, peerNodeId, PrivacyPolicyViolationError,
   CreateMemorySchema, UpdateMemorySchema, type CreateMemory, type UpdateMemory, type MemoryQuery, type RecallMemory,
   ProviderUnavailableError, reviewLines, ScopeConflictError, WorktreeError,
   type NodeDescriptor, type PermissionDecision, type PlanSpec, type Project, type ProviderManifest,
@@ -309,7 +309,7 @@ export class AgentDeskOrchestrator {
   setRemoteWorker(transport: RemoteWorkerTransport) { this.remote = transport; }
 
   private worker(node: StoredTask['nodeId']) {
-    if (node !== 'oci-phoenix' || !this.remote?.isNodeOnline(node)) throw invalid('Target worker node is offline');
+    if (node === this.nodeId || !this.remote?.isNodeOnline(node)) throw invalid('Target worker node is offline');
     return this.remote;
   }
 
@@ -317,9 +317,13 @@ export class AgentDeskOrchestrator {
     const node = override ?? project.defaultNodeId ?? this.nodeId;
     if (node !== this.nodeId) {
       if (project.workspaceMode !== 'folder_artifacts' && !project.cloudRepoPath) {
-        throw new AgentDeskError('INVALID_INPUT', '该项目为 Git 工作树模式，派发到 oci-phoenix 前请先在项目设置中配置云端仓库路径（cloudRepoPath），或使用产出物工作区模式');
+        throw new AgentDeskError('INVALID_INPUT', '该项目为 Git 工作树模式，派发到 ' + node
+          + ' 前请先在项目设置中配置该节点的仓库路径（cloudRepoPath），或使用产出物工作区模式');
       }
       this.worker(node);
+    } else if (project.workspaceMode !== 'folder_artifacts' && !existsSync(project.repoPath)) {
+      throw new AgentDeskError('INVALID_INPUT', '该项目未在主控节点（' + this.nodeId
+        + '）配置可用的本地 Git 仓库路径，请将执行节点选为 ' + peerNodeId(this.nodeId) + ' 或在主控节点准备仓库');
     }
     return node;
   }
@@ -340,6 +344,7 @@ export class AgentDeskOrchestrator {
       const repoPath = await prepareArtifactProject(input.repoPath);
       return this.store.createProject({ ...input, repoPath });
     }
+    // A worker-only Git project can have a placeholder repoPath on the primary.
     if (!initGit) return this.store.createProject(input);
     if (input.id && this.store.getProject(input.id)) throw invalid('Duplicate identifier');
     const defaultBranch = await this.worktrees.initializeRepository(input.repoPath, input.defaultBranch);
@@ -711,6 +716,8 @@ export class AgentDeskOrchestrator {
       task = this.sessions.update(task.id, { worktreePath: worktree.path, branchName: worktree.branch });
       return this.executeAndReview(task, assignment, { worktree, allocatedPort: 0, signal, checkpoint, spec });
     }
+    // A queued plan step may outlive the checkout validated at dispatch.
+    this.route(project, task.nodeId);
     const { worktree, allocatedPort } = await this.worktrees.createWorktree({
       repoPath: project.repoPath, worktreeRoot: project.worktreeRoot, taskId: task.id,
       baseBranch: parents[0]?.branchName ?? project.defaultBranch, hooks: project.hooks,

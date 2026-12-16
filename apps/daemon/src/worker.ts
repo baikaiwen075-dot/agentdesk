@@ -11,7 +11,8 @@ import {
   decodeRelayMessage, encodeRelayMessage, MAX_RELAY_FRAME_BYTES, RELAY_CLOSE_CODES, RELAY_FRAME_BUDGET,
 } from '@agentdesk/relay-protocol';
 import {
-  AgentDeskError, DAEMON_CREDENTIAL, PROTOCOL_VERSION as version, type JsonValue, type ProviderManifest, type RelayMessage,
+  AgentDeskError, DAEMON_CREDENTIAL, NodeIdSchema, peerNodeId, PROTOCOL_VERSION as version,
+  type JsonValue, type ProviderManifest, type RelayMessage,
 } from '@agentdesk/shared';
 import { relayConfig, type RelayBridgeOptions } from './relay-bridge.js';
 
@@ -78,7 +79,9 @@ class Transfers {
 }
 
 export async function createWorkerClient(options: WorkerOptions = {}) {
-  const nodeId = z.literal('oci-phoenix').parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID ?? 'oci-phoenix');
+  const nodeId = NodeIdSchema.parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
+    ?? (process.platform === 'win32' ? 'local-win' : 'oci-phoenix'));
+  const peer = peerNodeId(nodeId);
   const config = relayConfig(options.relay ?? {
     url: process.env.AGENTDESK_RELAY_URL ?? 'ws://127.0.0.1:4790',
     token: process.env.AGENTDESK_WORKER_TOKEN ?? process.env.AGENTDESK_RELAY_TOKEN ?? '',
@@ -108,7 +111,8 @@ export async function createWorkerClient(options: WorkerOptions = {}) {
 
   function heartbeat() {
     send({ type: 'heartbeat', version, node: {
-      id: nodeId, os: 'linux', arch: process.arch === 'arm64' ? 'arm64' : 'x64', status: 'online',
+      ...(nodeId === 'local-win' ? { id: nodeId, os: 'win32' as const } : { id: nodeId, os: 'linux' as const }),
+      arch: process.arch === 'arm64' ? 'arm64' : 'x64', status: 'online',
       capabilities: ['git-worktree', 'folder-artifacts', 'acp', 'headless', ...[...available].sort().map(id => 'provider:' + id)],
       lastHeartbeatAt: new Date().toISOString(),
     } });
@@ -176,7 +180,7 @@ export async function createWorkerClient(options: WorkerOptions = {}) {
       try {
         if (binary) throw new Error('Unexpected binary data');
         const frame = decodeRelayMessage(data.toString('utf8'));
-        if (frame.type === 'heartbeat' && frame.node.id === 'local-win') {
+        if (frame.type === 'heartbeat' && frame.node.id === peer) {
           if (frame.node.status === 'offline') void drain();
         } else if (frame.type === 'worker_rpc_request' && frame.targetNodeId === nodeId && frame.requestId.length <= 128) {
           void request(connection, frame);

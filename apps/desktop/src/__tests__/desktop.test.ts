@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { crc32, inflateSync } from 'node:zlib';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createDaemonServer } from '@agentdesk/daemon';
+import { createRelayServer } from '@agentdesk/relay';
 import { DEFAULT_DAEMON_PORT, inheritedEnvironment, PROTOCOL_VERSION, UTF8_PROCESS_ENV } from '@agentdesk/shared';
 import { DaemonHost, type DesktopEvent } from '../daemon-host.js';
 import { loadDaemonConfig, parseEnvFile } from '../env-file.js';
@@ -20,7 +21,46 @@ function temporaryPaths() {
   return resolvePaths(false, '', { AGENTDESK_DATA_DIR: dataDir });
 }
 
+const cloudEnv = {
+  AGENTDESK_MODE: 'cloud-worker', AGENTDESK_RELAY_URL: 'wss://desk.example:8443/ws/daemon',
+  AGENTDESK_WORKER_TOKEN: 'worker', AGENTDESK_CLIENT_TOKEN: 'client',
+};
+
 describe('desktop settings', () => {
+  it('defaults to local and reads separate worker and console tokens, with a legacy relay fallback', () => {
+    const { relayEnvPath } = temporaryPaths();
+    expect(loadDaemonConfig(relayEnvPath, {}).mode).toBe('local');
+    const contents = Object.entries(cloudEnv).map(([key, value]) => key + '=' + value).join('\r\n');
+    expect(parseEnvFile(contents)).toEqual(cloudEnv);
+    writeFileSync(relayEnvPath, contents + '\r\nAGENTDESK_RELAY_TOKEN=legacy');
+    expect(loadDaemonConfig(relayEnvPath, {})).toMatchObject({
+      mode: 'cloud-worker', remoteUrl: 'https://desk.example:8443', clientToken: 'client', relay: { token: 'worker' },
+    });
+    expect(loadDaemonConfig(relayEnvPath, { AGENTDESK_WORKER_TOKEN: '' }).relay?.token).toBe('legacy');
+    expect(loadDaemonConfig(relayEnvPath, { AGENTDESK_MODE: 'local' })).toMatchObject({ mode: 'local', relay: { token: 'legacy' } });
+    for (const host of ['127.0.0.1', '[::1]', 'localhost']) {
+      const config = loadDaemonConfig(relayEnvPath, { AGENTDESK_RELAY_URL: 'ws://' + host + ':4790/' });
+      expect(config).toMatchObject({ remoteUrl: 'http://' + host + ':4790' });
+    }
+  });
+
+  it('rejects ambiguous modes, invalid tokens, unpaired Access values and unsafe relay URLs', () => {
+    const { relayEnvPath } = temporaryPaths();
+    const load = (overrides: NodeJS.ProcessEnv) => loadDaemonConfig(relayEnvPath, { ...cloudEnv, ...overrides });
+    for (const mode of ['', 'worker']) {
+      expect(() => load({ AGENTDESK_MODE: mode })).toThrow('AGENTDESK_MODE 必须是 local 或 cloud-worker');
+    }
+    for (const key of ['AGENTDESK_WORKER_TOKEN', 'AGENTDESK_CLIENT_TOKEN']) {
+      for (const value of ['', '  ', 'a,b', 'a b', 'a\nb']) expect(() => load({ [key]: value })).toThrow(key);
+    }
+    expect(() => load({ AGENTDESK_WORKER_TOKEN: '', AGENTDESK_RELAY_TOKEN: 'bad,token' })).toThrow('AGENTDESK_RELAY_TOKEN');
+    expect(() => load({ AGENTDESK_CF_ACCESS_CLIENT_ID: 'id' })).toThrow('AGENTDESK_CF_ACCESS_CLIENT_SECRET');
+    for (const url of ['', 'bad', 'http://desk.example', 'ws://desk.example', 'ftp://localhost',
+      'https://user:password@desk.example', 'wss://desk.example/?secret', 'ws://localhost/#fragment']) {
+      expect(() => load({ AGENTDESK_RELAY_URL: url })).toThrow('AGENTDESK_RELAY_URL');
+    }
+  });
+
   it('ignores malformed lines and unrelated variables, treating shell syntax as literal text', () => {
     expect(parseEnvFile([
       '\uFEFF  # 中文', '', 'export AGENTDESK_SECRET_key = "a=b # c" # test',
@@ -79,6 +119,110 @@ describe('desktop settings', () => {
     expect(statSync(paths.logPath + '.1').size).toBe(1024 * 1024);
     expect(readFileSync(paths.logPath, 'utf8')).toContain('服务就绪');
   });
+});
+
+describe('cloud-worker desktop', () => {
+  const access = { 'CF-Access-Client-Id': 'access-id', 'CF-Access-Client-Secret': 'access-secret' };
+  const credentials = { ...access, Authorization: 'Bearer client' };
+  const overrides = { AGENTDESK_CF_ACCESS_CLIENT_ID: 'access-id', AGENTDESK_CF_ACCESS_CLIENT_SECRET: 'access-secret' };
+
+  it('scopes Access to the secure origin and the client bearer to API and socket requests', async () => {
+    const paths = temporaryPaths();
+    const host = new DaemonHost({ ...paths, providersDir: paths.dataDir }, {
+      ...cloudEnv, ...overrides, AGENTDESK_RELAY_URL: 'wss://127.0.0.1:1',
+    });
+    try {
+      const { url } = await host.start();
+      expect(url).toBe('https://127.0.0.1:1');
+      expect(host.headersFor(url + '/assets/app.js')).toEqual(access);
+      expect(host.headersFor(url + '/api/v1/projects')).toEqual(credentials);
+      expect(host.headersFor('wss://127.0.0.1:1/ws')).toEqual(credentials);
+      expect(host.authorizationFor('wss://127.0.0.1:1/ws')).toBe('Bearer client');
+      expect(host.authorizationFor('wss://127.0.0.1:1/ws/daemon')).toBeUndefined();
+      for (const target of ['http://127.0.0.1:1/api/v1/health', 'ws://127.0.0.1:1/ws', 'wss://127.0.0.1:2/ws',
+        'https://other.example/', 'https://user@127.0.0.1:1/', 'blob:https://127.0.0.1:1/ws', 'invalid']) {
+        expect(host.headersFor(target)).toEqual({});
+      }
+    } finally { await host.stop(); }
+    expect(host.headersFor('https://127.0.0.1:1/api/v1/projects')).toEqual({});
+  });
+
+  it('brings Windows online, watches cloud approvals and disconnects without stopping cloud control', async () => {
+    const paths = temporaryPaths();
+    const relay = await createRelayServer({
+      port: 0, primaryNodeId: 'oci-phoenix', daemonToken: 'cloud', workerToken: 'worker', clientTokens: ['client'],
+    });
+    onTestFinished(async () => { await relay.close(); });
+    const origin = await relay.start();
+    const url = origin.replace('http:', 'ws:');
+    const daemon = await createDaemonServer({
+      port: 0, providers: [], dataDir: join(paths.dataDir, 'cloud'), nodeId: 'oci-phoenix', relay: { url, token: 'cloud' },
+    });
+    onTestFinished(async () => { await daemon.close(); });
+    await daemon.start();
+    const wait = { timeout: 5000 };
+    await vi.waitUntil(async () => (await relay.inject('/relay/health')).json().daemonConnected, wait);
+    const { store, orchestrator } = daemon;
+    const project = store.createProject({ name: 'cloud', repoPath: paths.dataDir });
+    const task = store.createTask({ projectId: project.id, title: '云端审批', prompt: 'test', nodeId: 'oci-phoenix' });
+    const session = store.createSession({ taskId: task.id, nodeId: 'oci-phoenix', providerId: 'codex', worktreePath: paths.dataDir });
+    const controller = new AbortController();
+    const request = (id: string) => orchestrator.permissionGate.requestPermission({
+      id, taskId: task.id, sessionId: session.id, timestamp: new Date().toISOString(),
+      action: 'write_file', description: '修改文件', risk: 'medium', targetPath: 'a.txt',
+    }, {
+      worktreePath: paths.dataDir, writeScope: ['a.txt'], signal: controller.signal,
+      roleProfile: { permissionPolicy: { low: 'allow', medium: 'ask', high: 'deny' } },
+    });
+    const create = vi.fn(createDaemonServer);
+    const host = new DaemonHost({ ...paths, providersDir: paths.dataDir }, overrides, create);
+    writeFileSync(paths.relayEnvPath, [
+      'AGENTDESK_MODE=cloud-worker', 'AGENTDESK_RELAY_URL=' + url, 'AGENTDESK_RELAY_TOKEN=worker', 'AGENTDESK_CLIENT_TOKEN=client',
+    ].join('\n'));
+    const events: DesktopEvent[] = [];
+    host.subscribe(event => events.push(event));
+    const headers = new Map<string, IncomingHttpHeaders>();
+    relay.server.on('request', req => headers.set(req.url!, req.headers));
+    relay.server.on('upgrade', req => headers.set(req.url!, req.headers));
+    const nodes = async () => (await fetch(origin + '/api/v1/nodes', { headers: host.headersFor(origin + '/api/v1/nodes') })).json();
+    try {
+      const first = request('existing');
+      expect(await host.start()).toMatchObject({ mode: 'cloud-worker', url: origin, relayConfigured: true });
+      expect(create).not.toHaveBeenCalled();
+      expect(existsSync(join(paths.dataDir, 'worker'))).toBe(true);
+      expect(existsSync(join(paths.dataDir, 'agentdesk.db'))).toBe(false);
+      expect(host.headersFor(origin + '/')).toEqual(access);
+      expect(host.authorizationFor(url + '/ws')).toBe('Bearer client');
+      expect(host.headersFor(origin + '/api/v1/nodes')).toEqual(credentials);
+      expect(host.headersFor('https://other.example/api/v1/nodes')).toEqual({});
+      await vi.waitUntil(() => store.getNode('local-win')?.status === 'online' && host.getStatus().pendingApprovals === 1, wait);
+      expect(await nodes()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: 'oci-phoenix', status: 'online' }),
+        expect.objectContaining({ id: 'local-win', status: 'online', os: 'win32' }),
+      ]));
+      for (const path of ['/ws', '/api/v1/approvals?status=pending', '/ws/daemon']) {
+        expect(headers.get(path)).toMatchObject({ 'cf-access-client-id': 'access-id', 'cf-access-client-secret': 'access-secret' });
+        expect(headers.get(path)?.authorization).toBe(path === '/ws/daemon' ? undefined : 'Bearer client');
+      }
+      const second = request('live');
+      await vi.waitUntil(() => host.getStatus().pendingApprovals === 2, wait);
+      expect(events).toContainEqual(expect.objectContaining({ type: 'approval_request', request: expect.objectContaining({ id: 'live' }) }));
+      for (const requestId of ['existing', 'live']) {
+        orchestrator.decideApproval({ requestId, decision: 'deny', decidedAt: new Date().toISOString(), decidedBy: 'test' }, 'desktop');
+      }
+      await Promise.all([first, second]);
+      await vi.waitUntil(() => host.getStatus().pendingApprovals === 0, wait);
+      expect(events.map(event => event.type)).toEqual(expect.arrayContaining(['task_updated', 'approval_decision']));
+      await host.stop();
+      await vi.waitUntil(() => store.getNode('local-win')?.status === 'offline' && relay.websocketServer.clients.size === 1, wait);
+      expect((await relay.inject('/relay/health')).json()).toMatchObject({ daemonConnected: true, workerConnected: false });
+      expect(host.getStatus()).toMatchObject({ mode: 'stopped', pendingApprovals: 0 });
+      expect(host.headersFor(url + '/ws')).toEqual({});
+    } finally {
+      controller.abort();
+      await host.stop();
+    }
+  }, 20_000);
 });
 
 describe('in-process desktop daemon', () => {

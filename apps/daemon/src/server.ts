@@ -8,12 +8,12 @@ import staticFiles from '@fastify/static';
 import websocket from '@fastify/websocket';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
-import { loadProviderManifests } from '@agentdesk/acp-runtime';
+import { loadProviderManifests, probeAllProviders } from '@agentdesk/acp-runtime';
 import { loadAssetLibrary, SecretStore } from '@agentdesk/config-compiler';
 import { generateAccessToken, hashToken, RELAY_CLOSE_CODES, verifyTokenHash } from '@agentdesk/relay-protocol';
 import { AgentDeskOrchestrator, AgentDeskStore, type OrchestratorOptions } from '@agentdesk/core';
 import {
-  DAEMON_CREDENTIAL, DEFAULT_DAEMON_PORT, NodeDescriptorSchema, PermissionDecisionSchema, PROTOCOL_VERSION, RelayAuthSchema,
+  DAEMON_CREDENTIAL, DEFAULT_DAEMON_PORT, NodeDescriptorSchema, NodeIdSchema, PermissionDecisionSchema, PROTOCOL_VERSION, RelayAuthSchema,
   type NodeDescriptor, type ProviderManifest,
 } from '@agentdesk/shared';
 import { errorResponse, registerApi } from './api.js';
@@ -78,7 +78,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const digest = daemonDigest(host, authToken, authTokenHash);
   const tunnel = relay && relayConfig(relay);
   const port = z.number().int().min(0).max(65535).parse(options.port ?? DEFAULT_DAEMON_PORT);
-  const nodeId = z.enum(['local-win', 'oci-phoenix']).parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
+  const nodeId = NodeIdSchema.parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
     ?? (tunnel || process.platform === 'win32' ? 'local-win' : 'oci-phoenix'));
   const dataDir = resolve(options.dataDir ?? join(homedir(), '.agentdesk'));
   const assetsDir = resolve(options.assetsDir ?? join(dataDir, 'assets'));
@@ -99,7 +99,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   for (const node of store.listNodes()) {
     if (node.id !== nodeId && node.status !== 'offline') store.upsertNode({ ...node, status: 'offline' });
   }
-  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator, bridgeToken, broadcast);
+  const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator, bridgeToken, broadcast, nodeId);
   if (bridge) orchestrator.setRemoteWorker(bridge);
   app.setErrorHandler((error, _request, reply) => {
     const { status, ...body } = errorResponse(error);
@@ -140,10 +140,30 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const failureLimit = 5;
   let failures = 0;
   let currentNode: NodeDescriptor;
+  let closing = false;
+  const availableProviders = new Set<string>();
+  const latestProbe = new Map<string, symbol>();
+  async function probeLocal(selected: readonly ProviderManifest[]) {
+    // A slow startup probe must not overwrite a newer manual probe of one provider.
+    const probe = Symbol();
+    for (const provider of selected) latestProbe.set(provider.id, probe);
+    const results = await probeAllProviders(selected);
+    if (!closing) {
+      for (const [id, result] of Object.entries(results)) {
+        if (latestProbe.get(id) !== probe) continue;
+        if (result.available) availableProviders.add(id);
+        else availableProviders.delete(id);
+      }
+      heartbeat('online');
+    }
+    return results;
+  }
+
   function heartbeat(status: 'online' | 'offline') {
     const node = NodeDescriptorSchema.parse({
       id: nodeId, os: nodeId === 'local-win' ? 'win32' : 'linux', arch: process.arch,
-      capabilities: ['git-worktree', 'acp', 'headless'], status, lastHeartbeatAt: new Date().toISOString(),
+      capabilities: ['git-worktree', 'folder-artifacts', 'acp', 'headless', ...[...availableProviders].sort().map(id => 'provider:' + id)],
+      status, lastHeartbeatAt: new Date().toISOString(),
     });
     try {
       currentNode = store.upsertNode(node);
@@ -168,9 +188,13 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     heartbeat('online');
     timer = setInterval(() => heartbeat('online'), options.heartbeatMs ?? 15_000);
     timer.unref();
+    setImmediate(() => {
+      if (!closing) void probeLocal(providers).catch(() => console.warn('Startup provider probe failed'));
+    }).unref();
   });
   // Stop pending agents before Fastify waits for in-flight planner and review requests.
   app.addHook('preClose', async () => {
+    closing = true;
     clearInterval(timer);
     unsubscribe();
     try { await orchestrator.close(); }
@@ -221,7 +245,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   });
 
   await app.register(async (api) => registerApi(api, {
-    orchestrator, providers, nodeId, assetsDir,
+    orchestrator, providers, probeLocal, nodeId, assetsDir,
     currentNode: () => currentNode, canDispatch: () => failures < failureLimit,
     onProgress: operation => {
       const frame = { type: 'operation_updated', version: PROTOCOL_VERSION, operation } as const;

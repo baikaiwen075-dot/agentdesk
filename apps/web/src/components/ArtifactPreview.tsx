@@ -3,7 +3,7 @@ import { Copy, Download, FileText, RefreshCw, RotateCcw } from 'lucide-react';
 import type { TaskArtifactContent } from '@agentdesk/shared';
 import type { Task } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
-import { active } from '../lib/state';
+import { active, canReadWorktree } from '../lib/state';
 import { Empty, Loading, Notice } from './ui';
 
 function inline(text: string) {
@@ -97,9 +97,9 @@ export function ArtifactBody({ file, source = false, mobile = false, replay = 0 
 }
 
 export function useArtifacts(task?: Task) {
-  const { api, revision } = useDesk();
+  const { api, revision, state } = useDesk();
   const polling = task && active(task);
-  const key = task?.worktreePath && (task.nodeId === 'oci-phoenix' || task.canOpenTerminal !== false)
+  const key = task && canReadWorktree(task, state.health)
     ? JSON.stringify([task.id, task.worktreePath, polling ? 'active' : task.updatedAt]) : '';
   return useResource(key, () => api.artifacts(task!.id), revision, polling ? 3000 : 0);
 }

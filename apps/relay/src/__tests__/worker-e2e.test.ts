@@ -9,7 +9,7 @@ import { PROTOCOL_VERSION as version, ProjectSchema, RelayMessageSchema, type No
 import { hashToken, RELAY_CLOSE_CODES } from '@agentdesk/relay-protocol';
 import { contributor, decision, mock } from '../../../../packages/core/src/__tests__/fixtures.js';
 import { gitFixture, temporaryDirectory, write } from '../../../../packages/git-worktree/src/__tests__/git-fixture.js';
-import { createRelayServer } from '../index.js';
+import { createRelayServer, type RelayOptions } from '../index.js';
 
 const wait = { timeout: 20_000, interval: 40 };
 const nodeId = 'oci-phoenix';
@@ -21,6 +21,14 @@ const author: ProviderManifest = {
   ...mock, id: 'author', acp: { ...mock.acp, args: [fileURLToPath(new URL('./mock-worker.mjs', import.meta.url))] },
   configTargets: { ...mock.configTargets, mcpFormat: 'claude-json' },
 };
+const headless: ProviderManifest = {
+  ...mock, id: 'batch', tier: 'L2', headless: { command: process.execPath, args: ['-e', [
+    "const fs = require('node:fs')",
+    "fs.writeFileSync('batch.txt', process.cwd())",
+    "console.log(JSON.stringify({type:'result',usage:{input_tokens:3, output_tokens:8}}))",
+  ].join(';')] },
+};
+const cloudAuth = { daemonToken: 'cloud', workerToken: 'win', clientTokens: ['phone'], port: 0 };
 
 async function connect(url: string, token: string, id?: string) {
   const socket = new WebSocket(url + (id ? '/ws/daemon' : '/ws'));
@@ -32,27 +40,38 @@ async function connect(url: string, token: string, id?: string) {
   return { socket, frames, send: (frame: object) => socket.send(JSON.stringify({ version, ...frame })) };
 }
 
-async function hub() {
-  const relay = await createRelayServer(auth);
+async function hub(options: RelayOptions = auth) {
+  const relay = await createRelayServer(options);
   onTestFinished(async () => { await relay.close(); });
   const url = (await relay.start()).replace('http:', 'ws:');
   const health = async () => (await relay.inject('/relay/health')).json();
-  return { url, health, relay };
+  const api = async (method: 'POST' | 'GET' | 'PATCH' | 'DELETE', path: string, payload?: object, status = 200) => {
+    const headers = { authorization: 'Bearer ' + options.clientTokens![0] };
+    const response = await relay.inject({ method, url: '/api/v1' + path, headers, payload });
+    expect(response.statusCode, response.body.slice(0, 512)).toBe(status);
+    return response.body ? response.json() : undefined;
+  };
+  return { url, health, relay, api };
+}
+
+function taskWaiter(daemon: Awaited<ReturnType<typeof createDaemonServer>>) {
+  const { store } = daemon;
+  return async (id: string, status: string) => {
+    await vi.waitUntil(() => {
+      const task = store.requireTask(id);
+      if (task.status === 'failed') throw new Error(JSON.stringify(store.listTaskEvents(id)));
+      return task.status === status && (status !== 'reviewing' || daemon.orchestrator.canPromptTask(id));
+    }, wait);
+    return store.requireTask(id);
+  };
 }
 
 async function setup() {
-  const { url, health, relay } = await hub();
+  const { url, health, api } = await hub();
   const dataDir = temporaryDirectory();
-  const headless: ProviderManifest = {
-    ...mock, id: 'batch', tier: 'L2', headless: { command: process.execPath, args: ['-e', [
-      "const fs = require('node:fs')",
-      "fs.writeFileSync('batch.txt', process.cwd())",
-      "console.log(JSON.stringify({type:'result',usage:{input_tokens:3, output_tokens:8}}))",
-    ].join(';')] },
-  };
   const providers = [author, { ...author, id: 'reader' }, mock, contributor, headless, { ...headless, id: 'batch-two' }];
   const worker = await createWorkerClient({
-    providers, dataDir: temporaryDirectory(), relay: { url, token: 'worker' },
+    nodeId, providers, dataDir: temporaryDirectory(), relay: { url, token: 'worker' },
   });
   onTestFinished(() => worker.close());
   await vi.waitUntil(async () => (await health()).nodes[0]?.status === 'online', wait);
@@ -61,27 +80,17 @@ async function setup() {
     resolveSecret: key => key === 'FIXTURE' ? 'fixture-secret' : undefined,
   });
   onTestFinished(async () => { await daemon.close(); });
-  const api = async (method: 'POST' | 'GET' | 'PATCH' | 'DELETE', path: string, payload?: object, status = 200) => {
-    const response = await relay.inject({ method, url: '/api/v1' + path, headers: { authorization: 'Bearer mobile' }, payload });
-    expect(response.statusCode, response.body.slice(0, 512)).toBe(status);
-    return response.body ? response.json() : undefined;
-  };
   const { store } = daemon;
   await vi.waitUntil(() => store.getNode(nodeId)?.status === 'online', wait);
-  const done = async (id: string, status: string) => {
-    await vi.waitUntil(() => {
-      const task = store.requireTask(id);
-      if (task.status === 'failed') throw new Error(JSON.stringify(store.listTaskEvents(id)));
-      return task.status === status && (status !== 'reviewing' || daemon.orchestrator.canPromptTask(id));
-    }, wait);
-    return store.requireTask(id);
-  };
-  return { url, health, worker, daemon, api, store, dataDir, done };
+  return { url, health, worker, daemon, api, store, dataDir, done: taskWaiter(daemon) };
 }
 
 describe('dual-node worker', () => {
   it('rejects invalid paths, mixed relay roles, unknown keys and remote plaintext', async () => {
-    for (const path of ['', '  ', 'C:\\repo', 'relative', '/project\0', '/path\r', '/path\n']) {
+    for (const path of ['C:\\repo', 'D:/Code/my-app', '/home/ubuntu/repo']) {
+      expect(ProjectSchema.shape.cloudRepoPath.safeParse(path).success).toBe(true);
+    }
+    for (const path of ['', '  ', 'C:repo', '\\repo', 'D:\\repo\n', 'relative', '/project\0', '/path\r', '/path\n']) {
       expect(ProjectSchema.shape.cloudRepoPath.safeParse(path).success).toBe(false);
     }
     const frame = { type: 'worker_rpc_request', version, requestId: 'id', targetNodeId: nodeId, method: 'prepare_task' };
@@ -120,6 +129,125 @@ describe('dual-node worker', () => {
       response: { error: { code: -32001, message: 'Target worker node is offline' } } });
     expect(client.frames.at(-1)).toMatchObject({ type: 'node_heartbeat', node: { status: 'offline' } });
   });
+
+  it('authenticates by configured role and keeps an in-flight phone request alive across Windows disconnect', async () => {
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('RELAY_PRIMARY_NODE_ID', 'unknown');
+    await expect(createRelayServer(cloudAuth)).rejects.toThrow();
+    vi.stubEnv('RELAY_PRIMARY_NODE_ID', 'oci-phoenix');
+    const { url, health, api } = await hub(cloudAuth);
+    for (const [token, id] of [['win', 'oci-phoenix'], ['cloud', 'local-win']] as const) {
+      const bad = await connect(url, token, id);
+      expect((await once(bad.socket, 'close'))[0]).toBe(RELAY_CLOSE_CODES.UNAUTHORIZED);
+    }
+    const worker = await connect(url, 'win', 'local-win');
+    worker.send({ type: 'heartbeat', node: { ...node, id: 'local-win', os: 'win32' } });
+    await vi.waitUntil(async () => (await health()).nodes.length === 1, wait);
+    const primary = await connect(url, 'cloud', 'oci-phoenix');
+    await vi.waitUntil(() => primary.frames.some(f => f.node?.id === 'local-win'), wait);
+    primary.send({ type: 'heartbeat', node });
+    await vi.waitUntil(() => worker.frames.some(f => f.node?.id === 'oci-phoenix'), wait);
+    const pending = api('GET', '/projects');
+    const rpc = await vi.waitUntil(() => primary.frames.find(f => f.type === 'rpc_request'), wait);
+    worker.socket.close();
+    await vi.waitUntil(() => primary.frames.some(f => f.node?.status === 'offline'), wait);
+    primary.send({ type: 'rpc_response', requestId: rpc.requestId, response: { result: { status: 200, body: [] } } });
+    expect(await pending).toEqual([]);
+    primary.send({ type: 'worker_rpc_request', requestId: 'offline', targetNodeId: 'local-win', method: 'probe_providers' });
+    const reply = await vi.waitUntil(() => primary.frames.find(f => f.requestId === 'offline'), wait);
+    expect(reply.response.error).toEqual({ code: -32001, message: 'Target worker node is offline' });
+    primary.send({ type: 'worker_rpc_request', requestId: 'self', targetNodeId: 'oci-phoenix', method: 'probe_providers' });
+    expect((await once(primary.socket, 'close'))[0]).toBe(RELAY_CLOSE_CODES.INVALID_FRAME);
+    expect(await api('GET', '/projects', undefined, 503)).toMatchObject({ code: 'DAEMON_OFFLINE' });
+  }, 30_000);
+
+  it('runs Windows-only Git and artifact tasks from OCI, then keeps the phone and cloud tasks online without Windows', async () => {
+    const { url, health, api } = await hub({ ...cloudAuth, primaryNodeId: 'oci-phoenix' });
+    const dataDir = temporaryDirectory();
+    const win = gitFixture();
+    const marker = join(dataDir, 'available');
+    const optional = { ...mock, id: 'optional', probe: { command: process.execPath,
+      args: ['-e', "process.exit(require('node:fs').existsSync(process.argv[1]) ? 0 : 1)", marker] } };
+    const daemon = await createDaemonServer({
+      nodeId: 'oci-phoenix', relay: { url, token: 'cloud' }, providers: [mock, headless, optional], dataDir,
+    });
+    onTestFinished(async () => { await daemon.close(); });
+    const done = taskWaiter(daemon);
+    const phone = await connect(url, 'phone');
+    const winDir = temporaryDirectory();
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('AGENTDESK_CLIENT_TOKEN', 'desktop-test');
+    const winWorker = await createWorkerClient({
+      nodeId: 'local-win', relay: { url, token: 'win' }, providers: [mock, headless], dataDir: winDir,
+    });
+    onTestFinished(() => winWorker.close());
+    expect(process.env.AGENTDESK_CLIENT_TOKEN).toBeUndefined();
+    await vi.waitUntil(() => daemon.store.getNode('local-win')?.status === 'online', wait);
+    await vi.waitFor(async () => expect(await health()).toMatchObject({
+      primaryNodeId: 'oci-phoenix', daemonConnected: true, workerConnected: true,
+      nodes: [
+        { id: 'local-win', os: 'win32', status: 'online', capabilities: expect.arrayContaining(['provider:mock']) },
+        { id: 'oci-phoenix', os: 'linux', status: 'online', capabilities: expect.arrayContaining(['folder-artifacts', 'provider:batch']) },
+      ],
+    }), wait);
+    expect((await api('GET', '/nodes')).filter((n: NodeDescriptor) => n.status === 'online')).toHaveLength(2);
+    expect(daemon.store.getNode('oci-phoenix')?.capabilities).not.toContain('provider:optional');
+    write(marker, 'ready');
+    expect(await api('POST', '/providers/probe', { nodeId: 'oci-phoenix', providerId: 'optional' }))
+      .toMatchObject({ optional: { available: true } });
+    await vi.waitUntil(() => phone.frames.some(f => f.node?.id === 'oci-phoenix'
+      && f.node.capabilities.includes('provider:optional') && f.node.capabilities.includes('provider:batch')), wait);
+    expect(await api('POST', '/providers/probe', { nodeId: 'local-win', providerId: 'mock' }))
+      .toMatchObject({ mock: { available: true } });
+
+    const placeholder = join(dataDir, 'no-cloud-checkout');
+    expect(await api('POST', '/projects/inspect-repo', { nodeId: 'local-win', repoPath: win.repoPath }))
+      .toMatchObject({ isRepo: true, hasCommits: true });
+    const git = await api('POST', '/projects', {
+      name: 'Windows only', workspaceMode: 'git_worktree', repoPath: placeholder,
+      defaultNodeId: 'local-win', cloudRepoPath: win.repoPath,
+    }, 201);
+    const payload = { projectId: git.id, title: '窗口组件修复', prompt: 'windows', providerId: mock.id };
+    expect(await api('POST', '/tasks', { ...payload, nodeId: 'oci-phoenix' }, 400))
+      .toMatchObject({ code: 'INVALID_INPUT', message: expect.stringMatching(/主控节点（oci-phoenix）.*local-win/) });
+    const { id } = await api('POST', '/tasks', payload, 202);
+    const approval = await vi.waitUntil(() => phone.frames.find(f => f.type === 'approval_request' && f.request.taskId === id), wait);
+    expect(phone.frames.some(f => f.type === 'event_push' && f.event.taskId === id && f.event.text === 'clean checkout')).toBe(true);
+    phone.send({ type: 'approval_decision', decision: decision(approval.request.id) });
+    const task = await done(id, 'reviewing');
+    expect(task.nodeId).toBe('local-win');
+    expect(daemon.store.getApproval(approval.request.id)?.decidedVia).toBe('mobile');
+    expect((await api('GET', '/tasks/' + id + '/diff')).patch).toContain('+written');
+    expect(await api('POST', '/tasks/' + id + '/merge', { strategy: 'squash', cleanup: true }))
+      .toMatchObject({ task: { status: 'completed' } });
+    expect(readFileSync(join(win.repoPath, 'windows.txt'), 'utf8')).toBe('written\n');
+    expect(existsSync(task.worktreePath!)).toBe(false);
+    expect(existsSync(placeholder)).toBe(false);
+    expect(daemon.store.searchMemories({ projectId: git.id, q: '窗口组件' })).toMatchObject([{ taskId: id }]);
+
+    const folder = await api('POST', '/projects', {
+      name: 'Reports', repoPath: join(dataDir, 'reports'), worktreeRoot: join(dataDir, 'wt'), workspaceMode: 'folder_artifacts',
+    }, 201);
+    const batch = { projectId: folder.id, title: '跨节点归档', prompt: 'batch', providerId: 'batch' };
+    const remote = await api('POST', '/tasks', { ...batch, nodeId: 'local-win' }, 202);
+    const synced = await done(remote.id, 'completed');
+    expect(synced.worktreePath).toContain(folder.repoPath);
+    expect(readFileSync(join(synced.worktreePath!, 'batch.txt'), 'utf8')).toContain(winDir);
+
+    await winWorker.close();
+    await vi.waitUntil(() => daemon.store.getNode('local-win')?.status === 'offline', wait);
+    expect(await health()).toMatchObject({ daemonConnected: true, workerConnected: false, primaryNodeId: 'oci-phoenix',
+      nodes: [{ id: 'local-win', status: 'offline' }, { id: 'oci-phoenix', status: 'online' }] });
+    expect(await api('GET', '/projects')).toMatchObject([{ id: git.id }, { id: folder.id }]);
+    expect(await api('GET', '/memories?projectId=' + folder.id + '&q=' + encodeURIComponent('跨节点归档')))
+      .toMatchObject([{ taskId: remote.id, kind: 'artifact_summary', source: 'auto_task' }]);
+    expect((await api('GET', '/tasks/' + remote.id + '/artifacts/content?path=batch.txt')).content).toContain(winDir);
+    expect(await api('POST', '/tasks', payload, 409)).toMatchObject({ message: 'Target worker node is offline' });
+    const local = await api('POST', '/tasks', { ...batch, title: '云端持续运行' }, 202);
+    expect(await done(local.id, 'completed')).toMatchObject({ nodeId: 'oci-phoenix' });
+    expect((await api('GET', '/tasks/' + local.id + '/artifacts/content?path=batch.txt')).content).toContain(folder.worktreeRoot);
+    await vi.waitUntil(() => phone.frames.some(f => f.type === 'task_updated' && f.task.id === local.id && f.task.status === 'completed'), wait);
+  }, 60_000);
 
   it('projects a portable pack, gates tools on Windows, syncs large outputs and indexes archived revisions', async () => {
     const { api, store, dataDir, health, url, worker, daemon, done } = await setup();

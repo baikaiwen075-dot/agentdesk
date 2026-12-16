@@ -1,14 +1,18 @@
 import { once } from 'node:events';
 import { createServer } from 'node:net';
-import { createDaemonServer } from '@agentdesk/daemon';
-import { DAEMON_CREDENTIAL, PermissionRequestSchema, PROTOCOL_VERSION, RelayMessageSchema, type RelayMessage } from '@agentdesk/shared';
+import { join } from 'node:path';
+import { WebSocket } from 'ws';
+import { createDaemonServer, createWorkerClient } from '@agentdesk/daemon';
+import {
+  DAEMON_CREDENTIAL, peerNodeId, PermissionRequestSchema, PROTOCOL_VERSION, RelayMessageSchema, type NodeId, type RelayMessage,
+} from '@agentdesk/shared';
 import { explicitEnv, loadDaemonConfig } from './env-file.js';
 import type { DesktopPaths } from './paths.js';
 
 export type DesktopEvent = Extract<RelayMessage, { type: 'approval_request' | 'approval_decision' | 'task_updated' }>;
 type Server = Awaited<ReturnType<typeof createDaemonServer>>;
 type Listener = (event: DesktopEvent) => void;
-type Connection = { mode: 'hosted' | 'attached'; url: string; relayConfigured: boolean };
+type Connection = { mode: 'hosted' | 'attached' | 'cloud-worker'; url: string; relayConfigured: boolean };
 
 // Creating an orchestrator immediately recovers interrupted jobs in SQLite.
 // Check ownership before opening the database of a possibly live daemon.
@@ -20,11 +24,8 @@ async function checkPort(host: string, port: number) {
   await new Promise<void>(resolve => probe.close(() => resolve()));
 }
 
-function apiRequest(url: string, token?: string) {
-  return fetch(url, {
-    redirect: 'error', signal: AbortSignal.timeout(2500),
-    headers: token ? { Authorization: 'Bearer ' + token } : {},
-  });
+function apiRequest(url: string, headers?: Record<string, string>) {
+  return fetch(url, { redirect: 'error', signal: AbortSignal.timeout(2500), headers });
 }
 
 export class DaemonHost {
@@ -35,6 +36,8 @@ export class DaemonHost {
   private snapshotChanges?: Map<string, boolean>;
   private connection?: Connection;
   private token?: string;
+  private accessHeaders?: Record<string, string>;
+  private worker?: Awaited<ReturnType<typeof createWorkerClient>>;
   private server?: Server;
   private unsubscribe?: () => void;
   private socket?: WebSocket;
@@ -70,14 +73,19 @@ export class DaemonHost {
   }
 
   authorizationFor(url: string) {
-    if (!this.token || !this.connection || !URL.canParse(url)) return;
+    return this.headersFor(url).Authorization;
+  }
+
+  headersFor(url: string): Record<string, string> {
+    if (!this.connection || !URL.canParse(url)) return {};
     const target = new URL(url);
-    if (target.username || target.password) return;
-    const origin = this.connection.url;
-    if ((target.origin === origin && target.pathname.startsWith('/api/v1/'))
-      || (target.origin === origin.replace(/^http:/, 'ws:') && target.pathname === '/ws')) {
-      return 'Bearer ' + this.token;
+    if (target.username || target.password || !/^(https?|wss?):$/.test(target.protocol)) return {};
+    if (target.origin.replace(/^ws/, 'http') !== this.connection.url) return {};
+    const headers = { ...this.accessHeaders };
+    if (this.token && (target.pathname === '/ws' || target.pathname.startsWith('/api/v1/'))) {
+      headers.Authorization = 'Bearer ' + this.token;
     }
+    return headers;
   }
 
   private enqueue<T>(operation: () => Promise<T>) {
@@ -119,6 +127,17 @@ export class DaemonHost {
     if (this.connection) return this.getStatus();
     const { dataDir, providersDir, webDistDir, relayEnvPath } = this.paths;
     const options = loadDaemonConfig(relayEnvPath, this.overrides);
+    if (options.mode === 'cloud-worker') {
+      const nodeId = options.nodeId ?? 'local-win';
+      this.worker = await createWorkerClient({
+        nodeId, dataDir: join(dataDir, 'worker'), providersDir, relay: options.relay,
+      });
+      this.connection = { mode: 'cloud-worker', url: options.remoteUrl, relayConfigured: true };
+      this.token = options.clientToken;
+      this.accessHeaders = options.accessHeaders;
+      this.watchExternal(options.remoteUrl, peerNodeId(nodeId));
+      return this.getStatus();
+    }
     const { host, port, authToken } = options;
     let server: Server | undefined;
     try {
@@ -157,7 +176,7 @@ export class DaemonHost {
         const challenge: unknown = await response.json();
         if (challenge && typeof challenge === 'object' && 'code' in challenge && challenge.code === 'UNAUTHORIZED') {
           credential = token;
-          response = await apiRequest(endpoint, token);
+          response = await apiRequest(endpoint, { Authorization: 'Bearer ' + token });
         }
       }
       const health: unknown = await response.json();
@@ -177,7 +196,8 @@ export class DaemonHost {
     const changes = new Map<string, boolean>();
     this.snapshotChanges = changes;
     try {
-      const response = await apiRequest(url + '/api/v1/approvals?status=pending', this.token);
+      const endpoint = url + '/api/v1/approvals?status=pending';
+      const response = await apiRequest(endpoint, this.headersFor(endpoint));
       const data: unknown = await response.json();
       if (changes !== this.snapshotChanges || !response.ok || !data || typeof data !== 'object' || !('pending' in data)) return;
       const requests = PermissionRequestSchema.array().parse(data.pending);
@@ -190,18 +210,32 @@ export class DaemonHost {
     finally { if (changes === this.snapshotChanges) this.snapshotChanges = undefined; }
   }
 
-  private watchExternal(url: string) {
-    const socket = new WebSocket(url.replace(/^http:/, 'ws:') + '/ws');
+  private watchExternal(url: string, primary?: NodeId) {
+    const endpoint = url.replace(/^http/, 'ws') + '/ws';
+    const socket = new WebSocket(endpoint, {
+      headers: this.headersFor(endpoint), handshakeTimeout: 10_000, followRedirects: false,
+    });
     this.socket = socket;
+    let primaryOnline = false;
+    socket.onerror = () => socket.terminate();
     socket.onopen = () => {
       if (this.socket !== socket) return;
-      if (this.token) socket.send(JSON.stringify({ type: 'auth', version: PROTOCOL_VERSION, token: this.token }));
       void this.refreshPending(url);
     };
     socket.onmessage = ({ data }) => {
       if (this.socket !== socket || typeof data !== 'string') return;
       try {
-        const frame = RelayMessageSchema.safeParse(JSON.parse(data)).data;
+        const message = JSON.parse(data);
+        // The relay socket can outlive a control daemon restart.
+        if (message?.type === 'node_heartbeat') {
+          if (primary && message.version === PROTOCOL_VERSION && message.node?.id === primary) {
+            const online = message.node.status === 'online';
+            if (online && !primaryOnline && !this.snapshotChanges) void this.refreshPending(url);
+            primaryOnline = online;
+          }
+          return;
+        }
+        const frame = RelayMessageSchema.safeParse(message).data;
         if (frame?.type === 'task_updated' || frame?.type === 'approval_request' || frame?.type === 'approval_decision') {
           this.forward(frame);
         }
@@ -211,15 +245,18 @@ export class DaemonHost {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.snapshotChanges = undefined;
-      this.reconnect = setTimeout(() => this.watchExternal(url), 3000);
+      this.reconnect = setTimeout(() => this.watchExternal(url, primary), 3000);
     };
   }
 
   private async close() {
     const server = this.server;
+    const worker = this.worker;
     this.server = undefined;
+    this.worker = undefined;
     this.connection = undefined;
     this.token = undefined;
+    this.accessHeaders = undefined;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     clearTimeout(this.reconnect);
@@ -231,6 +268,7 @@ export class DaemonHost {
       this.pending.clear();
       this.notifyCount();
     }
+    await worker?.close();
     await server?.close();
   }
 }

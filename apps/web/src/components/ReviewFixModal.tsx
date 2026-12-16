@@ -4,7 +4,7 @@ import type { Project } from '@agentdesk/shared';
 import type { AutomationOptions, Task } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { dispatchReviewFix, reviewFixDraft, reviewFixScope, reviseFromReview } from '../lib/reviewFix';
-import { active, blocked } from '../lib/state';
+import { active, blocked, canReadWorktree } from '../lib/state';
 import { AutomationFields, AutoReviewSelect, paths, ProviderSelect } from './TaskFields';
 import { Field, Loading, Modal, Notice } from './ui';
 
@@ -23,8 +23,7 @@ export function ReviewFixModal({ task, project, close, done }: {
   const [mergeFirst, setMergeFirst] = useState(!racing && !folder);
   const [merged, setMerged] = useState(false);
   const [scope, setScope] = useState<string>();
-  const cleaned = task.status === 'completed' && task.canOpenTerminal === false
-    && (task.nodeId !== 'oci-phoenix' || !task.worktreePath);
+  const cleaned = task.status === 'completed' && task.canOpenTerminal === false && !canReadWorktree(task, state.health);
   const fallback = useResource(mode === 'new_task' && !task.writeScope.length && !cleaned ? task.id : '', () => reviewFixScope(api, task));
   const current = tasks.find(t => t.id === task.id);
   const completed = merged || !!current?.mergedTargetCommit || task.status === 'completed';

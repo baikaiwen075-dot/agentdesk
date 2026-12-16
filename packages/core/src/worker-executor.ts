@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { HeadlessJsonAdapter, killProcessTree, probeAllProviders, UniversalAcpAdapter } from '@agentdesk/acp-runtime';
 import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
@@ -32,9 +32,14 @@ interface Turn {
   pending: Map<string, PermissionRequest>;
   running?: Promise<void>;
 }
-// Linux paths stay absolute. A Windows-hosted worker also accepts /C:/... URI paths.
-const repository = (path: string) => process.platform === 'win32' && /^\/[A-Za-z]:\//.test(path)
-  ? path.slice(1) : resolve(path);
+function repository(path: string) {
+  // Keep legacy /C:/... URI paths, but never resolve a foreign drive relative to a Linux worker's cwd.
+  if (process.platform === 'win32' && /^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
+  if (!isAbsolute(path) || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(path))) {
+    throw new AgentDeskError('INVALID_INPUT', 'Expected an absolute repository path on the worker');
+  }
+  return resolve(path);
+}
 const invalid = (message: string) => new AgentDeskError('INVALID_STATE', message);
 const remove = (path: string) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 

@@ -155,6 +155,8 @@ export function ExecutionSettings({ value, change, target, mobile }: {
   const noteId = useId();
   const selected = target ?? project;
   const node = selected?.defaultNodeId ?? state.health?.nodeId;
+  const controlNode = state.health?.nodeId ?? 'local-win';
+  const targetNode = value.nodeId ?? node;
   const online = (id: string) => state.nodes.some(n => n.id === id && n.status === 'online');
   return <div className="stack">
     <div className="pair">
@@ -169,7 +171,7 @@ export function ExecutionSettings({ value, change, target, mobile }: {
         value={value.budget} onChange={e => change({ ...value, budget: e.target.value })}/></Field>
     </div>
     <small id={noteId}>预算基于已定价的 API 用量。
-      {(value.nodeId ?? node) === 'oci-phoenix' && ' 云端会接收任务、召回内容、所选角色资产和所需 MCP 密钥。'}</small>
+      {targetNode && targetNode !== controlNode && ' ' + targetNode + ' 会接收任务、召回内容、所选角色资产和所需 MCP 密钥。'}</small>
     <label className="row"><input type="checkbox" checked={value.useMemory ?? true}
       onChange={e => change({ ...value, useMemory: e.target.checked })}/>{mobile ? '启用长期记忆' : '启用长期记忆召回注入'}</label>
     {selected?.memoryEnabled === false && <small>项目已关闭长期记忆，重新启用后才会按此设置召回。</small>}

@@ -5,9 +5,9 @@ import {
   BriefingWebhookConfigSchema, CreateScheduleSchema, GenerateBriefingSchema, SchedulePatchSchema,
   CreateMemorySchema, MemoryQuerySchema, RecallMemorySchema, UpdateMemorySchema,
   AgentDeskError, parseMcpImport, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
-  type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProviderManifest,
+  type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProbeResult, type ProviderManifest,
 } from '@agentdesk/shared';
-import { buildTerminalLaunchSpec, probeAllProviders } from '@agentdesk/acp-runtime';
+import { buildTerminalLaunchSpec } from '@agentdesk/acp-runtime';
 import { deleteAsset, installDepartment, discoverLocalMcpServers, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
 import {
   AdoptRaceSchema, CreatePlanSchema, DispatchPlanSchema, DispatchRaceSchema, DispatchTaskSchema,
@@ -67,6 +67,7 @@ const empty = z.object({}).strict().optional();
 interface ApiOptions {
   orchestrator: AgentDeskOrchestrator;
   providers: readonly ProviderManifest[];
+  probeLocal: (selected: readonly ProviderManifest[]) => Promise<Record<string, ProbeResult>>;
   nodeId: NodeDescriptor['id'];
   assetsDir: string;
   currentNode: () => NodeDescriptor;
@@ -74,7 +75,9 @@ interface ApiOptions {
   onProgress: (progress: OperationProgress) => void;
 }
 
-export function registerApi(app: FastifyInstance, { orchestrator, providers, nodeId, assetsDir, currentNode, canDispatch, onProgress }: ApiOptions) {
+export function registerApi(app: FastifyInstance, {
+  orchestrator, providers, probeLocal, nodeId, assetsDir, currentNode, canDispatch, onProgress,
+}: ApiOptions) {
   const { store } = orchestrator;
   const taskView = orchestrator.taskView.bind(orchestrator);
   const operations = new Operations(onProgress, error => {
@@ -117,7 +120,7 @@ export function registerApi(app: FastifyInstance, { orchestrator, providers, nod
     if (target && target !== nodeId) return orchestrator.probeNodeProviders(target, providerId);
     const selected = providerId ? providers.filter((p) => p.id === providerId) : providers;
     if (!selected.length && providerId) throw new AgentDeskError('NOT_FOUND', 'Provider not found');
-    return probeAllProviders(selected);
+    return probeLocal(selected);
   });
 
   app.get('/projects', async () => store.listProjects());

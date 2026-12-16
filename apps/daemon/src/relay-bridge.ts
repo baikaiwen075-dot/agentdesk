@@ -6,7 +6,7 @@ import {
   workerMethods, type AgentDeskOrchestrator, type RemoteWorkerTransport, type WorkerInput, type WorkerMethod, type WorkerOutput,
 } from '@agentdesk/core';
 import {
-  AgentDeskError, PROTOCOL_VERSION as version, type AgentEvent, type JsonValue, type NodeDescriptor,
+  AgentDeskError, peerNodeId, PROTOCOL_VERSION as version, type AgentEvent, type JsonValue, type NodeDescriptor,
   type NodeId, type PermissionDecision, type RelayMessage,
 } from '@agentdesk/shared';
 import {
@@ -114,6 +114,7 @@ export class RelayBridge implements RemoteWorkerTransport {
   private watchdog?: NodeJS.Timeout;
   private unsubscribe?: () => void;
   private node?: NodeDescriptor;
+  private readonly peerNodeId: NodeId;
   private attempts = 0;
 
   constructor(
@@ -122,15 +123,17 @@ export class RelayBridge implements RemoteWorkerTransport {
     private readonly orchestrator: AgentDeskOrchestrator,
     private readonly localToken?: string,
     private readonly broadcast?: (frame: unknown) => void,
-  ) {}
+    localNodeId: NodeId = 'local-win',
+  ) {
+    this.peerNodeId = peerNodeId(localNodeId);
+  }
 
   isNodeOnline(id: NodeId) {
-    return id === 'oci-phoenix' && this.socket?.readyState === WebSocket.OPEN &&
+    return id === this.peerNodeId && this.socket?.readyState === WebSocket.OPEN &&
       this.orchestrator.store.getNode(id)?.status === 'online';
   }
 
   private presence(node: NodeDescriptor) {
-    if (node.id === this.node?.id) return;
     if (node.status !== 'online') this.rejectPending();
     const previous = this.orchestrator.store.getNode(node.id);
     this.orchestrator.store.upsertNode(node);
@@ -144,9 +147,8 @@ export class RelayBridge implements RemoteWorkerTransport {
 
   private offline() {
     this.rejectPending();
-    for (const node of this.orchestrator.store.listNodes()) {
-      if (node.id !== this.node?.id && node.status !== 'offline') this.presence({ ...node, status: 'offline' });
-    }
+    const peer = this.orchestrator.store.getNode(this.peerNodeId);
+    if (peer && peer.status !== 'offline') this.presence({ ...peer, status: 'offline' });
   }
 
   listen(id: string, receive: (event: AgentEvent) => void) {
@@ -250,12 +252,12 @@ export class RelayBridge implements RemoteWorkerTransport {
       try {
         if (binary) throw new Error('Expected text');
         const frame = decodeRelayMessage(data.toString('utf8'));
-        if (frame.type === 'heartbeat' && frame.node.id === 'oci-phoenix') {
+        if (frame.type === 'heartbeat' && frame.node.id === this.peerNodeId) {
           this.presence(frame.node);
         } else if (frame.type === 'worker_rpc_response') {
           this.pending.get(frame.requestId)?.(frame.response);
         } else if (frame.type === 'worker_event' || frame.type === 'worker_permission_request') {
-          if (frame.nodeId !== 'oci-phoenix') throw new Error('Wrong worker node');
+          if (frame.nodeId !== this.peerNodeId) throw new Error('Wrong worker node');
           const event: AgentEvent = frame.type === 'worker_event' ? frame.event : { ...frame.request, kind: 'permission_request' };
           this.streams.get(event.sessionId)?.(event);
         } else if (frame.type === 'rpc_request') {

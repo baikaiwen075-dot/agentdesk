@@ -243,7 +243,16 @@ importers:
       '@agentdesk/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      ws:
+        specifier: ^8.18.0
+        version: 8.23.2
     devDependencies:
+      '@agentdesk/relay':
+        specifier: workspace:*
+        version: link:../relay
+      '@types/ws':
+        specifier: ^8.18.0
+        version: 8.18.2
       electron:
         specifier: 45.7.0
         version: 45.7.0(supports-color@7.2.0)

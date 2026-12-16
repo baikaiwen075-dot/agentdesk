@@ -172,7 +172,8 @@ type Tab = '进度流' | '实时 Diff' | '产出物预览' | '审阅报告' | '�
 export function TaskInspector({ task, review, mobileScroll, reviewRequest }: InspectorProps & {
   review?: () => void; reviewRequest?: { id: string };
 }) {
-  const { api, refresh, notify, tasks, project } = useDesk();
+  const { api, refresh, notify, tasks, project, state } = useDesk();
+  const controlNode = state.health?.nodeId ?? 'local-win';
   const folder = project?.workspaceMode === 'folder_artifacts';
   const artifacts = useArtifacts(task);
   const tabs: Tab[] = ['进度流'];
@@ -199,6 +200,12 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
   const [terminal, setTerminal] = useState<Terminal>();
   const [prompt, setPrompt] = useState('');
   const { canPrompt, canOpenTerminal } = task;
+  const [deleting, setDeleting] = useState<string>();
+  const workerTree = task.nodeId !== controlNode && !!task.worktreePath;
+  // The daemon always removes a worker Git branch when deleting its task record.
+  const requiredCleanup = workerTree && !!task.branchName;
+  const canCleanup = requiredCleanup || ((workerTree || !!canOpenTerminal)
+    && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit)));
   const promptHint = !canPrompt ? '当前没有可追加指令的执行会话'
     : mobile ? (task.status === 'reviewing' ? '输入修改意见…' : '追加指令…')
     : task.status === 'reviewing' ? '输入修改意见，直接在当前工作区原地继续修改…  Ctrl + Enter 发送'
@@ -245,19 +252,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
           });
         }}><CircleStop/>取消</button>) : <button className="danger ml-auto"
           title={hasPeers && task.mergedTargetCommit ? '请先删除落选方案' : undefined}
-          disabled={busy || !!(hasPeers && task.mergedTargetCommit)} onClick={() => {
-          const cleanup = (task.nodeId === 'oci-phoenix' && !!task.worktreePath || !!task.canOpenTerminal) && (task.status !== 'completed' || (!!task.raceId && !task.mergedTargetCommit));
-          const warning = folder && cleanup ? '确认删除任务及未归档的临时产出物？项目资料和已有归档会保留。' : task.status === 'reviewing' && cleanup
-            ? '该任务包含尚未合并的代码改动，确定删除任务并丢弃其 Worktree 与任务分支？'
-            : cleanup
-              ? '确定删除任务「' + task.title + '」并清理其临时 Worktree？'
-              : '确定删除任务「' + task.title + '」的记录？';
-          if (confirm(warning)) void run(async () => {
-            await api.deleteTask(task.id, cleanup);
-            await refresh();
-            notify('已删除任务');
-          });
-        }}><Trash2/>删除</button>}
+          disabled={busy || !!(hasPeers && task.mergedTargetCommit)} onClick={() => setDeleting(task.id)}><Trash2/>删除</button>}
         {busy && <Loading text="处理中"/>}
       </div>
     </div>
@@ -289,5 +284,27 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
       </button>
     </div>}
     {terminal && <TerminalBox spec={terminal} close={() => setTerminal(undefined)}/>}
+    {deleting === task.id && !active(task) && <Modal title="删除任务" busy={busy} close={() => setDeleting(undefined)}>
+      <form className="stack" onSubmit={e => {
+        e.preventDefault();
+        const cleanup = new FormData(e.currentTarget).has('cleanup');
+        void run(async () => {
+          await api.deleteTask(task.id, cleanup);
+          setDeleting(undefined);
+          await refresh();
+          notify('已删除任务');
+        });
+      }}>
+        <p>确定删除任务「{task.title}」的记录？</p>
+        {canCleanup && <>
+          <label className="row"><input type="checkbox" name="cleanup" required={requiredCleanup} defaultChecked={!requiredCleanup}/>
+            {folder ? '清理未归档的临时产出物' : '清理 ' + task.nodeId + ' 上的 Worktree 与任务分支'}</label>
+          {requiredCleanup && <small>删除此任务时会一并清理算力节点上的工作树，请勾选确认。</small>}
+          <small className="amber">{folder ? '项目资料和已有归档会保留。' : '清理后，尚未合并的改动将丢失。'}</small>
+        </>}
+        <Notice error={error}/>
+        <button className="danger" disabled={busy || !!(hasPeers && task.mergedTargetCommit)}>确认删除</button>
+      </form>
+    </Modal>}
   </section>;
 }

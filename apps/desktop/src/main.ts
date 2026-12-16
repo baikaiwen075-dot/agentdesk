@@ -59,8 +59,7 @@ function runDesktop() {
     // Set credentials only on this window's daemon requests. Keep tokens out of URLs and localStorage.
     const { id, session } = win.webContents;
     session.webRequest.onBeforeSendHeaders((details, done) => {
-      const auth = details.webContentsId === id ? host.authorizationFor(details.url) : undefined;
-      if (auth) details.requestHeaders.Authorization = auth;
+      if (details.webContentsId === id) Object.assign(details.requestHeaders, host.headersFor(details.url));
       done({ requestHeaders: details.requestHeaders });
     });
     win.on('close', () => {
@@ -86,6 +85,7 @@ function runDesktop() {
     const { mode, url, relayConfigured, pendingApprovals } = host.getStatus();
     const status = starting ? '正在启动' : mode === 'stopped' ? '本机服务未启动'
       : mode === 'attached' ? '已附着外部 Daemon'
+      : mode === 'cloud-worker' ? '云端主控 · 本机算力节点在线'
       : '本机在线 · ' + (relayConfigured ? '已配置远程中继' : '仅本机模式');
     const pending = '待审批请求：' + pendingApprovals + ' 条';
     tray.setImage(pendingApprovals ? alert : normal);

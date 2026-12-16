@@ -6,7 +6,7 @@ import staticFiles from '@fastify/static';
 import websocket from '@fastify/websocket';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
-import { DEFAULT_RELAY_PORT } from '@agentdesk/shared';
+import { DEFAULT_RELAY_PORT, NodeIdSchema, type NodeDescriptor } from '@agentdesk/shared';
 import {
   generateAccessToken, hashToken, HttpProxyRequestSchema, MAX_RELAY_FRAME_BYTES,
   prefersAsync, RELAY_CLOSE_CODES, verifyTokenHash,
@@ -14,6 +14,7 @@ import {
 import { authenticate, RelayTunnel } from './tunnel.js';
 
 export interface RelayOptions {
+  primaryNodeId?: NodeDescriptor['id'];
   host?: string;
   port?: number;
   daemonToken?: string;
@@ -62,7 +63,8 @@ export async function createRelayServer(options: RelayOptions = {}) {
     ?? fileURLToPath(new URL('../../web/dist/', import.meta.url)));
   const auth = credentials(options);
   const validClient = (token?: string) => !!token && [...auth.clients].some(h => verifyTokenHash(token, h));
-  const tunnel = new RelayTunnel(timeoutMs);
+  const primaryNodeId = NodeIdSchema.parse(options.primaryNodeId ?? process.env.RELAY_PRIMARY_NODE_ID ?? 'local-win');
+  const tunnel = new RelayTunnel(timeoutMs, primaryNodeId);
   const app = Fastify({ logger: false });
   app.setErrorHandler((error, _request, reply) => {
     const status = error instanceof Error && 'statusCode' in error && typeof error.statusCode === 'number'
@@ -115,7 +117,7 @@ export async function createRelayServer(options: RelayOptions = {}) {
 
   app.get('/ws/daemon', { websocket: true }, socket => {
     authenticate(socket, (token, nodeId) => {
-      if (!nodeId || !verifyTokenHash(token, nodeId === 'oci-phoenix' ? auth.worker ?? auth.daemon : auth.daemon)) return false;
+      if (!nodeId || !verifyTokenHash(token, nodeId === primaryNodeId ? auth.daemon : auth.worker ?? auth.daemon)) return false;
       tunnel.attachDaemon(socket, nodeId);
       return true;
     });

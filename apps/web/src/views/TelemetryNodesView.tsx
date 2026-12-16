@@ -28,6 +28,8 @@ function Chart({ label, data, cost, name }: {
 
 function NodeCard({ id, node }: { id: NodeDescriptor['id']; node?: NodeDescriptor }) {
   const { api, state, refresh } = useDesk();
+  const controlNode = state.health?.nodeId ?? 'local-win';
+  const primary = id === controlNode;
   const { busy, error, run } = useAction();
   const [probes, setProbes] = useState<Record<string, ProbeResult>>();
   const online = node?.status === 'online';
@@ -37,7 +39,12 @@ function NodeCard({ id, node }: { id: NodeDescriptor['id']; node?: NodeDescripto
   const providers = capabilities.filter(c => c.startsWith('provider:')).map(c => c.slice('provider:'.length)).filter(Boolean);
   return <section className="panel entity node-card" aria-label={id}>
     <div className="row"><span className="icon-badge">{id === 'local-win' ? <Monitor/> : <Cloud/>}</span>
-      <div className="grow"><h3>{id}</h3><small>运行中 {tasks.filter(active).length} · 累计 {tasks.length} 项任务</small></div>
+      <div className="grow">
+        <div className="row flex-wrap"><h3>{id}</h3>
+          <small className="pill muted">{primary ? id === 'oci-phoenix' ? '主控节点 · 24h' : '主控节点' : '算力节点 · Worker'}</small>
+        </div>
+        <small>运行中 {tasks.filter(active).length} · 累计 {tasks.length} 项任务</small>
+      </div>
       <span className={'pill ' + (node?.status ?? 'muted')}><i className="dot"/>{node?.status ?? '尚未连接'}</span>
     </div>
     <MetricTiles items={[['操作系统', node?.os ?? '—'], ['架构', node?.arch ?? '—'],
@@ -49,7 +56,9 @@ function NodeCard({ id, node }: { id: NodeDescriptor['id']; node?: NodeDescripto
       {providers.length ? providers.map(name => <span className="pill emerald" key={name}><i className="dot"/>{name}</span>)
         : <small>未上报，可手动探测</small>}
     </div>}
-    {id === 'oci-phoenix' && !online && <small className="box">在甲骨文云 Ubuntu 24.04 的 /opt/agentdesk 目录执行 bash deploy/ubuntu24/install-worker.sh 即可激活双节点协同</small>}
+    {!primary && (!node || node.status === 'offline') && <small className="box">{id === 'local-win'
+      ? 'Windows 本地算力节点当前离线（电脑关机或未启动客户端）。云端主控与手机端仍可 24 小时正常运行；开机启动 AgentDesk 桌面端后自动接入。'
+      : '在云端 /opt/agentdesk 运行 bash deploy/ubuntu24/install-worker.sh 启用算力协同，或运行 bash deploy/ubuntu24/install-cloud-control.sh 切换到 24h 云端主控。'}</small>}
     <Notice error={error}/>
     {probes && <div className="row" role="status"><small>探测结果</small>
       {!Object.keys(probes).length && <small>没有已配置的模型</small>}

@@ -6,7 +6,7 @@
 
 推荐使用 **Cloudflare Tunnel**。已有隧道时只需新增一条主机名规则，无需开放入站端口。没有 Cloudflare 的用户可选 **Caddy 自动 HTTPS**。下文用 `desk.example.com` 代表你的子域名。
 
-Windows 的 Git、SQLite 和 CLI 留在本机，只向中继发起出站 WSS 连接。中继能调用本地控制 API，中继和 TLS 终止方（使用 Tunnel 时包括 Cloudflare）能读取任务、diff 和审批信息。**手机令牌具有完整 API 权限，请只使用可信的中继和设备。**
+默认由 Windows 主控，也可切换到下文的 24/7 云端主控。Windows 只向中继发起出站 WSS 连接。中继和 TLS 终止方（使用 Tunnel 时包括 Cloudflare）能读取任务、diff 和审批信息。**手机和桌面客户端令牌具有完整 API 权限，请只使用可信的中继和设备。**
 
 ### 1. 准备 Ubuntu
 
@@ -30,7 +30,27 @@ curl -fsS http://127.0.0.1:4790/relay/health
 
 脚本用普通用户构建 shared、relay-protocol、web 和 relay，通过 sudo 安装并启动 [systemd 服务](agentdesk-relay.service)。服务使用动态低权限用户，内存上限 512 MiB，项目文件须可读。`/etc/agentdesk/relay.env` 归 root 所有，权限 0600，保存两种独立凭据的 SHA-256 摘要。初次生成时立即把终端中的手机链接和 Windows 片段转存到安全位置。重复运行会重建并重启服务，保留原有凭据。初次检查出现 `daemonConnected: false` 属正常现象。
 
-### 可选 · 启用云端 Worker
+### 可选 · 24/7 云端主控
+
+先按上节安装 Relay，保留默认监听地址 `127.0.0.1:4790`。在任务空闲时退出 Windows 主控，以仓库所有者登录云端 CLI，在 `/opt/agentdesk` 的私密终端运行
+
+```bash
+bash deploy/ubuntu24/install-cloud-control.sh
+```
+
+脚本停用 Ubuntu Worker，设置 `RELAY_PRIMARY_NODE_ID=oci-phoenix`，重启 Relay 和 [主控服务](agentdesk-daemon.service)。健康页应显示 `primaryNodeId: "oci-phoenix"`、`daemonConnected: true`。Windows 关机后，手机仍可管理项目、搜索记忆并运行云端任务和定时作业。云端 SQLite 和资产保存在 `/var/lib/agentdesk`，默认工作树在该目录的 `tmp/ad-wt` 下，**不会自动迁移 Windows 数据**。
+
+手机原有的持久令牌继续有效。保留第 4 节的 Windows URL 和令牌，将首次输出的 `AGENTDESK_MODE=cloud-worker`、`AGENTDESK_CLIENT_TOKEN` 追加到 `%USERPROFILE%\.agentdesk\relay.env`。若原主控摘要缺失，请使用脚本另行输出的 Worker 令牌。重跑会核验凭据，保留原值且不再显示令牌。
+
+启动 V0.6 的 `AgentDesk.exe` 即可打开云端控制台，并在后台运行 Windows Worker。若设置 `AGENTDESK_WORKER_TOKEN`，它优先于 `AGENTDESK_RELAY_TOKEN`。无需另起 Windows 主控。仅需命令行 Worker 时，可在构建后改用下列命令。
+
+```powershell
+node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\worker-cli.js --node-id local-win
+```
+
+仅在 Windows 上有仓库时，在「项目管理」选择默认执行节点 `local-win`，填写 Windows 仓库路径并留空主控路径。控制台自动设置 `cloudRepoPath`、`initGit=false` 和主控占位路径。合并在 Windows 执行，产出物任务会回传文件并在云端归档。PWA 根据云端主控心跳显示连接状态。
+
+### 可选 · 启用云端 Worker（默认 Windows 主控）
 
 先按上节安装本机 Relay（默认监听 127.0.0.1:4790）。以拥有仓库的普通用户安装并登录云端 CLI，在 `/opt/agentdesk` 运行
 
@@ -116,8 +136,8 @@ node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
 
 ### 5. 运维与配对
 
-- `sudo systemctl status agentdesk-relay`、`sudo journalctl -u agentdesk-relay -n 50` 可查看运行状态。健康端点公开协议版本和节点描述。API 的 401 表示手机凭据无效，503 表示本地节点离线或繁忙，504 表示超时。写请求超时后先查任务状态，避免重复提交。
-- `RELAY_DAEMON_TOKEN_HASH` 是守护进程摘要，`RELAY_CLIENT_TOKEN_HASHES` 是逗号分隔的手机摘要。使用 `sudoedit /etc/agentdesk/relay.env` 删除丢失设备对应的摘要或替换泄露的摘要，再执行 `sudo systemctl restart agentdesk-relay`。轮换守护进程令牌后需同步更新 Windows 并重启守护进程。生成新令牌时在私密终端运行下方命令，只把第二行写入中继配置。
+- `sudo systemctl status agentdesk-relay`、`sudo journalctl -u agentdesk-relay -n 50` 可查看运行状态。健康端点公开协议版本和节点描述。API 的 401 表示手机凭据无效，503 表示主控离线或繁忙，504 表示超时。写请求超时后先查任务状态，避免重复提交。
+- `RELAY_DAEMON_TOKEN_HASH`、`RELAY_WORKER_TOKEN_HASH` 分别对应主控和 Worker，`RELAY_CLIENT_TOKEN_HASHES` 是逗号分隔的客户端摘要。使用 `sudoedit /etc/agentdesk/relay.env` 删除丢失设备对应的摘要或替换泄露的摘要，再执行 `sudo systemctl restart agentdesk-relay`。轮换节点令牌后需同步更新并重启对应节点。生成新令牌时在私密终端运行下方命令，只把第二行写入中继配置。
 - 临时配对默认关闭。设置高熵 `RELAY_PAIRING_CODE` 后，手机可通过 HTTPS 向 `POST /relay/pair` 提交 JSON `{"pairingCode":"…","label":"phone"}`，返回的 `token` 仅交付一次。每分钟最多尝试 5 次，成功后当前进程立即作废配对码。配对产生的摘要仅保存在内存，重启前请从环境文件移除配对码，避免重启后再次启用。长期设备请使用独立的持久摘要。
 
 ```bash
@@ -132,7 +152,19 @@ Use an OCI ARM64 or x64 VM. Keep SSH restricted to your administrative IP and po
 
 Use a private terminal. The installer builds the relay and PWA, stores only SHA-256 digests of the two tokens in root-only `/etc/agentdesk/relay.env` (0600) and starts the 512 MiB [systemd service](agentdesk-relay.service). Save the credentials securely on first display. Later runs keep them. Check `curl -fsS http://127.0.0.1:4790/relay/health`. Expect `daemonConnected: false` until Windows connects. The selected mode changes the printed instructions only. Configure the proxy yourself.
 
-### Optional OCI worker
+### Optional 24/7 cloud control
+
+After installing the relay on `127.0.0.1:4790`, finish active tasks and exit the Windows daemon. Authenticate the cloud CLIs as the checkout owner. In a private terminal in `/opt/agentdesk`, run `bash deploy/ubuntu24/install-cloud-control.sh`.
+
+The installer disables the Ubuntu worker, sets `RELAY_PRIMARY_NODE_ID=oci-phoenix` and restarts the relay and [control daemon](agentdesk-daemon.service). Check for `primaryNodeId: "oci-phoenix"` and `daemonConnected: true`. Mobile access, memory search, scheduling and cloud tasks continue while Windows is off. Cloud state starts in `/var/lib/agentdesk`, with default worktrees under `tmp/ad-wt` there. Windows data is not copied automatically.
+
+Keep the existing persistent phone tokens and Windows relay URL and token. Append the one-time `AGENTDESK_MODE=cloud-worker` and `AGENTDESK_CLIENT_TOKEN` lines to `%USERPROFILE%\.agentdesk\relay.env`. If the old daemon hash was missing, use the newly printed worker token. Reruns verify and retain credentials without printing them.
+
+Start V0.6 `AgentDesk.exe` to open the remote console and run the Windows worker. An explicit `AGENTDESK_WORKER_TOKEN` takes precedence over `AGENTDESK_RELAY_TOKEN`. Skip the Windows daemon launch below. For a CLI-only worker, build on Windows and run `node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\worker-cli.js --node-id local-win`.
+
+For Windows-only Git projects, select `local-win` as the default execution node, enter the Windows repository path and leave the primary path blank. The console supplies `cloudRepoPath`, `initGit=false` and a placeholder `repoPath` on the primary. Git merges stay on Windows. Folder outputs return to the cloud for archival. The PWA connection indicator follows the control daemon's heartbeat.
+
+### Optional OCI worker (default Windows control)
 
 After installing the local relay on 127.0.0.1:4790, install and authenticate the provider CLIs as the checkout owner. From `/opt/agentdesk` run `bash deploy/ubuntu24/install-worker.sh` while idle. This builds the workspace, preserves existing daemon and mobile credentials, provisions a separate worker token, restarts both units and waits for `oci-phoenix online`. Reruns reuse the same credentials. Systemd reads the root-only `worker.env` before starting the service as the checkout owner with a 2 GiB memory limit and state in `/var/lib/agentdesk-worker`.
 

@@ -154,7 +154,7 @@ function summary(config: McpServerConfig) {
 }
 
 export function McpServers() {
-  const { api, assets, library, notify } = useDesk();
+  const { api, assets, library, notify, state } = useDesk();
   const { busy, run, error } = useAction();
   const [modal, open] = useState<Omit<ComponentProps<typeof McpModal>, 'close'>>();
   const [query, search] = useState('');
@@ -199,7 +199,7 @@ export function McpServers() {
         try { open(await api.discoverMcps()); }
         finally { setDiscovering(false); }
       })}>
-        {discovering ? <Loading text="正在查找"/> : <><Download/>从本机导入</>}</button>
+        {discovering ? <Loading text="正在查找"/> : <><Download/>{state.health?.nodeId === 'oci-phoenix' ? '从云端主控导入' : '从本机导入'}</>}</button>
       <button className="primary" disabled={disabled} onClick={() => open({})}><Plus/>连接自定义 MCP</button>
     </div>
     <Notice error={library.error ?? error} retry={library.error ? library.reload : undefined}/>

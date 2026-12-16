@@ -1,14 +1,15 @@
-# AgentDesk V0.5
+# AgentDesk V0.6
 
 AgentDesk 是一个 Windows 优先的多 CLI 编程控制台，支持本地任务编排、独立 Git 工作树、权限审批、成本追踪和手机远程操作。只用桌面端时无需云服务器。
 
-AgentDesk runs coding tasks locally or on an optional Oracle Cloud worker. The same web build serves desktop and mobile users. [Architecture](docs/ARCHITECTURE.md) · [Oracle Cloud deployment in Chinese and English](deploy/ubuntu24/README.md)
+Windows or Oracle Cloud can host the control daemon. Desktop and mobile share one web console. [Architecture](docs/ARCHITECTURE.md) · [Oracle Cloud deployment in Chinese and English](deploy/ubuntu24/README.md)
 
-## V0.5 双节点与长期记忆
+## V0.6 双节点与长期记忆
 
-- **双节点协同**　Windows 的 `local-win` 负责派单、审批和数据存储。按[云端部署指南](deploy/ubuntu24/README.md)在 Oracle Cloud Ubuntu 24.04 配置 Relay 和 CLI 后，在 `/opt/agentdesk` 执行 `bash deploy/ubuntu24/install-worker.sh`。安装会重启服务，请避开运行中的任务。`oci-phoenix` 通过 Multi-Node Relay Hub 上线后，可在「用量与节点」探测模型。Git 项目需先配置独立的云端仓库路径。桌面和手机派单均可覆盖项目默认节点。
+- **Windows 主控（默认）**　省略 `AGENTDESK_MODE` 或设置为 `local`，桌面端在 `127.0.0.1:4789` 启动主控。若需云端算力，配置 Relay 和云端 CLI 后，在 `/opt/agentdesk` 执行 `bash deploy/ubuntu24/install-worker.sh`。
+- **24 小时云端主控**　`oci-phoenix` 负责派单、审批、记忆和定时任务。Windows 开机运行桌面端后，`local-win` 自动接入提供算力。关机不影响云端任务和手机访问。两种模式均可在「用量与节点」查看角色、探测模型，派单时可覆盖项目默认节点。
 - **星穹长期记忆库**　SQLite FTS5 混合索引中日韩文字、英文和代码标识符，自动沉淀任务、审阅、产出物摘要与简报。用 `Ctrl+K` 搜索记忆，或在「长期记忆库」手动录入、置顶、归档和回填历史。「召回演练」可预览实际的 `<agentdesk_memory>` 提示块，不计入召回次数。
-- **记忆范围**　派单只会召回当前项目和全局共享内容。选用云端执行时，召回片段会随提示发往该节点。项目管理可关闭自动沉淀和召回，单次派单、赛马、计划和定时任务也可单独关闭注入。全局共享内容对所有项目可见，请勿写入私有信息。
+- **记忆范围**　派单只会召回当前项目和全局共享内容。选用算力节点执行时，召回片段会随提示发往该节点。项目管理可关闭自动沉淀和召回，单次派单、赛马、计划和定时任务也可单独关闭注入。全局共享内容对所有项目可见，请勿写入私有信息。
 
 ## Windows 快速开始
 
@@ -42,6 +43,8 @@ pnpm desktop:dist:win
 
 ## 架构与数据流
 
+默认 Windows 主控的数据流如下。启用云端主控后，桌面与手机均访问 Relay，Windows Worker 通过出站 WSS 接入。
+
 ```text
 Desktop browser ── HTTP / WS ──► Windows daemon 127.0.0.1:4789
                                  ├── SQLite · Permission Gate · Cost Calculator
@@ -59,7 +62,7 @@ Mobile PWA ── HTTPS / WSS ────────────────�
 | `packages/acp-runtime` · `packages/core` | ACP over stdio, process-tree lifecycle, SQLite, plan dispatch, permission decisions and usage by provider, project and task. |
 | `packages/relay-protocol` | Token hashing, strict frames and correlated HTTP-over-WS requests. |
 | `apps/daemon` · `apps/relay` | Local HTTP/WS control, optional outbound bridge, authenticated remote proxy and static hosting. |
-| `apps/desktop` | Electron 45 Windows desktop shell hosting the daemon in-process with system tray, silent launch at login, and native notifications. |
+| `apps/desktop` | Electron 45 Windows shell hosting the daemon or worker, with tray approvals and native notifications in both modes. |
 | `apps/web` | Star-Dome Cockpit, Mission Control, Plan Studio, Review & Merge, Schedules & Briefings, Asset Hub, Memory Vault, Telemetry & Nodes. Mobile approvals, monitoring and dispatch. |
 | `deploy/ubuntu24` | Cloudflare Tunnel, optional Caddy, systemd, installer and OCI networking guide. |
 
@@ -85,7 +88,7 @@ Billing and privacy defaults describe the selected account profile. Set the Muse
 
 1. 按[双语部署指南](deploy/ubuntu24/README.md)准备 Ubuntu 24.04 LTS（ARM64/x64）和已安装锁定依赖的 `/opt/agentdesk`。以普通用户运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com`，将域名换成自己的子域名。凭据只在首次安装时显示。
 2. **推荐 Cloudflare Tunnel，零新增入站端口。** 若同机已有由控制台管理的 `cloudflared` 隧道，只需在 Zero Trust 添加一条 Public Hostname 规则 `desk.example.com → http://127.0.0.1:4790`。无需开放 80/443 或修改 `iptables`。没有 Cloudflare 时可在安装命令末尾加 `--caddy`，按提示配置 Caddy 自动 HTTPS 和 TCP 80/443 入站规则。
-3. 把安装程序打印的 `AGENTDESK_RELAY_URL=wss://desk.example.com` 和 `AGENTDESK_RELAY_TOKEN` 保存到仅当前用户可读的 `%USERPROFILE%\.agentdesk\relay.env`。若启用 Cloudflare Access，再按指南填写 Service Token 的 ID 和 Secret。Windows 只需出站 WSS。在 Windows 仓库根目录运行下方命令。
+3. 把安装程序打印的 `AGENTDESK_RELAY_URL=wss://desk.example.com` 和 `AGENTDESK_RELAY_TOKEN` 保存到仅当前用户可读的 `%USERPROFILE%\.agentdesk\relay.env`。若启用 Cloudflare Access，再按指南填写 Service Token 的 ID 和 Secret。使用 Windows 主控时启动桌面端，或在仓库根目录运行下方命令。使用云端主控时跳到下节完成切换。
 
 ```powershell
 node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
@@ -95,6 +98,19 @@ node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
 5. 中继对 `/api/v1/*` 逐次校验 Bearer 令牌。`/ws` 验证手机身份后同步节点、任务、事件和审批。`POST /relay/pair` 可选的一次性配对只在本次服务运行期间有效。断线后守护进程自动重连，离线时请求返回 503。
 
 **安全范围**　手机令牌具备完整 API 权限，浏览器会在本机保存它。只在可信设备上使用。中继和 TLS 终止方能接触明文请求，包含代码差异和任务信息。中继保存令牌哈希。需要撤销、轮换或排查超时时，见[运维与配对](deploy/ubuntu24/README.md#5-运维与配对)。
+
+### 切换到 24 小时云端主控
+
+在任务空闲时退出 Windows 主控。按[部署指南](deploy/ubuntu24/README.md)登录云端 CLI，在 Ubuntu 的 `/opt/agentdesk` 运行 `bash deploy/ubuntu24/install-cloud-control.sh`。脚本会重启 Relay 和云端主控。云端数据保存在 `/var/lib/agentdesk`，**不会自动迁移 Windows 数据**。
+
+保留 Windows `relay.env` 中的 Relay 地址和原令牌，追加脚本首次输出的配置。若单独设置 `AGENTDESK_WORKER_TOKEN`，它优先于 `AGENTDESK_RELAY_TOKEN`。
+
+```dotenv
+AGENTDESK_MODE=cloud-worker
+AGENTDESK_CLIENT_TOKEN=<脚本生成的桌面客户端令牌>
+```
+
+启动 `AgentDesk.exe`，确认 `/relay/health` 显示 `primaryNodeId=oci-phoenix` 且 `daemonConnected=true`。桌面端自动打开云端控制台，托盘同步云端审批。手机创建资料工作区时可点「填入默认云端目录」。仅 Windows 有 Git 仓库时，选 `local-win` 为默认执行节点，填写 Windows 仓库绝对路径，留空主控仓库路径。合并在 Windows 上执行。
 
 ## Development
 

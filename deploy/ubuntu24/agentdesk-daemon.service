@@ -1,0 +1,40 @@
+[Unit]
+Description=AgentDesk OCI control daemon
+Wants=network-online.target
+After=network-online.target agentdesk-relay.service
+
+[Service]
+Type=simple
+User=@OWNER@
+WorkingDirectory=/opt/agentdesk
+StateDirectory=agentdesk
+StateDirectoryMode=0700
+Environment=NODE_ENV=production
+Environment=PATH=@HOME@/.local/bin:@HOME@/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=en_US.UTF-8 LC_ALL=C.UTF-8 PYTHONUTF8=1 FORCE_COLOR=0 NO_COLOR=1
+Environment=AGENTDESK_DATA_DIR=/var/lib/agentdesk
+Environment=AGENTDESK_HOST=127.0.0.1
+Environment=AGENTDESK_PORT=4789
+Environment=AGENTDESK_NODE_ID=oci-phoenix
+# Linux defaults to TMPDIR/ad-wt. Keep pending reviews across PrivateTmp teardown.
+Environment=TMPDIR=/var/lib/agentdesk/tmp
+EnvironmentFile=/etc/agentdesk/daemon.env
+ExecStartPre=/usr/bin/mkdir -p /var/lib/agentdesk/tmp
+ExecStart=/usr/bin/env node apps/daemon/dist/cli.js
+Restart=always
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=mixed
+MemoryMax=2G
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

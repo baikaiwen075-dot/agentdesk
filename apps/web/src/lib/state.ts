@@ -186,6 +186,11 @@ export const statusText: Record<TaskStatus, string> = {
   reviewing: '待审阅', completed: '已完成', failed: '失败', cancelled: '已取消',
 };
 export const active = (task: Task) => ['queued', 'running', 'planning', 'awaiting_approval'].includes(task.status);
+// Workers serve artifacts and diffs over RPC even without a terminal on the control host.
+export function canReadWorktree(task: Task, health?: Health) {
+  const controlNode = health?.nodeId ?? 'local-win';
+  return !!task.worktreePath && (task.nodeId !== controlNode || task.canOpenTerminal !== false);
+}
 export function reviewSelection(tasks: Task[], task?: Task) {
   const race = (t?: Task) => t?.raceId ? tasks.filter(s => s.raceId === t.raceId && s.projectId === t.projectId) : [];
   const selected = task?.status === 'reviewing' || race(task).length > 1 ? task : tasks.find(t => t.status === 'reviewing');

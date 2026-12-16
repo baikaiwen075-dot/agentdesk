@@ -71,7 +71,7 @@ function previewJson(input: string) {
 }
 
 export function McpModal({ value, preset, initialMode, discovered, close }: Props) {
-  const { assets, api, notify, library } = useDesk();
+  const { assets, api, notify, library, state } = useDesk();
   const { busy, run, error } = useAction();
   const seed = value ?? preset?.config;
   const remote = seed?.transport === 'streamable_http' ? seed : undefined;
@@ -103,7 +103,8 @@ export function McpModal({ value, preset, initialMode, discovered, close }: Prop
     : deriveMcpIdFromUrl(url);
   const id = (ids[mode] ?? derived).trim();
   const needsConversion = !discovered && !convert && redactions.length > 0;
-  const title = discovered ? '从本机导入 MCP' : value ? '编辑 MCP 服务器' : '连接到 MCP 服务器';
+  const title = discovered ? (state.health?.nodeId === 'oci-phoenix' ? '从云端主控导入 MCP' : '从本机导入 MCP')
+    : value ? '编辑 MCP 服务器' : '连接到 MCP 服务器';
 
   function buildConfig(): McpServerConfig {
     if (!value && !/^[a-zA-Z0-9_-]{1,32}$/.test(id)) throw new Error('请在其他设置中填写 1–32 位字母、数字、下划线或短横线作为资产 ID');

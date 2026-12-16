@@ -141,6 +141,9 @@ export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
 export const NodeIdSchema = z.enum(['local-win', 'oci-phoenix']);
 export type NodeId = z.infer<typeof NodeIdSchema>;
+export function peerNodeId(id: NodeId): NodeId {
+  return id === 'local-win' ? 'oci-phoenix' : 'local-win';
+}
 const nodeId = NodeIdSchema;
 
 export const SubTaskSpecSchema = z.object({
@@ -356,7 +359,8 @@ export type TaskArtifactContent = z.infer<typeof TaskArtifactContentSchema>;
 
 export const ProjectSchema = z.object({
   defaultNodeId: nodeId.optional(),
-  cloudRepoPath: text.refine(path => path.startsWith('/') && !/[\0\r\n]/.test(path), 'Expected absolute Linux path').optional(),
+  cloudRepoPath: text.refine(path => /^(?:\/|[a-zA-Z]:[\\/])/.test(path) && !/[\0\r\n]/.test(path),
+    'Expected absolute Linux or Windows drive path').optional(),
   memoryEnabled: z.boolean().optional(),
   workspaceMode: WorkspaceModeSchema.optional(),
   department: DepartmentIdSchema.optional(),

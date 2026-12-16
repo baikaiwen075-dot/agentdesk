@@ -11,7 +11,7 @@ import { PrivacyHint, ProviderSelect } from '../components/TaskFields';
 import { Empty, Field, Loading, Notice, Tabs } from '../components/ui';
 import type { MergeOptions, Task } from '../lib/api';
 import { useAction, useDesk } from '../lib/desk';
-import { active, blocked, reviewSelection, statusText } from '../lib/state';
+import { active, blocked, canReadWorktree, reviewSelection, statusText } from '../lib/state';
 
 export function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void; racing: boolean }) {
   const { api, project, state, tasks, refresh, notify } = useDesk();
@@ -83,7 +83,7 @@ export function ReviewPanel({ task, fix, racing }: { task: Task; fix: () => void
 }
 
 export function ReviewMergeView({ done }: { done?: () => void }) {
-  const { task, tasks, project } = useDesk();
+  const { task, tasks, project, state } = useDesk();
   // The selected review disappears as soon as the merge is broadcast. Keep the form alive for dispatch and retry.
   const [fixing, setFixing] = useState<Task>();
   const { selected, contestants } = reviewSelection(tasks, task);
@@ -104,7 +104,7 @@ export function ReviewMergeView({ done }: { done?: () => void }) {
         {canPreview && <Tabs tabs={['产出物预览', '实时 Diff'] as const} current={tab}
           onChange={tab => setChoice({ id: selected.id, tab })}/>}
         {canPreview && tab === '产出物预览' ? <ArtifactPreview key={selected.id} task={selected} resource={artifacts}/> :
-          selected.canOpenTerminal === false && selected.mergedTargetCommit && (selected.nodeId !== 'oci-phoenix' || !selected.worktreePath)
+          selected.canOpenTerminal === false && selected.mergedTargetCommit && !canReadWorktree(selected, state.health)
           ? <Empty icon={GitMerge} title="已合并并清理 Worktree">{selected.mergedTargetCommit}</Empty>
           : <DiffViewer key={selected.id} task={selected} resource={diff}/>}
       </section>

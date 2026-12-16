@@ -1,7 +1,7 @@
 import { type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { NodeDescriptor, Project } from '@agentdesk/shared';
+import { PROTOCOL_VERSION, type NodeDescriptor, type Project } from '@agentdesk/shared';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { TaskQueue } from '../components/TaskQueue';
 import { createApi, type MemorySearchHit, type Task } from '../lib/api';
@@ -29,11 +29,12 @@ const worker: NodeDescriptor = {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function render(page: ReactNode, nodes: NodeDescriptor[] = [], current?: Project) {
+function render(page: ReactNode, nodes: NodeDescriptor[] = [], current?: Project, nodeId?: NodeDescriptor['id']) {
   function Workspace() {
     const model = desk.useDeskModel('');
     const tasks = [task, { ...task, id: 'old', status: 'completed' as const }, { ...task, id: 'local', nodeId: 'local-win' as const }];
-    const state = { ...model.state, tasks, nodes, projects: current ? [current] : [] };
+    const health = nodeId && { ok: true, version: PROTOCOL_VERSION, nodeId } as const;
+    const state = { ...model.state, tasks, nodes, health, projects: current ? [current] : [] };
     return <desk.DeskContext.Provider value={{ ...model, state, tasks, project: current }}>{page}</desk.DeskContext.Provider>;
   }
   return renderToStaticMarkup(<Workspace/>);
@@ -130,7 +131,20 @@ describe('dual-node operations', () => {
     expect(html.match(/探测节点模型/g)).toHaveLength(1);
     const offline = render(<TelemetryNodesView/>, [{ ...worker, status: 'offline' }]);
     expect(offline).toContain('bash deploy/ubuntu24/install-worker.sh');
+    expect(offline).toContain('install-cloud-control.sh');
+    expect(offline).toContain('主控节点');
+    expect(offline).not.toContain('主控节点 · 24h');
     expect(offline).not.toMatch(/探测节点模型|gemini-cli/);
+  });
+
+  it('labels cloud control and explains why phone access survives Windows shutdown', () => {
+    const html = render(<TelemetryNodesView/>, [worker, {
+      ...worker, id: 'local-win', os: 'win32', status: 'offline',
+    }], project, 'oci-phoenix');
+    expect(html).toMatch(/local-win<\/h3>.*算力节点 · Worker.*Windows 本地算力节点当前离线/);
+    expect(html).toMatch(/oci-phoenix<\/h3>.*主控节点 · 24h/);
+    expect(html).toContain('云端主控与手机端仍可 24 小时正常运行');
+    expect(html).not.toContain('install-worker.sh');
   });
 
   it('labels queue and approval cards with the execution node', () => {

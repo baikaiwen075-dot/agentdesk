@@ -23,7 +23,7 @@ import {
   planMcpImports, recordToRows, rowsToRecord, splitCommandLine, validateMcp,
 } from '../lib/mcp';
 import { AutoReviewSelect, emptyExecution, executionOptions } from '../components/TaskFields';
-import { ProjectModal, RepositoryHint } from '../components/ProjectModal';
+import { ProjectModal, projectSlug, RepositoryHint, windowsGitRegistration } from '../components/ProjectModal';
 import { QuickTaskForm, QuickTaskModal } from '../components/QuickTaskModal';
 import { RaceComparePanel } from '../components/RaceComparePanel';
 import { MobileShell } from '../views/MobileShell';
@@ -400,6 +400,15 @@ describe('review and project workflows', () => {
       return html;
     }
 
+    it('asks for explicit confirmation before deleting a worker Git branch without a terminal', () => {
+      const item: Task = { ...reviewed, nodeId: 'oci-phoenix', canOpenTerminal: false, worktreePath: '/wt', branchName: 'agent/test' };
+      const remove = (task: Task) => interact(() => TaskInspector({ task }), find => find('danger ml-auto').onClick!());
+      const html = remove(item);
+      expect(html).toContain('清理 oci-phoenix 上的 Worktree 与任务分支');
+      expect(html).toMatch(/<input type="checkbox" required="" name="cleanup"/);
+      expect(remove({ ...item, worktreePath: undefined })).not.toContain('name="cleanup"');
+    });
+
     it('offers translation in progress, report and merge only for English, including completed and green reports', () => {
       const english = { ...reviewed, reviewSummary: '### Findings\n- Medium: Wheel misaligned\n[VERDICT: NEEDS_FIX]' };
       const chinese = { ...reviewed, reviewSummary: '### 发现的问题\n- 【中危】车轮位置偏移\n[VERDICT: NEEDS_FIX]' };
@@ -572,6 +581,49 @@ describe('review and project workflows', () => {
     const review = render(createElement(ReviewMergeView), [reviewed], folder);
     expect(review).toContain('归档产出物到项目目录');
     expect(review).not.toContain('squash');
+  });
+
+  it('switches repository hints, cloud folder defaults and transfer notices with the control node', () => {
+    const cloud = { ok: true, version, nodeId: 'oci-phoenix' } as const;
+    const modal = createElement(ProjectModal, { close: done });
+    const windows = render(modal, [], project, cloud);
+    for (const text of ['Windows 本地仓库绝对路径 · local-win', 'D:\\Code\\my-project', '检测本地仓库', '仓库绝对路径 · oci-phoenix']) {
+      expect(windows).toContain(text);
+    }
+    expect(windows).not.toContain('检测云端仓库');
+    const local = render(modal);
+    for (const text of ['云端仓库绝对路径 · oci-phoenix', '/home/ubuntu/repo', '检测云端仓库']) expect(local).toContain(text);
+    const folder = createElement(ProjectModal, { initialDepartment: 'learning', close: done });
+    expect(render(folder, [], project, cloud)).toContain('填入默认云端目录');
+    expect(render(folder)).not.toContain('填入默认云端目录');
+    expect(projectSlug(' ../我的 课程/Week 1 ')).toBe('我的-课程-week-1');
+    expect(projectSlug('..//')).toBe('workspace');
+    const form = createElement(QuickTaskForm, { done, mobile: true });
+    expect(render(form, [], { ...project, defaultNodeId: 'local-win' }, cloud)).toContain('local-win 会接收任务');
+    expect(render(form, [], project, cloud)).not.toContain('会接收任务');
+  });
+
+  it('registers Windows-only Git without initializing a Linux checkout and validates online repositories', async () => {
+    const path = 'D:\\Code\\my-project';
+    const info = { exists: true, isDirectory: true, isRepo: true, hasCommits: true, currentBranch: 'dev' };
+    const inspect = vi.fn(async () => info);
+    const expected = { repoPath: '/var/lib/agentdesk/remote-repos/my-project', cloudRepoPath: path, initGit: false };
+    expect(await windowsGitRegistration('My Project', path, undefined, inspect)).toEqual({ ...expected, defaultBranch: 'dev' });
+    expect(inspect).toHaveBeenCalledWith(path, 'local-win');
+    expect(await windowsGitRegistration('My Project', path, 'stable')).toEqual({ ...expected, defaultBranch: 'stable' });
+    await expect(windowsGitRegistration('test', '/wrong')).rejects.toThrow('Windows');
+    await expect(windowsGitRegistration('test', path, undefined, async () => ({ ...info, hasCommits: false }))).rejects.toThrow('已有提交');
+  });
+
+  it('keeps Windows worker diffs accessible without a control-host terminal', () => {
+    const cloud = { ok: true, version, nodeId: 'oci-phoenix' } as const;
+    const item = { ...reviewed, canOpenTerminal: false, worktreePath: 'D:\\ad-wt\\test' };
+    const view = createElement(DiffViewer, { task: item });
+    expect(render(view, [item], project, cloud)).toContain('Worktree Diff');
+    expect(render(view, [item])).toContain('暂无 Worktree');
+    const linux = createElement(DiffViewer, { task: { ...item, nodeId: 'oci-phoenix' } });
+    expect(render(linux)).toContain('Worktree Diff');
+    expect(render(linux, [], project, cloud)).toContain('暂无 Worktree');
   });
 
   it('applies a scenario in one click including the installed role', () => {
@@ -1169,6 +1221,30 @@ describe('REST contract', () => {
 });
 
 describe('relay readiness', () => {
+  it.each(['client', ''])('tracks cloud control independently of Windows worker heartbeats (token "%s")', token => {
+    const socket = { onopen: vi.fn(), onmessage: vi.fn(), send: vi.fn(), close: vi.fn() };
+    vi.stubGlobal('WebSocket', class { constructor() { return socket; } });
+    vi.stubGlobal('window', { location: { href: 'https://example.test/' } });
+    let health: State['health'];
+    const onStatus = vi.fn();
+    const client = connectSocket({ token, primaryNodeId: () => health?.nodeId, onPush: vi.fn(), onStatus, onError: vi.fn() });
+    const heartbeat = (id: NodeDescriptor['id'], status: NodeDescriptor['status']) => socket.onmessage({
+      data: JSON.stringify({ type: 'node_heartbeat', version, node: { ...node, id, os: id === 'local-win' ? 'win32' : 'linux', status } }),
+    });
+    socket.onopen();
+    heartbeat('local-win', 'offline');
+    health = { ok: true, version, nodeId: 'oci-phoenix' };
+    heartbeat('oci-phoenix', 'online');
+    heartbeat('local-win', 'offline');
+    expect(onStatus.mock.calls).toEqual([['online']]);
+    heartbeat('oci-phoenix', 'offline');
+    heartbeat('local-win', 'online');
+    expect(onStatus.mock.calls).toEqual([['online'], ['offline']]);
+    heartbeat('oci-phoenix', 'online');
+    expect(onStatus.mock.calls).toEqual([['online'], ['offline'], ['online']]);
+    client.close();
+  });
+
   it('imports a hash token and immediately removes it from browser history', () => {
     const replaceState = vi.fn(), setItem = vi.fn();
     vi.stubGlobal('window', {});

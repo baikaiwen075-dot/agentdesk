@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { AgentEvent } from '@agentdesk/shared';
-import { ApiError, createApi, type Api, type Assets, type TaskEvent } from './api';
+import { ApiError, createApi, type Api, type Assets, type NodeId, type TaskEvent } from './api';
 import { initialState, projectTasks, reducer, selectedProject, selectedTask, type Snapshot } from './state';
 import { connectSocket, type Connection, type Push } from './ws';
 
@@ -128,6 +128,7 @@ export function useDeskModel(token: string) {
   const [loading, setLoading] = useState(true);
   const [toast, notify] = useState('');
   const knownTasks = useRef(new Set<string>());
+  const primaryNodeId = useRef<NodeId>(undefined);
   const snapshotBuffer = useRef<Push[] | null>(null);
   const eventBuffer = useRef<{ id: string; events: AgentEvent[] } | null>(null);
   const cursor = useRef<{ id: string; seq: number } | null>(null);
@@ -172,6 +173,7 @@ export function useDeskModel(token: string) {
       setErrors(previous => ({ ...previous, [key]: error }));
       if (key === 'projects') setLoading(false);
       if (error) return;
+      if (snapshot.health) primaryNodeId.current = snapshot.health.nodeId;
       if (snapshot.tasks) knownTasks.current = new Set(snapshot.tasks.map(t => t.id));
       const replay = concurrent.filter(frame => (key === 'tasks' || key === 'pending') && frame.type === 'task_deleted'
         || key === 'tasks' && frame.type === 'task_updated'
@@ -186,7 +188,7 @@ export function useDeskModel(token: string) {
     setConnection('connecting');
     void refresh();
     const client = connectSocket({
-      token, onPush: push, onError: setWsError,
+      token, primaryNodeId: () => primaryNodeId.current, onPush: push, onError: setWsError,
       onStatus: status => {
         setConnection(status);
         if (status === 'online') {

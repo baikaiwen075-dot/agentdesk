@@ -319,7 +319,7 @@ describe('AgentDesk mobile relay', () => {
     let daemon: Awaited<ReturnType<typeof openDaemon>> | undefined;
     const sockets: WebSocket[] = [];
     try {
-      expect(await health()).toEqual({ ok: true, version, daemonConnected: false, workerConnected: false, nodes: [] });
+      expect(await health()).toEqual({ ok: true, version, primaryNodeId: 'local-win', daemonConnected: false, workerConnected: false, nodes: [] });
       const index = readFileSync(join(webDistDir, 'index.html'), 'utf8');
       expect(index).toContain('AgentDesk');
       for (const path of ['/', '/tasks/preview']) expect(await (await fetch(address + path)).text()).toBe(index);
