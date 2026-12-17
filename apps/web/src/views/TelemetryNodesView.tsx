@@ -45,7 +45,7 @@ function DonutRing({ segments, centerValue, centerLabel, size = 122, stroke = 14
       return <circle key={s.label} cx={size / 2} cy={size / 2} r={radius} fill="none"
         stroke={s.color} strokeWidth={stroke} strokeDasharray={`${Math.max(0, length - 1)} ${circumference}`}
         strokeDashoffset={dashOffset} transform={`rotate(-90 ${size / 2} ${size / 2})`}>
-        <title>{s.label}: {number(s.value)}</title>
+        <title>{`${s.label}: ${number(s.value)}`}</title>
       </circle>;
     })}
     <text x="50%" y="47%" textAnchor="middle" className="donut-val">{centerValue}</text>
@@ -93,10 +93,10 @@ function RangeBarChart({ daily, days }: { daily: TelemetryInsights['daily']; day
           const ch = p.costUsd > 0 ? Math.max(2, (p.costUsd / maxCost) * innerH) : 0;
           return <g key={p.date}>
             {th > 0 && <rect x={cx - barW - 1} y={padY + innerH - th} width={barW} height={th} rx="2" fill="var(--accent)">
-              <title>{p.date} · Token: {number(p.tokens)} · 任务: {p.tasks}</title>
+              <title>{`${p.date} · Token: ${number(p.tokens)} · 任务: ${p.tasks}`}</title>
             </rect>}
             {ch > 0 && <rect x={cx + 1} y={padY + innerH - ch} width={barW} height={ch} rx="2" fill="var(--green)">
-              <title>{p.date} · 估算费用: {rmb(p.costUsd)} ({money(p.costUsd)})</title>
+              <title>{`${p.date} · 估算费用: ${rmb(p.costUsd)} (${money(p.costUsd)})`}</title>
             </rect>}
             {i % labelEvery === 0 && (
               <text x={cx} y={height - 4} textAnchor="middle" className="axis-label">{p.date.slice(5)}</text>
@@ -108,12 +108,19 @@ function RangeBarChart({ daily, days }: { daily: TelemetryInsights['daily']; day
   </section>;
 }
 
+function weekdayMon0(isoDate: string): number {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  if (!y || !m || !d) return 0;
+  return (new Date(y, m - 1, d).getDay() + 6) % 7;
+}
+
 function ActivityHeatmap({ daily }: { daily: TelemetryInsights['daily'] }) {
   const [metric, setMetric] = useState<'tasks' | 'tokens'>('tokens');
   const recent = daily.slice(-84);
+  const startOffset = recent.length ? weekdayMon0(recent[0]!.date) : 0;
   const values = recent.map(d => metric === 'tokens' ? d.tokens : d.tasks);
   const max = Math.max(1, ...values);
-  const cols = Math.ceil(recent.length / 7);
+  const cols = Math.max(1, Math.ceil((startOffset + recent.length) / 7));
   const cell = 13;
   const gap = 3;
   const offsetX = 44;
@@ -135,12 +142,13 @@ function ActivityHeatmap({ daily }: { daily: TelemetryInsights['daily'] }) {
           <text key={row} x={offsetX - 6} y={row * (cell + gap) + 11} textAnchor="end" className="axis-label">{label}</text>
         ))}
         {recent.map((d, idx) => {
-          const col = Math.floor(idx / 7);
-          const row = idx % 7;
+          const slot = startOffset + idx;
+          const col = Math.floor(slot / 7);
+          const row = slot % 7;
           const val = metric === 'tokens' ? d.tokens : d.tasks;
           return <rect key={d.date} x={offsetX + col * (cell + gap)} y={row * (cell + gap) + 2}
             width={cell} height={cell} rx="3" fill={fills[level(val)]}>
-            <title>{d.date} · {d.tasks} 项任务 · {number(d.tokens)} Tokens · {rmb(d.costUsd)}</title>
+            <title>{`${d.date} · ${d.tasks} 项任务 · ${number(d.tokens)} Tokens · ${rmb(d.costUsd)}`}</title>
           </rect>;
         })}
       </svg>
@@ -252,6 +260,8 @@ export function TelemetryNodesView() {
   const kpis = ins?.kpis;
   const tb = ins?.tokenBreakdown;
   const totalTok = kpis?.totalTokens ?? 0;
+  const cutoffMs = days > 0 ? Date.now() - days * 86_400_000 : undefined;
+  const visibleRecords = (data?.records ?? []).filter(r => cutoffMs === undefined || Date.parse(r.recordedAt) >= cutoffMs);
 
   const tokenSegments = tb ? [
     { label: '未缓存输入', value: tb.uncachedInputTokens, color: '#3b82f6' },
@@ -428,11 +438,11 @@ export function TelemetryNodesView() {
     })}</div>
 
     <section className="panel">
-      <div className="panel-head"><h2><Database/>用量明细</h2><small>全部项目 · {data?.records.length ?? 0} 条</small></div>
-      {data?.records.length ? <div className="scroll"><table>
+      <div className="panel-head"><h2><Database/>用量明细</h2><small>{projectId ? projectName(projectId) : '全部项目'} · {visibleRecords.length} 条</small></div>
+      {visibleRecords.length ? <div className="scroll"><table>
         <thead><tr>{['时间', '项目 / 任务', 'Provider / 模型', '来源', '计费', '输入', '输出', '缓存读', '缓存写', '估算人民币', '估算 USD']
           .map(x => <th key={x}>{x}</th>)}</tr></thead>
-        <tbody>{data.records.slice().reverse().map(r => <tr key={r.id}>
+        <tbody>{visibleRecords.slice().reverse().map(r => <tr key={r.id}>
           <td>{new Date(r.recordedAt).toLocaleString()}</td><td title={r.taskId}>{projectName(r.projectId)} / {r.taskId.slice(0, 8)}</td>
           <td>{r.providerId} {r.model}</td><td>{r.source}</td><td>{r.billingMode}</td>
           <td>{number(r.usage.inputTokens)}</td><td>{number(r.usage.outputTokens)}</td>

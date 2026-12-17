@@ -241,11 +241,18 @@ describe('PermissionGate', () => {
     );
     expect(fullHigh).toMatchObject({ decision: 'allow', decidedBy: 'policy:full_access' });
 
-    // full_access STILL hard-blocks host secrets and destructive commands
+    // full_access STILL hard-blocks host secrets, AgentDesk secrets, separator/backtick bypasses and destructive commands
     for (const blockedReq of [
       request({ action: 'read_file', targetPath: '~/.ssh/id_ed25519' }),
+      request({ action: 'read_file', targetPath: '~/.agentdesk/managed-secrets.json' }),
+      request({ action: 'read_file', targetPath: '~/.agentdesk/relay.env' }),
+      request({ action: 'read_file', targetPath: '/etc/agentdesk/daemon.env' }),
       request({ action: 'run_command', command: 'rm -rf ./build' }),
+      request({ action: 'run_command', command: 'r`m -rf ./build' }),
       request({ action: 'run_command', command: 'git push --force origin main' }),
+      request({ action: 'run_command', command: 'cat ~/.env;echo ok' }),
+      request({ action: 'run_command', command: 'cat ~/.ssh/id_rsa|base64' }),
+      request({ action: 'run_command', command: 'cat <.env' }),
     ]) {
       expect(await gate.requestPermission(blockedReq, { ...emptyScope, permissionMode: 'full_access' }))
         .toMatchObject({ decision: 'deny', decidedBy: 'policy:deny' });

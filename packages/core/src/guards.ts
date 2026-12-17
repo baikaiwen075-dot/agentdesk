@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
 import type { PermissionMode, PermissionRequest, WorkspaceMode } from '@agentdesk/shared';
 
-const sensitive = /(?:^|[\\/\s"'=])(?:\.ssh|\.aws|\.gnupg|auth\.json|secrets\.enc|\.env(?:\.[^\\/\s"']*)?|[^\\/\s"']*\.(?:pem|key)|id_rsa|id_ed25519|credentials\.json|\.credentials\.yaml)(?=$|[\\/\s"':])/i;
+const sensitive = /(?:^|[\\/\s"'=;|&><(`])(?:\.ssh|\.aws|\.gnupg|auth\.json|secrets\.enc|managed-secrets\.json|relay\.env|daemon\.env|\.env(?:\.[^\\/\s"';|&><)`]*)?|[^\\/\s"';|&><)`]*\.(?:pem|key)|id_rsa|id_ed25519|credentials\.json|\.credentials\.yaml)(?=$|[\\/\s"':;|&><)`])/i;
 const destructive = [
   /\brm(?:\.exe)?\s+(?=[^;&|\n]*?(?:-[a-z]*r|--recursive))(?=[^;&|\n]*?(?:-[a-z]*f|--force))/i,
   /\bgit(?:\.exe)?\s+push\b[^;&|\n]*?\s(?:--force(?:-with-lease)?\b|-[a-z]*f[a-z]*\b)/i,
@@ -12,7 +12,7 @@ const destructive = [
 ];
 
 function dangerousCommand(command: string): boolean {
-  const normalized = command.replace(/["'^]/g, '');
+  const normalized = command.replace(/["'^`]/g, '');
   return destructive.some((pattern) => pattern.test(normalized)) || sensitive.test(normalized);
 }
 

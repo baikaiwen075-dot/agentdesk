@@ -60,6 +60,7 @@ type Listener = (message: OrchestrationMessage & { version: typeof PROTOCOL_VERS
 interface ActiveSession {
   adapter: AgentAdapter;
   id: string;
+  readOnly?: boolean;
   queue?: string[];
   followUps?: string[];
   stopping?: Promise<void>;
@@ -86,6 +87,7 @@ function startupReason(error: unknown): string {
 export class AgentSessions {
   private readonly listeners = new Set<Listener>();
   private readonly sessions = new Map<string, ActiveSession>();
+  private readonly budgetRequests = new Set<string>();
   readonly gate: PermissionGate;
 
   constructor(
@@ -118,6 +120,8 @@ export class AgentSessions {
   }
 
   canPrompt(taskId: string) { return this.sessions.get(taskId)?.queue !== undefined; }
+  isBudgetRequest(requestId: string) { return this.budgetRequests.has(requestId); }
+  isReadOnlySession(taskId: string) { return !!this.sessions.get(taskId)?.readOnly; }
 
   taskView(task: StoredTask) {
     return {
@@ -313,7 +317,9 @@ export class AgentSessions {
     }
 
     const queue = [config.promptPrefix ? config.promptPrefix + '\n' + turn.prompt : turn.prompt];
-    const session: ActiveSession = { adapter, id, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps };
+    const session: ActiveSession = {
+      adapter, id, readOnly: !!turn.readOnly, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps,
+    };
     this.sessions.set(taskId, session);
     let exitCode = 1;
     let saved = false;
@@ -354,7 +360,10 @@ export class AgentSessions {
               description: `API cost $${cost} exceeds the approved budget $${approvedCost}. Continue this task?`,
             };
             this.push({ kind: 'permission_request', ...request });
-            budgetPause = this.permission(turn, request, signal, true).then((decision) => decision.decision === 'allow');
+            this.budgetRequests.add(request.id);
+            budgetPause = this.permission(turn, request, signal, true)
+              .then((decision) => decision.decision === 'allow')
+              .finally(() => this.budgetRequests.delete(request.id));
             if (!await budgetPause) throw new PermissionDeniedError(request.id, 'Task budget exceeded');
             budgetPause = undefined;
             approvedCost = cost;

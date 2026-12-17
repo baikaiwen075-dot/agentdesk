@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import websocket from '@fastify/websocket';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import { loadProviderManifests, probeAllProviders } from '@agentdesk/acp-runtime';
-import { loadAssetLibrary, SecretStore } from '@agentdesk/config-compiler';
+import { loadAssetLibrary, SecretStore, writePrivateFile } from '@agentdesk/config-compiler';
 import { generateAccessToken, hashToken, RELAY_CLOSE_CODES, verifyTokenHash } from '@agentdesk/relay-protocol';
 import { AgentDeskOrchestrator, AgentDeskStore, type OrchestratorOptions } from '@agentdesk/core';
 import {
@@ -73,8 +73,7 @@ function takeSecrets(dataDir: string) {
     const key = normalize(name);
     managed.set(key, value);
     store.set(key, value);
-    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    writeFileSync(secretsPath, JSON.stringify(Object.fromEntries(managed), null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    writePrivateFile(secretsPath, JSON.stringify(Object.fromEntries(managed), null, 2) + '\n');
   };
   return { get, set };
 }

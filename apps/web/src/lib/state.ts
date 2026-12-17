@@ -126,13 +126,18 @@ export function reducer(state: State, action: Action): State {
       return { ...state, tasks: state.tasks.map(t => t.id === action.id ? { ...t, department: action.department } : t) };
     case 'operation_updated': return state;
     case 'node_heartbeat': return { ...state, nodes: upsert(state.nodes, action.node) };
-    case 'task_updated':
+    case 'task_updated': {
+      const prev = state.tasks.find(t => t.id === action.task.id);
       return {
         ...state, tasks: upsert(state.tasks, {
-          department: state.tasks.find(t => t.id === action.task.id)?.department, ...action.task,
+          ...(prev?.department !== undefined && { department: prev.department }),
+          ...(prev?.useMemory !== undefined && { useMemory: prev.useMemory }),
+          ...(prev?.permissionMode !== undefined && { permissionMode: prev.permissionMode }),
+          ...action.task,
         }),
         taskId: state.taskId ?? (action.task.projectId === state.projectId ? action.task.id : undefined),
       };
+    }
     case 'task_deleted': {
       const events = { ...state.events };
       const lastSeq = { ...state.lastSeq };

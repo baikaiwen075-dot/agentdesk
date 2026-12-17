@@ -597,17 +597,19 @@ export class AgentDeskStore {
   listToolEvents(filter: { projectId?: string; providerId?: string; since?: string } = {}) {
     const { projectId = null, providerId = null, since = null } = filter;
     return this.db.prepare(`SELECT e.task_id, e.kind, e.timestamp, e.event_json
-      FROM task_events e JOIN tasks t ON e.task_id=t.id
+      FROM task_events e
+      JOIN tasks t ON e.task_id=t.id
+      LEFT JOIN sessions s ON e.session_id=s.id AND e.task_id=s.task_id
       WHERE e.kind IN ('tool_call', 'tool_result')
         AND (? IS NULL OR t.project_id=?)
-        AND (? IS NULL OR t.provider_id=?)
+        AND (? IS NULL OR COALESCE(s.provider_id, t.provider_id)=?)
         AND (? IS NULL OR e.timestamp>=?)
       ORDER BY e.seq DESC LIMIT 5000`).all(projectId, projectId, providerId, providerId, since, since).map((row) => ({
       taskId: String(row.task_id),
       kind: String(row.kind) as 'tool_call' | 'tool_result',
       timestamp: String(row.timestamp),
       event: AgentEventSchema.parse(JSON.parse(String(row.event_json))),
-    }));
+    })).reverse();
   }
   endSession(id: string, exitCode: number): StoredSession {
     this.run('UPDATE sessions SET ended_at=?, exit_code=? WHERE id=?', now(), exitCode, id);

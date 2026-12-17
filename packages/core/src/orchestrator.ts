@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { z } from 'zod';
 import { killProcessTree } from '@agentdesk/acp-runtime';
 import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
@@ -24,6 +24,7 @@ import {
   syncArtifacts, mountReferences, prepareArtifactProject, readArtifact, removeArtifactWorkspace,
 } from './artifact-workspace.js';
 import { assessReviewVerdict } from './review-verdict.js';
+import { inspectRequest } from './guards.js';
 import { AgentSessions, AgentTurnError, isQuotaFailure, type SessionOptions } from './sessions.js';
 import {
   required, type AgentDeskStore, type DecisionChannel, type NewProjectSchema, type StoredPlan, type StoredTask,
@@ -143,12 +144,16 @@ export class AgentDeskOrchestrator {
         if (!webhook?.enabled) return;
         const project = this.store.getProject(task.projectId);
         if (!project) return;
-        const events = this.store.listTaskEvents(task.id, undefined, 200);
+        const execSessions = this.store.listSessions(task.id).filter(s => !this.isScratchReadOnlySession(s.worktreePath));
+        const targetSessionId = (execSessions.findLast(s => s.providerId === task.providerId) ?? execSessions.at(-1))?.id;
+        const events = this.store.listTaskEvents(task.id, undefined, 2000);
         let reply = '';
         let lastSession: string | undefined;
         for (const { event } of events) {
           if (event.kind === 'message' && (!event.channel || event.channel === 'output')) {
-            if (lastSession === event.sessionId) reply += event.text;
+            if (targetSessionId) {
+              if (event.sessionId === targetSessionId) reply += event.text;
+            } else if (lastSession === event.sessionId) reply += event.text;
             else {
               reply = event.text;
               lastSession = event.sessionId;
@@ -215,19 +220,27 @@ export class AgentDeskOrchestrator {
     return buildTelemetryInsights(this.store, filter);
   }
 
+  private isScratchReadOnlySession(worktreePath: string): boolean {
+    return /^(?:ad|run)-[A-Za-z0-9_-]+$/.test(basename(worktreePath));
+  }
+
   setTaskPermissionMode(taskId: string, permissionMode: PermissionMode | null) {
     const task = this.store.requireTask(taskId);
     const next = permissionMode ?? undefined;
     const updated = this.sessions.update(taskId, { permissionMode: next });
-    if (next === 'full_access' || next === 'auto') {
+    if ((next === 'full_access' || next === 'auto') && !this.sessions.isReadOnlySession(taskId)) {
+      const project = this.store.getProject(task.projectId);
+      const worktreePath = task.worktreePath ?? project?.repoPath ?? process.cwd();
       const pending = this.permissionGate.listPending().filter(r => r.taskId === taskId);
       for (const req of pending) {
-        const autoEligible = next === 'full_access'
-          || (req.risk !== 'high' && (
-            task.writeScope.length === 0
-            || ['run_command', 'network', 'mcp_call', 'git_commit', 'read_file'].includes(req.action)
-          ));
-        if (!autoEligible) continue;
+        if (this.sessions.isBudgetRequest(req.id)) continue;
+        const guard = inspectRequest(req, worktreePath, task.writeScope, {
+          workspaceMode: project?.workspaceMode,
+          referencesPath: project?.repoPath,
+          permissionMode: next,
+        });
+        if (guard.block) continue;
+        if (next === 'auto' && (guard.ask || req.risk === 'high')) continue;
         try {
           this.decideApproval({
             requestId: req.id,
@@ -1092,8 +1105,11 @@ export class AgentDeskOrchestrator {
   }
 
   private buildConversationContext(task: StoredTask): string | undefined {
-    const rows = this.store.listTaskEvents(task.id);
+    const rows = this.store.listTaskEvents(task.id, undefined, 2000);
     if (!rows.length) return undefined;
+    const scratchSessions = new Set(
+      this.store.listSessions(task.id).filter(s => this.isScratchReadOnlySession(s.worktreePath)).map(s => s.id),
+    );
     const turns: { role: '用户' | 'Assistant'; text: string }[] = [{ role: '用户', text: task.prompt.trim() }];
     let lastSession: string | undefined;
     for (const { event } of rows) {
@@ -1104,6 +1120,7 @@ export class AgentDeskOrchestrator {
           lastSession = undefined;
         }
       } else if (event.kind === 'message' && (!event.channel || event.channel === 'output') && event.text) {
+        if (scratchSessions.has(event.sessionId)) continue;
         const prev = turns.at(-1);
         if (prev?.role === 'Assistant' && lastSession === event.sessionId) prev.text += event.text;
         else {

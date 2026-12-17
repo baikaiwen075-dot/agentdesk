@@ -571,9 +571,13 @@ export const TelegramConfigSchema = z.object({
 export type TelegramConfig = z.infer<typeof TelegramConfigSchema>;
 export const SaveTelegramConfigSchema = z.object({
   enabled: z.boolean(),
-  chatId: text,
+  chatId: z.string().trim(),
   botToken: telegramBotToken.optional(),
-}).strict();
+}).strict().superRefine((val, ctx) => {
+  if (val.enabled && !val.chatId) {
+    ctx.addIssue({ code: 'custom', path: ['chatId'], message: '启用 Telegram 推送时请填写 Chat ID' });
+  }
+});
 export type SaveTelegramConfig = z.infer<typeof SaveTelegramConfigSchema>;
 export const TestTelegramConfigSchema = z.object({
   chatId: text,

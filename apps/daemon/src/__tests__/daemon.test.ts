@@ -961,15 +961,24 @@ describe('AgentDesk local daemon', () => {
       expect(testRes.json()).toEqual({ webhookStatus: 'sent' });
       expect(String(fetchImpl.mock.calls[0]?.[0])).toBe('https://api.telegram.org/bot999:SUPER_SECRET_BOT_TOKEN/sendMessage');
 
-      // 2. Live PATCH /api/v1/tasks/:id permissionMode unblocks pending approval
+      // 2. Live PATCH /api/v1/tasks/:id respects writeScope boundaries under auto and unblocks under full_access
       app.store.createProject({ id: 'p', name: '工厂', repoPath, worktreeRoot, department: 'operations' });
       const submit = await app.inject({
         method: 'POST', url: '/api/v1/tasks',
-        payload: { projectId: 'p', title: 'live-perm', providerId: mock.id, prompt: 'pause', permissionMode: 'review' },
+        payload: { projectId: 'p', title: 'live-perm', providerId: mock.id, prompt: 'pause', writeScope: ['src'], permissionMode: 'review' },
       });
       expect(submit.statusCode).toBe(202);
       const taskId = submit.json<{ id: string }>().id;
       await vi.waitUntil(() => app.orchestrator.permissionGate.listPending(taskId).length === 1, timeout);
+      // Out-of-scope write must NOT be silently auto-approved when switching to 'auto'.
+      const autoPatched = await app.inject({
+        method: 'PATCH', url: '/api/v1/tasks/' + taskId,
+        payload: { permissionMode: 'auto' },
+      });
+      expect(autoPatched.statusCode).toBe(200);
+      expect(autoPatched.json().permissionMode).toBe('auto');
+      expect(app.orchestrator.permissionGate.listPending(taskId).length).toBe(1);
+      // Switching to 'full_access' unblocks non-blocked pending requests.
       const patched = await app.inject({
         method: 'PATCH', url: '/api/v1/tasks/' + taskId,
         payload: { permissionMode: 'full_access' },
@@ -978,7 +987,13 @@ describe('AgentDesk local daemon', () => {
       expect(patched.json().permissionMode).toBe('full_access');
       await vi.waitUntil(() => app.orchestrator.permissionGate.listPending(taskId).length === 0, timeout);
 
-      // 3. Telemetry insights endpoint aggregates cache hit rate, tool/command rankings and daily buckets
+      // Review translation route rejects stray nodeId instead of probing providers
+      expect((await app.inject({
+        method: 'POST', url: '/api/v1/tasks/' + taskId + '/review/translate',
+        payload: { nodeId: 'oci-phoenix' },
+      })).statusCode).toBe(400);
+
+      // 3. Telemetry insights endpoint aggregates cache hit rate, chronological tool error counts, commands and daily buckets
       const session = app.store.createSession({ taskId, nodeId: 'local-win', providerId: mock.id, worktreePath: repoPath });
       app.store.recordUsage({
         projectId: 'p', taskId, sessionId: session.id, providerId: mock.id, billingMode: 'api',
@@ -986,18 +1001,21 @@ describe('AgentDesk local daemon', () => {
       });
       const ts = new Date().toISOString();
       app.store.appendEvent({ taskId, sessionId: session.id, timestamp: ts, kind: 'tool_call', callId: 'c1', name: 'run_command', input: { command: 'git status' } });
+      app.store.appendEvent({ taskId, sessionId: session.id, timestamp: ts, kind: 'tool_result', callId: 'c1', output: 'fatal', isError: true });
       app.store.appendEvent({ taskId, sessionId: session.id, timestamp: ts, kind: 'tool_call', callId: 'c2', name: 'read_file', input: { path: 'README.md' } });
       const insights = (await app.inject('/api/v1/telemetry/insights?projectId=p')).json();
       expect(insights.kpis.totalTokens).toBeGreaterThanOrEqual(1100);
-      expect(insights.kpis.cacheHitRate).toBeCloseTo(0.8, 1);
+      expect(insights.kpis.cacheHitRate).toBeGreaterThan(0.5);
+      expect(insights.kpis.cacheHitRate).toBeLessThanOrEqual(0.8);
       expect(insights.kpis.totalToolCalls).toBeGreaterThanOrEqual(2);
-      expect(insights.topTools[0]).toMatchObject({ name: expect.any(String), count: expect.any(Number) });
+      expect(insights.kpis.toolErrorCount).toBeGreaterThanOrEqual(1);
+      expect(insights.topTools.find((t: { name: string }) => t.name === 'run_command')).toMatchObject({ count: 1, errors: 1 });
       expect(insights.topCommands.some((c: { command: string }) => c.command === 'git')).toBe(true);
       expect(insights.daily).toHaveLength(84);
       expect(insights.recentTasks.length).toBeGreaterThanOrEqual(1);
     } finally { await app.close(); }
 
-    // 4. Managed Telegram secret persists across daemon restart
+    // 4. Managed Telegram secret persists across daemon restart and allows disabling without chatId
     const reloaded = await createDaemonServer({ dataDir: root, providers, fetchImpl, schedulerIntervalMs: 0 });
     try {
       expect((await reloaded.inject('/api/v1/briefings/telegram')).json()).toEqual({
@@ -1005,6 +1023,12 @@ describe('AgentDesk local daemon', () => {
       });
       expect((await reloaded.inject({ method: 'POST', url: '/api/v1/briefings/telegram/test', payload: { chatId: '12345678' } })).json())
         .toEqual({ webhookStatus: 'sent' });
+      const disabled = await reloaded.inject({
+        method: 'PUT', url: '/api/v1/briefings/telegram',
+        payload: { enabled: false, chatId: '' },
+      });
+      expect(disabled.statusCode).toBe(200);
+      expect(disabled.json()).toEqual({ enabled: false, chatId: '', hasBotToken: true });
     } finally { await reloaded.close(); }
   }, 30_000);
 });

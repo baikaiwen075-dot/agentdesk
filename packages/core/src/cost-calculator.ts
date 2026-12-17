@@ -222,19 +222,28 @@ export function buildTelemetryInsights(
   const nowMs = Date.now();
   const sinceMs = windowDays > 0 ? nowMs - windowDays * 86_400_000 : undefined;
   const sinceIso = sinceMs !== undefined ? new Date(sinceMs).toISOString() : undefined;
+  // Prepare daily buckets: at least 84 days for calendar heatmap, or windowDays if larger (capped at 90).
+  const heatmapDays = Math.min(90, Math.max(windowDays || 30, 84));
+  const querySinceMs = windowDays > 0 ? Math.min(sinceMs!, nowMs - heatmapDays * 86_400_000) : undefined;
+  const querySinceIso = querySinceMs !== undefined ? new Date(querySinceMs).toISOString() : undefined;
+  const inWindow = (iso: string) => sinceMs === undefined || Date.parse(iso) >= sinceMs;
+
   const projects = store.listProjects();
   const projectMap = new Map(projects.map(p => [p.id, p]));
-  const allTasks = store.listTasks({ projectId: filter.projectId }).filter(t => {
+  const rawTasks = store.listTasks({ projectId: filter.projectId });
+  const taskMap = new Map(rawTasks.map(t => [t.id, t]));
+  const heatmapTasks = rawTasks.filter(t => {
     if (filter.providerId && t.providerId !== filter.providerId) return false;
-    if (sinceMs !== undefined && Date.parse(t.updatedAt) < sinceMs) return false;
+    if (querySinceMs !== undefined && Date.parse(t.updatedAt) < querySinceMs) return false;
     return true;
   });
-  const usageRecords = store.listUsageRecords({ projectId: filter.projectId, providerId: filter.providerId }).filter(r => {
-    if (sinceMs !== undefined && Date.parse(r.recordedAt) < sinceMs) return false;
+  const allTasks = heatmapTasks.filter(t => inWindow(t.updatedAt));
+  const heatmapUsage = store.listUsageRecords({ projectId: filter.projectId, providerId: filter.providerId }).filter(r => {
+    if (querySinceMs !== undefined && Date.parse(r.recordedAt) < querySinceMs) return false;
     return true;
   });
   const sessions = store.listAllSessions({ projectId: filter.projectId, providerId: filter.providerId, since: sinceIso });
-  const toolEvents = store.listToolEvents({ projectId: filter.projectId, providerId: filter.providerId, since: sinceIso });
+  const heatmapToolEvents = store.listToolEvents({ projectId: filter.projectId, providerId: filter.providerId, since: querySinceIso });
 
   let uncachedInputTokens = 0;
   let cacheReadTokens = 0;
@@ -253,8 +262,6 @@ export function buildTelemetryInsights(
   const perProvider = new Map<string, { id: string; tasks: Set<string>; tokens: number; costUsd: number }>();
   const perDepartment = new Map<DepartmentId, { id: DepartmentId; label: string; total: number; completed: number; tokens: number }>();
 
-  // Prepare daily buckets: at least 84 days for calendar heatmap, or windowDays if larger (capped at 90).
-  const heatmapDays = Math.min(90, Math.max(windowDays || 30, 84));
   const dailyMap = new Map<string, { date: string; tokens: number; costUsd: number; tasks: Set<string>; toolCalls: number }>();
   for (let i = heatmapDays - 1; i >= 0; i--) {
     const key = dayKey(new Date(nowMs - i * 86_400_000).toISOString());
@@ -270,7 +277,9 @@ export function buildTelemetryInsights(
     return bucket;
   };
 
-  for (const task of allTasks) {
+  for (const task of heatmapTasks) {
+    ensureDay(task.updatedAt).tasks.add(task.id);
+    if (!inWindow(task.updatedAt)) continue;
     const project = projectMap.get(task.projectId);
     const dept: DepartmentId = task.department ?? project?.department ?? 'software';
     const dEntry = perDepartment.get(dept) ?? { id: dept, label: DEPARTMENT_LABELS[dept], total: 0, completed: 0, tokens: 0 };
@@ -289,13 +298,18 @@ export function buildTelemetryInsights(
       provEntry.tasks.add(task.id);
       perProvider.set(task.providerId, provEntry);
     }
-    ensureDay(task.updatedAt).tasks.add(task.id);
   }
 
-  const taskMap = new Map(store.listTasks({ projectId: filter.projectId }).map(t => [t.id, t]));
-  for (const record of usageRecords) {
+  for (const record of heatmapUsage) {
     const u = record.usage;
     const rowTokens = u.inputTokens + u.outputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
+    const cost = record.billingMode === 'api' ? (record.estimatedCostUsd ?? 0) : 0;
+    const bucket = ensureDay(record.recordedAt);
+    bucket.tokens += rowTokens;
+    bucket.costUsd += cost;
+    bucket.tasks.add(record.taskId);
+
+    if (!inWindow(record.recordedAt)) continue;
     uncachedInputTokens += u.inputTokens;
     outputTokens += u.outputTokens;
     cacheReadTokens += u.cacheReadTokens ?? 0;
@@ -304,7 +318,6 @@ export function buildTelemetryInsights(
       peakContextUsed = u.contextUsed ?? 0;
       peakContextSize = Math.max(peakContextSize, u.contextSize ?? 0);
     }
-    const cost = record.billingMode === 'api' ? (record.estimatedCostUsd ?? 0) : 0;
     if (record.billingMode === 'api') {
       if (record.estimatedCostUsd === undefined) unpricedRecords++;
       else {
@@ -343,11 +356,6 @@ export function buildTelemetryInsights(
     const dEntry = perDepartment.get(dept) ?? { id: dept, label: DEPARTMENT_LABELS[dept], total: 0, completed: 0, tokens: 0 };
     dEntry.tokens += rowTokens;
     perDepartment.set(dept, dEntry);
-
-    const bucket = ensureDay(record.recordedAt);
-    bucket.tokens += rowTokens;
-    bucket.costUsd += cost;
-    bucket.tasks.add(record.taskId);
   }
 
   const turnsByTask = new Map<string, number>();
@@ -369,19 +377,21 @@ export function buildTelemetryInsights(
   const commandCounts = new Map<string, number>();
   const toolCallsByTask = new Map<string, number>();
 
-  for (const row of toolEvents) {
+  for (const row of heatmapToolEvents) {
     if (row.event.kind === 'tool_call') {
-      totalToolCalls++;
-      toolCallsByTask.set(row.taskId, (toolCallsByTask.get(row.taskId) ?? 0) + 1);
+      ensureDay(row.timestamp).toolCalls++;
       const name = row.event.name.trim() || 'tool';
       callIdToTool.set(row.event.callId, name);
+      if (!inWindow(row.timestamp)) continue;
+      totalToolCalls++;
+      toolCallsByTask.set(row.taskId, (toolCallsByTask.get(row.taskId) ?? 0) + 1);
       const entry = toolCounts.get(name) ?? { name, count: 0, errors: 0 };
       entry.count++;
       toolCounts.set(name, entry);
       const cmd = extractCommandName(row.event.input);
       if (cmd) commandCounts.set(cmd, (commandCounts.get(cmd) ?? 0) + 1);
-      ensureDay(row.timestamp).toolCalls++;
     } else if (row.event.kind === 'tool_result' && row.event.isError) {
+      if (!inWindow(row.timestamp)) continue;
       toolErrorCount++;
       const name = callIdToTool.get(row.event.callId);
       if (name && toolCounts.has(name)) toolCounts.get(name)!.errors++;

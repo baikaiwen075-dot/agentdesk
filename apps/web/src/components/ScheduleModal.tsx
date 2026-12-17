@@ -102,7 +102,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
             projectId, providerId, prompt: field('prompt'), taskTitle: field('title') || undefined,
             roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...automation,
             autoReviewProviderId: reviewer, ...executionOptions(execution),
-            ...(permissionMode && { permissionMode }), pushWebhook: pushTaskTelegram,
+            permissionMode: permissionMode ?? target?.permissionMode ?? 'auto', pushWebhook: pushTaskTelegram,
           }),
         });
         if (!parsed.success) throw new Error('请检查名称、指令、时间和写入范围');

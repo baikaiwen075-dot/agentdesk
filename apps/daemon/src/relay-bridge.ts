@@ -82,10 +82,10 @@ function compact(frame: RelayMessage): RelayMessage | undefined {
   switch (frame.type) {
     case 'rpc_response': return { ...frame, response: { result: tooLarge } };
     case 'task_updated': {
-      const { id, projectId, status, createdAt, updatedAt, nodeId, title, canPrompt, canOpenTerminal, permissionMode,
+      const { id, projectId, status, createdAt, updatedAt, nodeId, title, canPrompt, canOpenTerminal,
         raceId, planId, providerId, mergedTargetCommit, autoReviewRound, verificationStatus, reviewSeverity } = frame.task;
       return { ...frame, task: {
-        id, projectId, status, createdAt, updatedAt, nodeId, canPrompt, canOpenTerminal, permissionMode,
+        id, projectId, status, createdAt, updatedAt, nodeId, canPrompt, canOpenTerminal,
         raceId, planId, providerId, mergedTargetCommit, autoReviewRound, verificationStatus, reviewSeverity,
         title: title.trim().slice(0, 256), prompt: '[Truncated by relay]', dependsOnTaskIds: [], writeScope: [],
       } };
@@ -288,7 +288,7 @@ export class RelayBridge implements RemoteWorkerTransport {
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     // Legacy relay peers validate task keys strictly. New settings are synchronized over REST.
     if (frame.type === 'task_updated') {
-      const { department: _, useMemory: _memory, ...task } = frame.task;
+      const { department: _, useMemory: _memory, permissionMode: _perm, ...task } = frame.task;
       frame = { ...frame, task };
     }
     let data = encodeRelayMessage(frame);

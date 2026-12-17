@@ -1597,6 +1597,21 @@ describe('SSR shell', () => {
       ]) {
         expect(html).toContain(label);
       }
+      // Preserves department, useMemory and permissionMode when a relay task_updated omits them
+      const seeded: State = {
+        ...initialState, projects: [project], projectId: project.id,
+        tasks: [{ ...task, department: 'operations', useMemory: false, permissionMode: 'auto' }],
+      };
+      const updated = reducer(seeded, { type: 'task_updated', version, task: { ...task, status: 'reviewing' } });
+      expect(updated.tasks[0]).toMatchObject({ status: 'reviewing', department: 'operations', useMemory: false, permissionMode: 'auto' });
+
+      // PlanStudioView includes 3-tier PermissionModeBar
+      function PlanView() {
+        const base = useDeskModel('');
+        return createElement(DeskContext.Provider, { value: { ...base, project, state: { ...base.state, projects: [project], projectId: project.id } } },
+          createElement(PlanStudioView, { register: vi.fn(), done: vi.fn() }));
+      }
+      expect(renderToStaticMarkup(createElement(PlanView))).toContain('执行审批模式');
     } finally {
       resSpy.mockRestore();
     }

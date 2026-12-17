@@ -50,15 +50,29 @@ export interface WebhookOptions {
 const blocked = new BlockList();
 for (const [ip, bits] of [
   ['0.0.0.0', 8], ['127.0.0.0', 8], ['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16],
-  ['169.254.0.0', 16], ['100.64.0.0', 10], ['224.0.0.0', 4],
+  ['169.254.0.0', 16], ['100.64.0.0', 10], ['192.0.0.0', 24], ['198.18.0.0', 15], ['224.0.0.0', 4], ['240.0.0.0', 4],
 ] as const) blocked.addSubnet(ip, bits);
+blocked.addAddress('::1', 'ipv6');
 blocked.addSubnet('::', 96, 'ipv6');
 blocked.addSubnet('fc00::', 7, 'ipv6');
 blocked.addSubnet('fe80::', 10, 'ipv6');
 blocked.addSubnet('ff00::', 8, 'ipv6');
 
+function unwrapMappedIpv4(address: string): string | undefined {
+  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(address);
+  if (dotted && isIP(dotted[1]!) === 4) return dotted[1]!;
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
+  if (!hex) return undefined;
+  const hi = parseInt(hex[1]!, 16), lo = parseInt(hex[2]!, 16);
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+}
+
 function privateAddress(address: string) {
-  return blocked.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4');
+  const mapped = unwrapMappedIpv4(address);
+  if (mapped) return blocked.check(mapped, 'ipv4');
+  const family = isIP(address);
+  if (!family) return true;
+  return blocked.check(address, family === 6 ? 'ipv6' : 'ipv4');
 }
 
 type Delivery = Pick<StoredBriefing, 'webhookStatus' | 'webhookError'>;

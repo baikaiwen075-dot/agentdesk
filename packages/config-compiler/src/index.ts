@@ -4,4 +4,5 @@ export { SecretStore, resolveSecretTemplates } from './secrets.js';
 export { serializeCodexToml } from './toml.js';
 export { discoverLocalMcpServers } from './discover-mcps.js';
 export { revokeWorkspaceConfig, runtimePath } from './projection.js';
+export { writePrivateFile } from './files.js';
 export { compileWorkspaceConfig, type CompiledWorkspaceResult } from './compiler.js';

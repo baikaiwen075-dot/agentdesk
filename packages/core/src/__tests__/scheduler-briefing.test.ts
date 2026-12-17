@@ -196,8 +196,8 @@ describe('webhook wire format', () => {
   });
   it('blocks internal hosts, mapped IPs and leaking error details', async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error('resolved'));
-    for (const host of ['127.1', '10.1.1.2', '172.31.0.1', '169.254.1.1', '192.168.1.2', 'localhost.', 'box.local',
-      '[::1]', '[::ffff:127.0.0.1]', '[fd00::2]', '[fe80::1]']) {
+    for (const host of ['127.1', '10.1.1.2', '172.31.0.1', '169.254.1.1', '192.168.1.2', '240.0.0.1', '198.18.0.1',
+      'localhost.', 'box.local', '[::1]', '[::ffff:127.0.0.1]', '[::ffff:169.254.169.254]', '[fd00::2]', '[fe80::1]']) {
       expect((await deliverBriefingWebhook({ ...webhook, url: 'https://' + host }, webhookTestMessage(), { fetchImpl })).webhookStatus)
         .toBe('failed');
     }

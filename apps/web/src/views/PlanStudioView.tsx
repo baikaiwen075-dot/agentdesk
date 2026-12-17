@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FolderPlus, GitFork, Play, Plus, Save, Sparkles, Trash2, Workflow } from 'lucide-react';
 import { PlanSpecSchema, type SubTaskSpec } from '@agentdesk/shared';
 import {
-  AutomationFields, AutoReviewSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PrivacyHint, ProfileSelect, ProviderSelect,
+  AutomationFields, AutoReviewSelect, emptyExecution, executionOptions, ExecutionSettings, paths, PermissionModeBar, PrivacyHint, ProfileSelect, ProviderSelect,
 } from '../components/TaskFields';
 import { Empty, Field, Loading, Notice, PageHeader } from '../components/ui';
 import type { AutomationOptions, Plan } from '../lib/api';
@@ -150,6 +150,8 @@ export function PlanStudioView({ register, done }: { register: () => void; done:
       <section className="panel stack p-5">
         <h2>执行设置</h2>
         <small>所有子任务共用下列设置，不随草稿保存。记忆开关也适用于 AI 生成规划。</small>
+        <PermissionModeBar value={execution.permissionMode ?? project.permissionMode ?? 'review'}
+          change={permissionMode => setExecution({ ...execution, permissionMode })}/>
         <ExecutionSettings value={execution} change={setExecution}/>
         <AutoReviewSelect value={autoReviewProviderId} change={setReviewer}/>
         <AutomationFields value={automation} change={setAutomation} defaults={project}/>

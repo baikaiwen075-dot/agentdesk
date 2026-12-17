@@ -73,7 +73,7 @@ function ProbeCards({ children }: { children: React.ReactNode }) {
         </div>
         <MetricTiles items={[['层级', provider.tier], ['传输', provider.acp.transport], ['计费', provider.defaults.billingMode]]}/>
         {result && <details><summary>探测详情</summary>
-          <pre>{[result.version, result.executablePath, result.diagnostic].filter(Boolean).join('\\n') || '无额外信息'}</pre>
+          <pre>{[result.version, result.executablePath, result.diagnostic].filter(Boolean).join('\n') || '无额外信息'}</pre>
         </details>}
         <div className="entity-actions">
           <button className="ghost" aria-label={'探测 ' + provider.id} disabled={busy}

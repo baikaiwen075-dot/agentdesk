@@ -209,8 +209,20 @@ export function registerApi(app: FastifyInstance, {
   app.put('/briefings/telegram', async req => {
     const body = SaveTelegramConfigSchema.parse(req.body);
     if (body.botToken) setManagedSecret('TELEGRAM_BOT_TOKEN', body.botToken);
-    if (!resolveSecret('TELEGRAM_BOT_TOKEN')) {
+    const hasBotToken = Boolean(resolveSecret('TELEGRAM_BOT_TOKEN'));
+    if (body.enabled && !hasBotToken) {
       throw new AgentDeskError('INVALID_INPUT', '请先填写 Telegram Bot Token（从 @BotFather 获取）');
+    }
+    if (!body.enabled && (!body.chatId || !hasBotToken)) {
+      const existing = store.getBriefingWebhook();
+      if (existing?.kind === 'telegram') {
+        if (body.chatId) {
+          store.setBriefingWebhook({ enabled: false, kind: 'telegram', url: telegramUrl, telegramChatId: body.chatId });
+        } else {
+          store.deleteBriefingWebhook();
+        }
+      }
+      return TelegramConfigSchema.parse({ enabled: false, chatId: body.chatId, hasBotToken });
     }
     store.setBriefingWebhook({
       enabled: body.enabled,
@@ -218,7 +230,7 @@ export function registerApi(app: FastifyInstance, {
       url: telegramUrl,
       telegramChatId: body.chatId,
     });
-    return TelegramConfigSchema.parse({ enabled: body.enabled, chatId: body.chatId, hasBotToken: true });
+    return TelegramConfigSchema.parse({ enabled: body.enabled, chatId: body.chatId, hasBotToken });
   });
   action('/briefings/telegram/test', 200, req => {
     const body = TestTelegramConfigSchema.parse(req.body);
@@ -311,10 +323,7 @@ export function registerApi(app: FastifyInstance, {
     }, { dispatch: true, background: 'task' });
   }
   action('/tasks/:id/review/translate', 200, async req => {
-    const { providerId, nodeId: target } = z.object({
-      providerId: text.optional(), nodeId: ProjectSchema.shape.defaultNodeId,
-    }).strict().default({}).parse(req.body);
-    if (target && target !== nodeId) return orchestrator.probeNodeProviders(target, providerId);
+    const { providerId } = z.object({ providerId: text.optional() }).strict().default({}).parse(req.body);
     return taskView(await orchestrator.translateTaskReview(pathId(req), providerId));
   }, { dispatch: true, background: 'task' });
   action('/tasks/:id/merge', 200, async req => {
