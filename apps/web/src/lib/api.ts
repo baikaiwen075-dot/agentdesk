@@ -87,7 +87,7 @@ export interface Summary extends CostSummary {
   byTask: Record<string, CostSummary>;
   byProvider: Record<string, CostSummary>;
 }
-type UsageFilter = { projectId?: string; providerId?: string; taskId?: string };
+type UsageFilter = { projectId?: string; providerId?: string; taskId?: string; since?: string; limit?: number };
 type Issue = { path: (string | number)[]; code: string };
 type Operation<T> = OperationProgress & {
   result?: T; httpStatus?: number; error?: { message: string; code: string; issues?: Issue[] };

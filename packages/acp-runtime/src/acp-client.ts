@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { Socket } from 'node:net';
 import type { JsonValue } from '@agentdesk/shared';
 import { runWithTimeout, type ExecutionOptions } from './execution.js';
 import { killProcessTree, spawnSafeProcess, type SpawnOptions } from './spawner.js';
@@ -9,6 +10,7 @@ export interface AcpClientOptions extends ExecutionOptions {
   args?: readonly string[];
   spawnOptions?: SpawnOptions;
   onDiagnostic?: (message: string) => void;
+  onExit?: () => void;
   onUpdate?: (params: Fields) => void;
   onPermissionRequest?: (params: Fields) => Promise<'allow' | 'deny' | 'cancelled'>;
   handshakeTimeoutMs?: number;
@@ -34,15 +36,31 @@ export class AcpClient {
   private nextId = 1;
   private failure?: Error;
   private closing?: Promise<void>;
+  private exitNotified = false;
+  private readonly options: AcpClientOptions;
   private capabilities: Fields = {};
 
   get peerCapabilities(): Readonly<Fields> { return this.capabilities; }
 
-  constructor(private readonly options: AcpClientOptions) {
-    const child = this.child = spawnSafeProcess(options.command, options.args, options.spawnOptions);
+  get isAlive(): boolean {
+    return !this.failure && !this.closing && this.child.exitCode === null && this.child.signalCode === null;
+  }
+
+  setIdle(idle: boolean): void {
+    const method = idle ? 'unref' : 'ref';
+    this.child[method]();
+    for (const pipe of [this.child.stdin, this.child.stdout, this.child.stderr]) {
+      if (pipe instanceof Socket) pipe[method]();
+    }
+  }
+
+  constructor({ spawnOptions, ...options }: AcpClientOptions) {
+    this.options = options;
+    const child = this.child = spawnSafeProcess(options.command, options.args, spawnOptions);
     child.once('error', (error) => this.fail(error));
     child.stdin.on('error', (error) => this.fail(error));
     // 'exit' can precede the last JSON-RPC line (including an unterminated final line).
+    child.once('exit', () => this.notifyExit());
     child.once('close', (code, signal) => this.fail(new Error('ACP process exited: ' + (signal ?? code))));
     readLines(child.stderr, (line) => options.onDiagnostic?.(line));
     readLines(child.stdout, (line) => {
@@ -102,6 +120,12 @@ export class AcpClient {
     return this.closing ??= killProcessTree(this.child);
   }
 
+  private notifyExit(): void {
+    if (this.exitNotified) return;
+    this.exitNotified = true;
+    try { this.options.onExit?.(); } catch { /* Observers cannot interrupt teardown. */ }
+  }
+
   private fail(error: Error): void {
     this.failure ??= error;
     for (const pending of this.pending.values()) {
@@ -109,6 +133,7 @@ export class AcpClient {
       pending.reject(error);
     }
     this.pending.clear();
+    this.notifyExit();
   }
 
   private send(message: Fields): void {

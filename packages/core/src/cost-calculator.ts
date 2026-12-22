@@ -238,10 +238,7 @@ export function buildTelemetryInsights(
     return true;
   });
   const allTasks = heatmapTasks.filter(t => inWindow(t.updatedAt));
-  const heatmapUsage = store.listUsageRecords({ projectId: filter.projectId, providerId: filter.providerId }).filter(r => {
-    if (querySinceMs !== undefined && Date.parse(r.recordedAt) < querySinceMs) return false;
-    return true;
-  });
+  const heatmapUsage = store.listUsageRecords({ projectId: filter.projectId, providerId: filter.providerId, since: querySinceIso });
   const sessions = store.listAllSessions({ projectId: filter.projectId, providerId: filter.providerId, since: sinceIso });
   const heatmapToolEvents = store.listToolEvents({ projectId: filter.projectId, providerId: filter.providerId, since: querySinceIso });
 

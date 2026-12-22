@@ -1,10 +1,13 @@
-import { execFile, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { Socket } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { inheritedEnvironment, UTF8_PROCESS_ENV } from '@agentdesk/shared';
+import { readLines } from './wire.js';
 
 const execute = promisify(execFile);
 const system32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+const powershell = join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
 interface Lifetime { startedAt: number; exitedAt?: number }
 const lifetimes = new WeakMap<ChildProcess, Lifetime>();
@@ -75,7 +78,10 @@ public static class AgentDeskTree {
           // Retain a process handle through termination, not just a reusable PID.
           var pinned = process.Handle;
           var time = process.StartTime.ToUniversalTime();
-          if (time < started[ids[i]] || (i == 0 && end != 0 && time >= last)) continue;
+          if (time < started[ids[i]] || (i == 0 && end != 0 && time >= last)) {
+            process.Dispose();
+            continue;
+          }
           started[child] = time;
           ids.Add(child);
           processes.Add(process);
@@ -93,8 +99,105 @@ public static class AgentDeskTree {
   }
 }
 '@
+`;
+
+const oneShot = snapshot + `
 [AgentDeskTree]::Terminate([uint32]$env:AGENTDESK_ROOT_PID, [long]$env:AGENTDESK_START, [long]$env:AGENTDESK_END)
 `;
+
+const workerLoop = snapshot + String.raw`
+[Console]::WriteLine('READY')
+while ($null -ne ($line = [Console]::ReadLine())) {
+  if ($line -notmatch '^([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$') { break }
+  $request = $Matches[1]
+  try {
+    [AgentDeskTree]::Terminate([uint32]$Matches[2], [long]$Matches[3], [long]$Matches[4])
+    [Console]::WriteLine('OK ' + $request)
+  } catch {
+    $message = $_.Exception.Message -replace '[^a-zA-Z0-9 ._-]', '?'
+    [Console]::WriteLine('ERR ' + $request + ' ' + $message)
+  }
+}
+`;
+
+let worker: TreeWorker | undefined;
+let queue = Promise.resolve();
+let requestId = 0;
+
+class TreeWorker {
+  private readonly child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', workerLoop], {
+    shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...inheritedEnvironment(process.env), ...UTF8_PROCESS_ENV },
+  });
+  private ready = false;
+  private idle?: NodeJS.Timeout;
+  private pending?: { id: number; send: () => void; finish: (error?: Error) => void };
+
+  constructor() {
+    const { child } = this;
+    child.unref();
+    for (const pipe of [child.stdin, child.stdout, child.stderr]) {
+      if (pipe instanceof Socket) pipe.unref();
+      pipe.on('error', this.stop);
+    }
+    child.stderr.resume();
+    child.once('error', this.stop);
+    child.once('exit', () => this.stop());
+    process.once('exit', this.shutdown);
+    readLines(child.stdout, line => {
+      const request = this.pending;
+      if (!this.ready && line === 'READY') {
+        this.ready = true;
+        request?.send();
+      } else if (request && line === 'OK ' + request.id) {
+        request.finish();
+      } else if (request && line.startsWith('ERR ' + request.id + ' ')) {
+        this.stop(new Error(line));
+      }
+    });
+  }
+
+  private readonly shutdown = () => this.stop();
+  private readonly stop = (error = new Error('Process tree worker stopped')) => {
+    if (worker === this) worker = undefined;
+    process.removeListener('exit', this.shutdown);
+    clearTimeout(this.idle);
+    this.pending?.finish(error);
+    if (!this.child.killed && this.child.exitCode === null && this.child.signalCode === null) this.child.kill();
+  };
+
+  private setIdle(idle: boolean) {
+    const method = idle ? 'unref' : 'ref';
+    this.child[method]();
+    for (const pipe of [this.child.stdin, this.child.stdout, this.child.stderr]) {
+      if (pipe instanceof Socket) pipe[method]();
+    }
+  }
+
+  terminate(pid: number, start: number, end: number) {
+    const id = ++requestId;
+    const fields = [id, pid, start, end];
+    if (!fields.every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error('Invalid process tree request');
+    clearTimeout(this.idle);
+    this.setIdle(false);
+    return new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => this.stop(new Error('Process tree worker timed out')), 10_000);
+      const send = () => this.child.stdin.write(fields.join(' ') + '\n', 'ascii');
+      this.pending = {
+        id, send,
+        finish: error => {
+          clearTimeout(deadline);
+          this.pending = undefined;
+          this.setIdle(true);
+          if (error) return reject(error);
+          this.idle = setTimeout(this.shutdown, 20_000).unref();
+          resolve();
+        },
+      };
+      if (this.ready) send();
+    });
+  }
+}
 
 export async function killWindowsTree(child: ChildProcess, pid: number, exited: () => boolean): Promise<void> {
   const opts = {
@@ -109,11 +212,22 @@ export async function killWindowsTree(child: ChildProcess, pid: number, exited: 
   }
   const lifetime = lifetimes.get(child);
   if (exited() && !lifetime) return;
-  const powershell = join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', snapshot], {
-    ...opts, env: {
-      ...opts.env, AGENTDESK_ROOT_PID: String(pid), AGENTDESK_START: String(lifetime?.startedAt ?? 0),
-      AGENTDESK_END: String(lifetime?.exitedAt ?? 0),
-    },
+  const request = queue.then(async () => {
+    if (lifetime) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await (worker ??= new TreeWorker()).terminate(pid, lifetime.startedAt, lifetime.exitedAt ?? 0);
+          return;
+        } catch { /* A failed worker resets itself. Retry once, then use the standalone snapshot. */ }
+      }
+    }
+    await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', oneShot], {
+      ...opts, env: {
+        ...opts.env, AGENTDESK_ROOT_PID: String(pid), AGENTDESK_START: String(lifetime?.startedAt ?? 0),
+        AGENTDESK_END: String(lifetime?.exitedAt ?? 0),
+      },
+    });
   });
+  queue = request.catch(() => {});
+  return request;
 }

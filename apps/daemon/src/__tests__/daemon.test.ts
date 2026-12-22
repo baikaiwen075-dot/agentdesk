@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentDeskStore } from '@agentdesk/core';
+import * as compiler from '@agentdesk/config-compiler';
 import { generateAccessToken, hashToken } from '@agentdesk/relay-protocol';
 import { RelayMessageSchema, type PermissionRequest } from '@agentdesk/shared';
 import { contributor, decision, mock, reviewer, subtask } from '../../../../packages/core/src/__tests__/fixtures.js';
@@ -13,6 +14,59 @@ import { createDaemonServer, relayConfig, relayFromEnv } from '../index.js';
 
 const timeout = { timeout: 20_000, interval: 50 };
 const providers = [mock, reviewer, contributor];
+
+describe('bounded telemetry and asset snapshots', () => {
+  it('returns the latest usage rows within the requested interval in chronological order', async () => {
+    const dataDir = temporaryDirectory();
+    const app = await createDaemonServer({ providers: [], dataDir, schedulerIntervalMs: 0 });
+    try {
+      const { store } = app;
+      const projectId = store.createProject({ name: 'Usage', repoPath: dataDir }).id;
+      const taskId = store.createTask({ projectId, title: 'usage', prompt: 'test', providerId: mock.id }).id;
+      const sessionId = store.createSession({ taskId, providerId: mock.id, nodeId: 'local-win', worktreePath: dataDir }).id;
+      const times = [1, 2, 3, 4].map(day => '2026-12-0' + day + 'T00:00:00.000Z');
+      for (const recordedAt of times) store.recordUsage({
+        projectId, taskId, sessionId, providerId: mock.id, billingMode: 'api', recordedAt,
+        usage: { inputTokens: 1, outputTokens: 2 },
+      });
+      const usage = (query: string) => app.inject('/api/v1/telemetry/usage?' + query);
+      expect((await usage('since=' + times[1] + '&limit=2')).json()).toMatchObject([
+        { recordedAt: times[2] }, { recordedAt: times[3] },
+      ]);
+      expect((await usage('since=' + times[3] + '&limit=2000')).json()).toHaveLength(1);
+      expect((await usage('since=2026-12-04T08:00:00%2B08:00&limit=1')).json()).toHaveLength(1);
+      for (const query of ['since=no', 'limit=0', 'limit=2001', 'limit=1.5']) {
+        expect((await usage(query)).statusCode).toBe(400);
+      }
+    } finally { await app.close(); }
+  });
+
+  it('reuses unchanged assets and reloads after PUT, DELETE and external skill edits', async () => {
+    const dataDir = temporaryDirectory();
+    const app = await createDaemonServer({ providers: [], dataDir, schedulerIntervalMs: 0 });
+    const load = vi.spyOn(compiler, 'loadAssetLibrary');
+    const assets = async () => (await app.inject('/api/v1/assets')).json();
+    const url = '/api/v1/assets/rules/example';
+    try {
+      expect((await assets()).rules).toEqual([]);
+      await assets();
+      expect(load).toHaveBeenCalledTimes(1);
+      for (const content of ['first', 'other']) {
+        expect((await app.inject({ method: 'PUT', url, payload: { name: 'Test', content } })).statusCode).toBe(200);
+        expect((await assets()).rules).toMatchObject([{ id: 'example', content }]);
+      }
+      expect((await app.inject({ method: 'DELETE', url })).statusCode).toBe(204);
+      expect((await assets()).rules).toEqual([]);
+      const file = join(dataDir, 'assets', 'skills', 'example', 'SKILL.md');
+      write(file, '# Initial');
+      expect((await assets()).skills[0].name).toBe('Initial');
+      write(file, '# Updated skill');
+      expect((await assets()).skills[0].name).toBe('Updated skill');
+      await assets();
+      expect(load).toHaveBeenCalledTimes(6);
+    } finally { load.mockRestore(); await app.close(); }
+  });
+});
 
 describe('department packs and artifact routes', () => {
   it('installs idempotently, preserves customized MCPs and exposes archived output over REST', async () => {
@@ -743,7 +797,14 @@ describe('AgentDesk local daemon', () => {
             event.kind === 'message' && event.text === 'resolved MCP secret')).toBe(true);
           for (const name of ['.mcp.json', 'AGENTS.md', '.agents/skills/docs']) expect(existsSync(join(path, name))).toBe(false);
           expect(existsSync(exclude)).toBe(false);
-          expect(readdirSync(join(root, 'runtime'))).toEqual([]);
+          const runtime = join(root, 'runtime');
+          const parked = readdirSync(runtime);
+          expect(parked).toHaveLength(app.orchestrator.getWarmPoolStats().size);
+          for (const dir of parked) {
+            for (const file of readdirSync(join(runtime, dir))) {
+              expect(readFileSync(join(runtime, dir, file), 'utf8')).not.toContain('fixture-value');
+            }
+          }
           if (expected === 'reviewing') {
             expect((await app.orchestrator.getTaskDiff(id)).patch).toContain('+written');
             await app.orchestrator.mergeTask(id, { strategy: 'squash', cleanup: false });
@@ -752,6 +813,7 @@ describe('AgentDesk local daemon', () => {
           }
         }
       } finally { await app.close(); }
+      expect(readdirSync(join(root, 'runtime'))).toEqual([]);
     } finally { vi.unstubAllEnvs(); }
   }, 60_000);
 
@@ -971,7 +1033,8 @@ describe('AgentDesk local daemon', () => {
       });
       expect(submit.statusCode).toBe(202);
       const taskId = submit.json<{ id: string }>().id;
-      await vi.waitUntil(() => app.orchestrator.permissionGate.listPending(taskId).length === 1, timeout);
+      const pending = () => app.orchestrator.permissionGate.listPending().filter(r => r.taskId === taskId);
+      await vi.waitUntil(() => pending().length === 1, timeout);
       // Out-of-scope write must NOT be silently auto-approved when switching to 'auto'.
       const autoPatched = await app.inject({
         method: 'PATCH', url: '/api/v1/tasks/' + taskId,
@@ -979,7 +1042,7 @@ describe('AgentDesk local daemon', () => {
       });
       expect(autoPatched.statusCode).toBe(200);
       expect(autoPatched.json().permissionMode).toBe('auto');
-      expect(app.orchestrator.permissionGate.listPending(taskId).length).toBe(1);
+      expect(pending()).toHaveLength(1);
       // Switching to 'full_access' unblocks non-blocked pending requests.
       const patched = await app.inject({
         method: 'PATCH', url: '/api/v1/tasks/' + taskId,
@@ -987,7 +1050,7 @@ describe('AgentDesk local daemon', () => {
       });
       expect(patched.statusCode).toBe(200);
       expect(patched.json().permissionMode).toBe('full_access');
-      await vi.waitUntil(() => app.orchestrator.permissionGate.listPending(taskId).length === 0, timeout);
+      await vi.waitUntil(() => pending().length === 0, timeout);
 
       // Review translation route rejects stray nodeId instead of probing providers
       expect((await app.inject({

@@ -72,6 +72,35 @@ const push = (frame: Push) => parseFrame(JSON.stringify(frame));
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+it('renders telemetry and merged timeline chunks consistently without warnings or input mutation', async () => {
+  const errors = vi.spyOn(console, 'error');
+  const warnings = vi.spyOn(console, 'warn');
+  const resources = vi.spyOn(deskHooks, 'useResource').mockReturnValue({ loading: true, reload: vi.fn() });
+  const events: AgentEvent[] = [event, { ...event, text: '世界' }, { ...event, channel: 'thought', text: '思考' }];
+  const api = createApi();
+  const usage = vi.spyOn(api, 'usage').mockResolvedValue([]);
+  vi.spyOn(api, 'insights').mockImplementation(vi.fn());
+  function View() {
+    const base = useDeskModel('');
+    const state = { ...base.state, tasks: [task], projects: [project], events: { [task.id]: events } };
+    return createElement(DeskContext.Provider, { value: { ...base, api, state } },
+      createElement(TelemetryNodesView), createElement(TaskInspector, { task }));
+  }
+  try {
+    const html = renderToStaticMarkup(createElement(View));
+    expect(html).toContain('你好世界');
+    expect(html).toContain('思考过程');
+    expect(html).toContain('上下文与产线洞察');
+    expect(renderToStaticMarkup(createElement(View))).toBe(html);
+    expect(events[0]).toMatchObject({ text: '你好' });
+    const resource = resources.mock.calls.find(([key]) => key.startsWith('telemetry:'))!;
+    await resource[1]();
+    expect(usage).toHaveBeenCalledWith(expect.objectContaining({ limit: 200, since: expect.stringMatching(/T.*Z$/) }));
+    expect(errors).not.toHaveBeenCalled();
+    expect(warnings).not.toHaveBeenCalled();
+  } finally { resources.mockRestore(); errors.mockRestore(); warnings.mockRestore(); }
+});
+
 describe('MCP connection and import', () => {
   it('round-trips long Windows argv and rejects reserved keys and embedded credentials', () => {
     const config = { command: 'C:\\Program Files\\node.exe', args: ['x ' + '\\'.repeat(32_000), 'a\\"b', '', '中文'] };

@@ -31,7 +31,7 @@ function asset<T>(collection: ReadonlyMap<string, T>, id: string, kind: string):
   return value;
 }
 
-function resolveServer(server: McpServerConfig, resolver: CompileOptions['resolveSecret']): McpServerConfig {
+export function resolveServer(server: McpServerConfig, resolver: CompileOptions['resolveSecret']): McpServerConfig {
   const text = (value: string) => resolveSecretTemplates(value, resolver);
   const map = (values: Record<string, string>) => Object.fromEntries(Object.entries(values).map(([k, v]) => [k, text(v)]));
   if (server.transport === 'stdio') {

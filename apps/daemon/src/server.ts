@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import websocket from '@fastify/websocket';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import { loadProviderManifests, probeAllProviders } from '@agentdesk/acp-runtime';
-import { loadAssetLibrary, SecretStore, writePrivateFile } from '@agentdesk/config-compiler';
+import { loadAssetLibrary, SecretStore, writePrivateFile, type AssetLibrary } from '@agentdesk/config-compiler';
 import { generateAccessToken, hashToken, RELAY_CLOSE_CODES, verifyTokenHash } from '@agentdesk/relay-protocol';
 import { AgentDeskOrchestrator, AgentDeskStore, type OrchestratorOptions } from '@agentdesk/core';
 import {
@@ -92,6 +92,31 @@ function daemonDigest(host: string, token?: string, hash?: string) {
   }
 }
 
+function assetSignature(root: string) {
+  const snapshot: unknown[] = [];
+  const inspect = (path: string) => {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    snapshot.push([path, stat?.mtimeMs, stat?.size, stat?.ino]);
+    return stat;
+  };
+  for (const group of ['', 'rules', 'skills', 'mcps', 'profiles']) {
+    const dir = join(root, group);
+    if (!inspect(dir)?.isDirectory()) continue;
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (group === '') snapshot.push(name);
+      else if (inspect(path)?.isDirectory() && group === 'skills') inspect(join(path, 'SKILL.md'));
+    }
+  }
+  return JSON.stringify(snapshot);
+}
+
+function defaultPoolTtl() {
+  const value = process.env.AGENTDESK_WARM_POOL_TTL_MS?.trim();
+  const ms = value && /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(ms) && ms <= 2_147_483_647 ? ms : 5 * 60_000;
+}
+
 export async function createDaemonServer(options: DaemonOptions = {}) {
   const { relay = relayFromEnv(), authToken = process.env.AGENTDESK_DAEMON_AUTH_TOKEN, authTokenHash, ...localOptions } = options;
   const host = options.host === '[::1]' ? '::1' : options.host ?? '127.0.0.1';
@@ -104,13 +129,22 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const secrets = takeSecrets(dataDir);
   const resolveSecret = (name: string) => secrets.get(name) ?? options.resolveSecret?.(name);
   const assetsDir = resolve(options.assetsDir ?? join(dataDir, 'assets'));
+  let cached: { signature: string; library: AssetLibrary } | undefined;
+  const invalidateAssets = () => { cached = undefined; };
+  const getAssetLibrary = () => {
+    const signature = assetSignature(assetsDir);
+    if (cached?.signature !== signature) cached = { signature, library: loadAssetLibrary({ globalDir: assetsDir }) };
+    return cached.library;
+  };
   const providers = options.providers ?? await loadProviderManifests(options.providersDir
     ?? fileURLToPath(new URL('../../../providers/', import.meta.url)));
   const store = options.store ?? new AgentDeskStore(options.dbPath ?? join(dataDir, 'agentdesk.db'));
   const orchestrator = new AgentDeskOrchestrator({
     ...localOptions, store, providers, nodeId, runtimeDir: options.runtimeDir ?? join(dataDir, 'runtime'),
     resolveSecret,
-    library: () => loadAssetLibrary({ globalDir: assetsDir }),
+    library: getAssetLibrary,
+    warmPoolTtlMs: options.warmPoolTtlMs ?? defaultPoolTtl(),
+    warmPoolMaxSize: options.warmPoolMaxSize ?? 3,
   });
 
   const app = Fastify();
@@ -267,7 +301,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   });
 
   await app.register(async (api) => registerApi(api, {
-    orchestrator, providers, probeLocal, nodeId, assetsDir,
+    orchestrator, providers, probeLocal, nodeId, assetsDir, getAssetLibrary, invalidateAssets,
     resolveSecret, setManagedSecret: secrets.set,
     currentNode: () => currentNode, canDispatch: () => failures < failureLimit,
     onProgress: operation => {

@@ -4,6 +4,7 @@ export * from './permission-gate.js';
 export * from './store.js';
 export * from './cost-calculator.js';
 export * from './orchestrator.js';
+export * from './warm-pool.js';
 export * from './plans.js';
 export * from './briefings.js';
 export * from './collectors.js';

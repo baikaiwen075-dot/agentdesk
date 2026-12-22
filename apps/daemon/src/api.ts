@@ -9,7 +9,7 @@ import {
   type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProbeResult, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec } from '@agentdesk/acp-runtime';
-import { deleteAsset, installDepartment, discoverLocalMcpServers, loadAssetLibrary, saveAsset } from '@agentdesk/config-compiler';
+import { deleteAsset, installDepartment, discoverLocalMcpServers, saveAsset, type AssetLibrary } from '@agentdesk/config-compiler';
 import {
   AdoptRaceSchema, CreatePlanSchema, DispatchPlanSchema, DispatchRaceSchema, DispatchTaskSchema,
   FollowUpSchema, GeneratePlanSchema, MergeTaskSchema, NewProjectSchema,
@@ -59,7 +59,12 @@ const memoryFilter = MemoryQuerySchema.extend({
   globalOnly: queryFlag, pinned: queryFlag, includeArchived: queryFlag,
   limit: z.string().regex(/^\d+$/).transform(Number).pipe(MemoryQuerySchema.shape.limit).optional(),
 });
-const usageFilter = projectFilter.merge(taskFilter).extend({ providerId: text.optional() }).strict();
+const usageFilter = projectFilter.merge(taskFilter).extend({
+  providerId: text.optional(),
+  since: z.string().datetime({ offset: true }).refine(s => Number.isFinite(Date.parse(s)))
+    .transform(s => new Date(s).toISOString()).optional(),
+  limit: z.coerce.number().int().min(1).max(2000).optional(),
+}).strict();
 const insightsFilter = projectFilter.extend({
   providerId: text.optional(),
   days: z.coerce.number().int().min(0).max(365).optional(),
@@ -76,6 +81,8 @@ interface ApiOptions {
   probeLocal: (selected: readonly ProviderManifest[]) => Promise<Record<string, ProbeResult>>;
   nodeId: NodeDescriptor['id'];
   assetsDir: string;
+  getAssetLibrary: () => AssetLibrary;
+  invalidateAssets: () => void;
   resolveSecret: (name: string) => string | undefined;
   setManagedSecret: (name: string, value: string) => void;
   currentNode: () => NodeDescriptor;
@@ -85,6 +92,7 @@ interface ApiOptions {
 
 export function registerApi(app: FastifyInstance, {
   orchestrator, providers, probeLocal, nodeId, assetsDir, resolveSecret, setManagedSecret, currentNode, canDispatch, onProgress,
+  getAssetLibrary, invalidateAssets,
 }: ApiOptions) {
   const { store } = orchestrator;
   const taskView = orchestrator.taskView.bind(orchestrator);
@@ -350,10 +358,12 @@ export function registerApi(app: FastifyInstance, {
 
   action('/departments/:id/install', 200, req => {
     empty.parse(req.body);
-    return installDepartment(assetsDir, pathId(req));
+    const result = installDepartment(assetsDir, pathId(req));
+    invalidateAssets();
+    return result;
   });
   app.get('/assets', async () => {
-    const library = loadAssetLibrary({ globalDir: assetsDir });
+    const library = getAssetLibrary();
     return {
       rules: [...library.rules.values()], skills: [...library.skills.values()],
       // Older libraries may contain literal secrets. Keep those files local and
@@ -376,11 +386,14 @@ export function registerApi(app: FastifyInstance, {
       const id = pathId(req);
       const body = z.record(z.unknown()).parse(req.body);
       const { createOnly } = z.object({ createOnly: z.literal('1').optional() }).strict().parse(req.query);
-      return saveAsset(assetsDir, group, id, { id, ...body }, !!createOnly);
+      const saved = saveAsset(assetsDir, group, id, { id, ...body }, !!createOnly);
+      invalidateAssets();
+      return saved;
     });
     app.delete(path, async (req, reply) => {
       empty.parse(req.body);
       deleteAsset(assetsDir, group, pathId(req));
+      invalidateAssets();
       return reply.code(204).send();
     });
   }

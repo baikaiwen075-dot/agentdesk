@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
   BriefingRecordSchema, BriefingWebhookConfigSchema, ScheduleSchema, type StoredBriefing, type StoredSchedule,
@@ -14,10 +14,19 @@ import {
   type PermissionRequest, type PlanSpec, type Project,
 } from '@agentdesk/shared';
 
+const telemetryIndexes = `
+  CREATE INDEX IF NOT EXISTS events_by_kind_seq ON task_events(kind, seq DESC);
+  CREATE INDEX IF NOT EXISTS usage_by_recorded ON usage_records(recorded_at DESC, project_id, provider_id);
+  CREATE INDEX IF NOT EXISTS sessions_by_started ON sessions(started_at DESC, provider_id);
+`;
+
 const schema = `
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
   PRAGMA foreign_keys = ON;
   PRAGMA busy_timeout = 5000;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
   CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, repo_path TEXT NOT NULL, default_branch TEXT NOT NULL,
     data_policy TEXT NOT NULL, worktree_root TEXT, hooks_json TEXT, created_at TEXT NOT NULL
@@ -109,6 +118,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS pending_approvals ON approvals(task_id) WHERE decision_json IS NULL;
   CREATE INDEX IF NOT EXISTS usage_by_task ON usage_records(task_id);
   CREATE INDEX IF NOT EXISTS usage_by_project ON usage_records(project_id);
+  ${telemetryIndexes}
 `;
 
 const timestamp = z.string().datetime({ offset: true });
@@ -138,7 +148,35 @@ export type StoredApproval = z.infer<typeof approvalSchema>;
 export type StoredUsageRecord = z.infer<typeof usageSchema>;
 export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
 export interface StoredTaskEvent { seq: number; event: AgentEvent }
-export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
+export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string; since?: string; limit?: number }
+
+// Only static SQL predicates are supplied by callers. Filter values are always bound.
+function predicates(filters: Record<string, string | undefined>) {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  for (const [clause, value] of Object.entries(filters)) {
+    if (value === undefined) continue;
+    clauses.push(clause);
+    params.push(value);
+  }
+  return { clauses, params };
+}
+
+type ToolEvent = Extract<AgentEvent, { kind: 'tool_call' | 'tool_result' }>;
+
+// appendEvent validated the entire JSON payload. Check the envelope here without
+// walking potentially large nested tool inputs and outputs again.
+function toolEvent(row: Row): ToolEvent {
+  const event: unknown = JSON.parse(String(row.event_json));
+  if (event && typeof event === 'object' && 'kind' in event && event.kind === row.kind
+    && 'taskId' in event && event.taskId === row.task_id && 'timestamp' in event && event.timestamp === row.timestamp
+    && 'sessionId' in event && typeof event.sessionId === 'string' && 'callId' in event && typeof event.callId === 'string'
+    && ((event.kind === 'tool_call' && 'name' in event && typeof event.name === 'string' && 'input' in event)
+      || (event.kind === 'tool_result' && 'isError' in event && typeof event.isError === 'boolean' && 'output' in event))) {
+    return event as ToolEvent;
+  }
+  throw new Error('Invalid stored tool event');
+}
 type TaskPatch = Partial<Pick<StoredTask, 'department' | 'permissionMode' | 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
   | 'title' | 'prompt' | 'useMemory' | 'roleProfileId' | 'writeScope' | 'verifyCommand' | 'budgetLimitUsd'
   | 'autoReviewLoop' | 'autoReviewMaxRounds' | 'autoReviewRound' | 'fallbackProviderIds' | 'verificationStatus'
@@ -169,6 +207,7 @@ export function required<T>(value: T | undefined, resource: string): T {
 
 export class AgentDeskStore {
   private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
 
   constructor(path = ':memory:') {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -209,6 +248,7 @@ export class AgentDeskStore {
       if (!columns.has('context_used')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_used INTEGER');
       if (!columns.has('context_size')) this.db.exec('ALTER TABLE usage_records ADD COLUMN context_size INTEGER');
       if (!columns.has('direct_cost_usd')) this.db.exec('ALTER TABLE usage_records ADD COLUMN direct_cost_usd REAL');
+      this.db.exec(telemetryIndexes);
     });
   }
 
@@ -258,7 +298,19 @@ export class AgentDeskStore {
     }
   }
 
-  close(): void { if (this.db.isOpen) this.db.close(); }
+  close(): void {
+    this.statements.clear();
+    if (this.db.isOpen) this.db.close();
+  }
+
+  private prepare(sql: string) {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
 
   transaction<T>(work: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
@@ -274,7 +326,7 @@ export class AgentDeskStore {
 
   private run(sql: string, ...params: (SQLInputValue | undefined)[]) {
     try {
-      return this.db.prepare(sql).run(...params.map((value) => value ?? null));
+      return this.prepare(sql).run(...params.map((value) => value ?? null));
     } catch (error) {
       if (error instanceof Error && /UNIQUE constraint failed/.test(error.message)) {
         throw new AgentDeskError('INVALID_STATE', 'Duplicate identifier', { cause: error });
@@ -287,12 +339,12 @@ export class AgentDeskStore {
   }
 
   private one<T>(parser: { parse(input: unknown): T }, sql: string, id: string): T | undefined {
-    const row = this.db.prepare(sql).get(id);
+    const row = this.prepare(sql).get(id);
     return row && parser.parse(decode(row));
   }
 
   private many<T>(parser: { parse(input: unknown): T }, sql: string, ...params: SQLInputValue[]): T[] {
-    return this.db.prepare(sql).all(...params).map((row) => parser.parse(decode(row)));
+    return this.prepare(sql).all(...params).map((row) => parser.parse(decode(row)));
   }
 
   createProject(input: z.input<typeof NewProjectSchema>): Project {
@@ -416,7 +468,7 @@ export class AgentDeskStore {
   }
 
   countMemories() {
-    return Number(this.db.prepare('SELECT count(*) AS total FROM memory_entries').get()!.total);
+    return Number(this.prepare('SELECT count(*) AS total FROM memory_entries').get()!.total);
   }
 
   private writeSchedule(s: StoredSchedule, update: boolean) {
@@ -481,7 +533,7 @@ export class AgentDeskStore {
   deleteBriefing(id: string) { return this.run('DELETE FROM briefings WHERE id=?', id).changes === 1; }
 
   getBriefingWebhook() {
-    const row = this.db.prepare("SELECT value_json FROM system_settings WHERE key='briefingWebhook'").get();
+    const row = this.prepare("SELECT value_json FROM system_settings WHERE key='briefingWebhook'").get();
     return row && BriefingWebhookConfigSchema.parse(JSON.parse(String(row.value_json)));
   }
   setBriefingWebhook(input: BriefingWebhookConfig) {
@@ -495,10 +547,12 @@ export class AgentDeskStore {
   }
 
   quotaFallbacks(start: string, end: string, projectId?: string) {
-    return new Set(this.db.prepare(`SELECT DISTINCT e.task_id FROM task_events e JOIN tasks t ON e.task_id=t.id
-      WHERE e.kind='diagnostic' AND e.timestamp BETWEEN ? AND ? AND (? IS NULL OR t.project_id=?)
+    const scoped = projectId !== undefined;
+    return new Set(this.prepare(`SELECT e.task_id FROM task_events e
+      ${scoped ? 'JOIN tasks t ON e.task_id=t.id' : ''}
+      WHERE e.kind='diagnostic' AND e.timestamp BETWEEN ? AND ? ${scoped ? 'AND t.project_id=?' : ''}
       AND json_extract(e.event_json, '$.message') LIKE '%触发限额%切换%'`)
-      .all(start, end, projectId ?? null, projectId ?? null).map(row => String(row.task_id)));
+      .all(start, end, ...(scoped ? [projectId] : [])).map(row => String(row.task_id)));
   }
 
   createPlan(input: PlanSpec, plannerProviderId?: string): StoredPlan {
@@ -527,7 +581,7 @@ export class AgentDeskStore {
   }
 
   refreshPlan(id: string) {
-    const rows = this.db.prepare('SELECT DISTINCT status FROM tasks WHERE plan_id=?').all(id);
+    const rows = this.prepare('SELECT DISTINCT status FROM tasks WHERE plan_id=?').all(id);
     const statuses = new Set(rows.map((row) => taskSchema.shape.status.parse(row.status)));
     if (!statuses.size) return;
     const active = statuses.has('queued') || statuses.has('planning') || statuses.has('running') || statuses.has('awaiting_approval');
@@ -592,11 +646,14 @@ export class AgentDeskStore {
     return this.many(sessionSchema, 'SELECT * FROM sessions WHERE task_id=? ORDER BY rowid', taskId);
   }
   listAllSessions(filter: { projectId?: string; providerId?: string; since?: string } = {}) {
-    const { projectId = null, providerId = null, since = null } = filter;
-    return this.db.prepare(`SELECT s.id, s.task_id, t.project_id, s.provider_id, s.started_at, s.ended_at
-      FROM sessions s JOIN tasks t ON s.task_id=t.id
-      WHERE (? IS NULL OR t.project_id=?) AND (? IS NULL OR s.provider_id=?) AND (? IS NULL OR s.started_at>=?)
-      ORDER BY s.rowid`).all(projectId, projectId, providerId, providerId, since, since).map((row) => ({
+    const { clauses, params } = predicates({
+      't.project_id=?': filter.projectId, 's.provider_id=?': filter.providerId, 's.started_at>=?': filter.since,
+    });
+    return this.prepare(`SELECT s.id, s.task_id, t.project_id, s.provider_id, s.started_at, s.ended_at
+      FROM sessions s ${filter.since !== undefined ? 'INDEXED BY sessions_by_started' : ''}
+      JOIN tasks t ON s.task_id=t.id
+      ${clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''}
+      ORDER BY s.rowid`).all(...params).map((row) => ({
       id: String(row.id),
       taskId: String(row.task_id),
       projectId: String(row.project_id),
@@ -606,21 +663,21 @@ export class AgentDeskStore {
     }));
   }
   listToolEvents(filter: { projectId?: string; providerId?: string; since?: string } = {}) {
-    const { projectId = null, providerId = null, since = null } = filter;
-    return this.db.prepare(`SELECT e.task_id, e.kind, e.timestamp, e.event_json
+    const { clauses, params } = predicates({
+      't.project_id=?': filter.projectId, 'COALESCE(s.provider_id, t.provider_id)=?': filter.providerId,
+      'e.timestamp>=?': filter.since,
+    });
+    // SQLite can merge two ordered index walks and stop at the global limit.
+    const byKind = `SELECT e.seq, e.task_id, e.kind, e.timestamp, e.event_json
       FROM task_events e
-      JOIN tasks t ON e.task_id=t.id
-      LEFT JOIN sessions s ON e.session_id=s.id AND e.task_id=s.task_id
-      WHERE e.kind IN ('tool_call', 'tool_result')
-        AND (? IS NULL OR t.project_id=?)
-        AND (? IS NULL OR COALESCE(s.provider_id, t.provider_id)=?)
-        AND (? IS NULL OR e.timestamp>=?)
-      ORDER BY e.seq DESC LIMIT 5000`).all(projectId, projectId, providerId, providerId, since, since).map((row) => ({
-      taskId: String(row.task_id),
-      kind: String(row.kind) as 'tool_call' | 'tool_result',
-      timestamp: String(row.timestamp),
-      event: AgentEventSchema.parse(JSON.parse(String(row.event_json))),
-    })).reverse();
+      ${filter.projectId !== undefined || filter.providerId !== undefined ? 'JOIN tasks t ON e.task_id=t.id' : ''}
+      ${filter.providerId !== undefined ? 'LEFT JOIN sessions s ON e.session_id=s.id AND e.task_id=s.task_id' : ''}
+      WHERE e.kind=? ${clauses.length ? 'AND ' + clauses.join(' AND ') : ''}`;
+    return this.prepare(`${byKind} UNION ALL ${byKind} ORDER BY seq DESC LIMIT 5000`)
+      .all('tool_call', ...params, 'tool_result', ...params).reverse().map(row => {
+        const event = toolEvent(row);
+        return { taskId: event.taskId, kind: event.kind, timestamp: event.timestamp, event };
+      });
   }
   endSession(id: string, exitCode: number): StoredSession {
     this.run('UPDATE sessions SET ended_at=?, exit_code=? WHERE id=?', now(), exitCode, id);
@@ -669,7 +726,7 @@ export class AgentDeskStore {
         if (task.planId) plans.add(task.planId);
       }
       // A crash can also occur between the last task update and the plan refresh.
-      for (const row of this.db.prepare("SELECT id FROM plans WHERE status='running'").all()) plans.add(String(row.id));
+      for (const row of this.prepare("SELECT id FROM plans WHERE status='running'").all()) plans.add(String(row.id));
       for (const id of plans) this.refreshPlan(id);
     });
   }
@@ -697,15 +754,23 @@ export class AgentDeskStore {
   }
 
   taskCostUsd(taskId: string): number {
-    const row = this.db.prepare("SELECT total(estimated_cost_usd) AS cost FROM usage_records WHERE task_id=? AND billing_mode='api'").get(taskId);
+    const row = this.prepare("SELECT total(estimated_cost_usd) AS cost FROM usage_records WHERE task_id=? AND billing_mode='api'").get(taskId);
     return z.number().finite().nonnegative().parse(row?.cost);
   }
 
   listUsageRecords(filter: UsageFilter = {}): StoredUsageRecord[] {
-    const { projectId = null, taskId = null, providerId = null } = filter;
-    const rows = this.db.prepare(`SELECT * FROM usage_records WHERE (? IS NULL OR project_id=?)
-      AND (? IS NULL OR task_id=?) AND (? IS NULL OR provider_id=?) ORDER BY rowid`)
-      .all(projectId, projectId, taskId, taskId, providerId, providerId);
+    const { clauses, params } = predicates({
+      'project_id=?': filter.projectId, 'task_id=?': filter.taskId, 'provider_id=?': filter.providerId,
+      'recorded_at>=?': filter.since,
+    });
+    const { limit } = filter;
+    // ORDER BY rowid otherwise makes SQLite prefer a full scan even for a short time window.
+    const byTime = filter.since !== undefined && filter.taskId === undefined && filter.projectId === undefined;
+    const rows = this.prepare(`SELECT * FROM usage_records ${byTime ? 'INDEXED BY usage_by_recorded' : ''}
+      ${clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''}
+      ORDER BY ${limit === undefined ? 'rowid' : 'recorded_at DESC, rowid DESC LIMIT ?'}`)
+      .all(...params, ...(limit === undefined ? [] : [limit]));
+    if (limit !== undefined) rows.reverse();
     return rows.map((row) => {
       const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, contextUsed, contextSize, directCostUsd, ...rest } = decode(row);
       return usageSchema.parse({ ...rest, usage: {

@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import { killProcessTree } from '@agentdesk/acp-runtime';
-import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
+import { compileWorkspaceConfig, resolveServer, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
 import { allocateFreePort, WorktreeManager } from '@agentdesk/git-worktree';
 import {
   AgentDeskError, assertDataPolicyCompatible, parseReviewVerdictTag, peerNodeId, PrivacyPolicyViolationError,
@@ -27,6 +27,7 @@ import {
 import { assessReviewVerdict } from './review-verdict.js';
 import { inspectRequest } from './guards.js';
 import { AgentSessions, AgentTurnError, isQuotaFailure, type SessionOptions } from './sessions.js';
+import { WarmSessionPool } from './warm-pool.js';
 import {
   required, type AgentDeskStore, type DecisionChannel, type NewProjectSchema, type StoredPlan, type StoredTask,
 } from './store.js';
@@ -97,6 +98,28 @@ interface Assignment {
   profile: RoleProfile;
   library: AssetLibrary;
 }
+
+function configFingerprint(
+  { provider, profile, library }: Assignment, worktreePath: string, brief: string,
+  resolveSecret: (name: string) => string | undefined,
+) {
+  const rules = [...new Set([...library.globalRuleIds, ...profile.ruleIds])].map(id => required(library.rules.get(id), 'Rule'));
+  const skills = profile.skillIds.map(id => {
+    const skill = required(library.skills.get(id), 'Skill');
+    const { mtimeMs, size } = statSync(join(skill.sourceDir, 'SKILL.md'));
+    return { ...skill, mtimeMs, size };
+  });
+  const servers = profile.mcpServerIds.map(id => resolveServer(required(library.mcpServers.get(id), 'MCP'), resolveSecret));
+  return createHash('sha256').update(JSON.stringify({
+    providerId: provider.id, worktreePath, profile, rules, skills, servers, brief,
+  })).digest('hex');
+}
+
+function runtimeCleanup(dir: string) {
+  let pending: Promise<void> | undefined;
+  return () => pending ??= rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 interface Job { controller: AbortController; done: Promise<unknown>; preserveStatus: boolean }
 interface Workspace {
   worktree: WorktreeInfo;
@@ -114,6 +137,7 @@ export class AgentDeskOrchestrator {
   readonly store: AgentDeskStore;
   private readonly worktrees: WorktreeManager;
   private readonly sessions: AgentSessions;
+  private readonly warmPool: WarmSessionPool;
   private readonly jobs = new Map<string, Job>();
   private readonly lastPipelineRuns = new Map<string, {
     mode: CollectorMode; severity: PipelineSeverity; skippedLlm: boolean; durationMs: number; reply: string;
@@ -127,6 +151,7 @@ export class AgentDeskOrchestrator {
   private readonly scheduler: Scheduler;
 
   constructor(private readonly options: OrchestratorOptions) {
+    this.warmPool = new WarmSessionPool({ ttlMs: options.warmPoolTtlMs ?? 0, maxSize: options.warmPoolMaxSize ?? 3 });
     this.remote = options.remoteWorker;
     this.store = options.store;
     this.store.recoverInterruptedState();
@@ -299,6 +324,7 @@ export class AgentDeskOrchestrator {
   }
 
   subscribe(listener: Parameters<AgentSessions['subscribe']>[0]) { return this.sessions.subscribe(listener); }
+  getWarmPoolStats() { return this.warmPool.stats(); }
   get permissionGate() { return this.sessions.gate; }
   canPromptTask(taskId: string) {
     const task = this.store.getTask(taskId);
@@ -481,6 +507,7 @@ export class AgentDeskOrchestrator {
       || ['running', 'queued', 'planning', 'awaiting_approval'].includes(task.status))) {
       throw invalid('Project has active tasks');
     }
+    for (const task of tasks) void this.warmPool.evict(task.id);
     if (!this.store.deleteProject(projectId)) throw new AgentDeskError('NOT_FOUND', 'Project not found');
     for (const task of tasks) this.sessions.publishTaskDeleted(task.id);
   }
@@ -512,6 +539,7 @@ export class AgentDeskOrchestrator {
   }
 
   private async removeTaskRecord(task: StoredTask, cleanup?: boolean) {
+    await this.warmPool.evict(task.id);
     if (cleanup || (task.nodeId !== this.nodeId && task.branchName && task.worktreePath)) await this.removeTaskWorktree(task);
     if (!this.store.deleteTask(task.id)) throw new AgentDeskError('NOT_FOUND', 'Task not found');
     this.lastPipelineRuns.delete(task.id);
@@ -520,6 +548,7 @@ export class AgentDeskOrchestrator {
   }
 
   private async removeTaskWorktree(task: StoredTask) {
+    await this.warmPool.evict(task.id);
     const project = this.store.requireProject(task.projectId);
     if (project.workspaceMode === 'folder_artifacts') return removeArtifactWorkspace(project, task);
     if (task.worktreePath && task.branchName) {
@@ -548,12 +577,16 @@ export class AgentDeskOrchestrator {
     }
   }
 
-  private async scratch<T>(action: (dir: string) => Promise<T>, prefix = 'ad-') {
+  private async createRuntime(prefix = 'ad-') {
     const root = this.options.runtimeDir ?? tmpdir();
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const dir = await mkdtemp(join(root, prefix));
+    return mkdtemp(join(root, prefix));
+  }
+
+  private async scratch<T>(action: (dir: string) => Promise<T>, prefix = 'ad-') {
+    const dir = await this.createRuntime(prefix);
     try { return await action(dir); }
-    finally { await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+    finally { await runtimeCleanup(dir)(); }
   }
 
   private readOnly(
@@ -1082,40 +1115,87 @@ export class AgentDeskOrchestrator {
       const project = this.store.requireProject(task.projectId);
       return this.runRemote(task, project, { provider, profile, library }, prompt, signal, { followUps, artifacts, spec, conversation });
     }
-    await this.scratch(async (runtimeDir) => {
-      signal.throwIfAborted();
-      const project = this.store.requireProject(task.projectId);
-      if (artifacts) artifactRoot(project, task);
-      const brief = contractBrief(spec, task.writeScope, artifacts);
-      const resumeSessionId = conversation ? this.findResumableProviderSessionId(task, provider.id, worktree.path) : undefined;
-      const config = compileWorkspaceConfig({
-        provider, worktreePath: worktree.path, runtimeDir, roleProfile: profile, library,
-        contractBriefMarkdown: brief, resolveSecret: this.options.resolveSecret ?? (() => undefined),
-      });
+    signal.throwIfAborted();
+    const project = this.store.requireProject(task.projectId);
+    if (artifacts) artifactRoot(project, task);
+    const brief = contractBrief(spec, task.writeScope, artifacts);
+    const resolveSecret = this.options.resolveSecret ?? (() => undefined);
+    const pooling = (this.options.warmPoolTtlMs ?? 0) > 0;
+    let fingerprint = '';
+    if (pooling) {
+      try { fingerprint = configFingerprint({ provider, profile, library }, worktree.path, brief, resolveSecret); }
+      catch (error) {
+        await this.warmPool.evict(task.id);
+        throw error;
+      }
+    }
+    const match = { providerId: provider.id, worktreePath: worktree.path, configFingerprint: fingerprint };
+    const warm = pooling ? await this.warmPool.take(task.id, match) : undefined;
+    const runtimeDir = warm?.runtimeDir ?? await this.createRuntime();
+    const cleanupRuntime = warm?.cleanupRuntime ?? runtimeCleanup(runtimeDir);
+    let parked = false;
+    let compiled = false;
+    let mounted = false;
+    // Revoke before exposing the entry to TTL/LRU eviction: the receipt lives in runtimeDir.
+    const releaseWorkspace = async () => {
       try {
-        if (artifacts) mountReferences(project, task);
-        else {
-          await this.worktrees.registerPrivateExcludes(worktree.path, [...config.generatedFiles, ...config.mountedSkillDirs], task.id);
-          if (!(await this.worktrees.getDiff(worktree.path)).isClean) {
-            throw new WorktreeError(worktree.path, 'Newly provisioned worktree is not clean');
-          }
+        if (mounted) {
+          mounted = false;
+          detachReferences(artifactRoot(project, task));
         }
+      } finally {
+        if (compiled) {
+          compiled = false;
+          const retained = revokeWorkspaceConfig(worktree.path, runtimeDir);
+          if (artifacts) {
+            if (retained.length) throw invalid('托管配置已被替换，请检查工作区');
+          } else if (retained.length) await this.worktrees.registerPrivateExcludes(worktree.path, retained, task.id);
+          else await this.worktrees.unregisterPrivateExcludes(worktree.path, task.id);
+        }
+      }
+    };
+    try {
+      signal.throwIfAborted();
+      const resumeSessionId = !warm && conversation ? this.findResumableProviderSessionId(task, provider.id, worktree.path) : undefined;
+      const config = warm ? undefined : compileWorkspaceConfig({
+        provider, worktreePath: worktree.path, runtimeDir, roleProfile: profile, library,
+        contractBriefMarkdown: brief, resolveSecret,
+      });
+      if (config) {
+        compiled = true;
         config.envOverrides.AGENTDESK_PORT = String(allocatedPort);
         config.envOverrides.AGENTDESK_TASK_ID = task.id;
-        const current = this.store.requireProject(task.projectId);
-        this.provider(current, provider.id);
-        await this.sessions.run({
-          task, project: current, provider, worktree, config, profile, signal, prompt, followUps, resumeSessionId, conversation,
-        });
-      } finally {
-        if (artifacts) detachReferences(artifactRoot(project, task));
-        const retained = revokeWorkspaceConfig(worktree.path, runtimeDir);
-        if (artifacts) {
-          if (retained.length) throw invalid('托管配置已被替换，请检查工作区');
-        } else if (retained.length) await this.worktrees.registerPrivateExcludes(worktree.path, retained, task.id);
-        else await this.worktrees.unregisterPrivateExcludes(worktree.path, task.id);
       }
-    });
+      if (artifacts) {
+        mountReferences(project, task);
+        mounted = true;
+      } else if (config) {
+        await this.worktrees.registerPrivateExcludes(worktree.path, [...config.generatedFiles, ...config.mountedSkillDirs], task.id);
+        if (!(await this.worktrees.getDiff(worktree.path)).isClean) {
+          throw new WorktreeError(worktree.path, 'Newly provisioned worktree is not clean');
+        }
+      }
+      const current = this.store.requireProject(task.projectId);
+      this.provider(current, provider.id);
+      await this.sessions.run({
+        task, project: current, provider, worktree, profile, signal, prompt, followUps, resumeSessionId, conversation, warm,
+        config: config ?? { worktreePath: worktree.path, providerId: provider.id, generatedFiles: [], mountedSkillDirs: [] },
+        parkSession: pooling ? async session => {
+          await releaseWorkspace();
+          if (signal.aborted || this.closing) return false;
+          parked = await this.warmPool.park({ key: task.id, ...match, ...session, runtimeDir, cleanupRuntime });
+          return parked;
+        } : undefined,
+      });
+    } finally {
+      try { await releaseWorkspace(); }
+      finally {
+        if (!parked) {
+          try { await warm?.adapter.closeSession(warm.adapterSessionId); }
+          finally { await cleanupRuntime(); }
+        }
+      }
+    }
   }
 
   private nextBackup(task: StoredTask, exhausted: Set<string>) {
@@ -1603,6 +1683,7 @@ export class AgentDeskOrchestrator {
   }
 
   private async archiveTask(task: StoredTask, note?: string, files?: string) {
+    await this.warmPool.evict(task.id);
     const project = this.store.requireProject(task.projectId);
     const { path, commit } = await archiveArtifactsToProject(project, task, this.artifactExcludes());
     this.sessions.diagnostic(task.id, '产出物已归档至 ' + path + (note ? '\n归档备注：' + note : ''));
@@ -1616,6 +1697,7 @@ export class AgentDeskOrchestrator {
   private async commitTask(task: StoredTask, opts: z.output<typeof MergeTaskSchema>) {
     const taskId = task.id;
     if (this.closing || this.jobs.has(taskId) || task.status !== 'reviewing') throw invalid('Task is not ready to merge');
+    await this.warmPool.evict(taskId);
     const project = this.store.requireProject(task.projectId);
     const upstream = this.upstream(task);
     const blocked = upstream.find(unsuccessful);
@@ -1691,7 +1773,11 @@ export class AgentDeskOrchestrator {
 
   async cancelTask(taskId: string) {
     const task = this.store.requireTask(taskId);
-    if (this.mutating.has(taskId) || ['completed', 'failed'].includes(task.status)) throw invalid('Cannot cancel this task');
+    if (this.mutating.has(taskId)) throw invalid('Cannot cancel this task');
+    if (['completed', 'failed'].includes(task.status)) {
+      await this.warmPool.evict(taskId);
+      throw invalid('Cannot cancel this task');
+    }
     this.mutating.add(taskId);
     try { return await this.stopTask(taskId); }
     finally { this.mutating.delete(taskId); }
@@ -1701,9 +1787,11 @@ export class AgentDeskOrchestrator {
     const job = this.jobs.get(taskId);
     job?.controller.abort();
     try {
+      await this.warmPool.evict(taskId);
       if (job) await this.sessions.cancel(taskId);
     } finally {
       if (job) await job.done.catch(() => undefined);
+      await this.warmPool.evict(taskId);
       this.store.denyPendingApprovals(taskId, 'policy:cancelled', 'Task cancelled');
     }
     const current = this.store.requireTask(taskId);
@@ -1723,7 +1811,8 @@ export class AgentDeskOrchestrator {
       const task = this.store.requireTask(id);
       return task.status === 'completed' || unsuccessful(task) ? job.done : this.stopTask(id);
     }));
-    await drained;
+    try { await drained; }
+    finally { await this.warmPool.evictAll(); }
     const errors = results.filter((item) => item.status === 'rejected');
     if (errors.length) throw new AggregateError(errors.map((item) => item.reason), 'Failed to shut down tasks');
   }

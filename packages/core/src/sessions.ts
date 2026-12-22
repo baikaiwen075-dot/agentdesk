@@ -22,6 +22,9 @@ export type OrchestrationMessage =
   | { type: 'approval_decision'; decision: PermissionDecision };
 
 export interface SessionOptions {
+  coalesceMs?: number;
+  warmPoolTtlMs?: number;
+  warmPoolMaxSize?: number;
   adapterFactory?: AdapterFactory;
   timeoutMs?: number;
   idleTimeoutMs?: number;
@@ -42,7 +45,15 @@ export function isQuotaFailure(error: unknown): boolean {
     (error instanceof AgentTurnError && error.status === 'failed' && error.quotaExceeded);
 }
 
+interface LiveSession {
+  adapter: UniversalAcpAdapter;
+  adapterSessionId: string;
+  providerSessionId?: string;
+}
+
 interface Turn {
+  warm?: LiveSession;
+  parkSession?: (session: LiveSession) => Promise<boolean>;
   adapterFactory?: AdapterFactory;
   task: StoredTask;
   project: Project;
@@ -69,6 +80,45 @@ interface ActiveSession {
 }
 const now = () => new Date().toISOString();
 
+type Message = Extract<AgentEvent, { kind: 'message' }>;
+
+class MessageCoalescer {
+  private pending?: Message;
+  private timer?: NodeJS.Timeout;
+  private failure?: Error;
+
+  constructor(private readonly ms: number, private readonly push: (event: Message) => void) {}
+
+  append(event: Message) {
+    if (this.ms <= 0) return this.push(event);
+    const prior = this.pending;
+    if (prior && prior.taskId === event.taskId && prior.sessionId === event.sessionId
+      && (prior.channel ?? 'output') === (event.channel ?? 'output')) {
+      prior.text += event.text;
+    } else {
+      this.flush();
+      this.pending = { ...event };
+    }
+    if (this.pending && this.pending.text.length >= 4096) this.flush();
+    else this.timer ??= setTimeout(this.flushDeferred, this.ms).unref();
+  }
+
+  // Timer and AbortSignal listeners cannot throw into the consuming async iterator.
+  readonly flushDeferred = () => {
+    try { this.flush(); }
+    catch (error) { this.failure = error instanceof Error ? error : new Error(String(error)); }
+  };
+
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.failure) throw this.failure;
+    const pending = this.pending;
+    this.pending = undefined;
+    if (pending) this.push(pending);
+  }
+}
+
 // Provider errors may include argv, credentials or entire JSON payloads. Only
 // expose recognized causes, never an arbitrary line from a child process.
 function startupReason(error: unknown): string {
@@ -89,6 +139,7 @@ function startupReason(error: unknown): string {
 export class AgentSessions {
   private readonly listeners = new Set<Listener>();
   private readonly sessions = new Map<string, ActiveSession>();
+  private lastStream?: MessageCoalescer;
   private readonly budgetRequests = new Set<string>();
   readonly gate: PermissionGate;
 
@@ -149,6 +200,15 @@ export class AgentSessions {
     return task;
   }
 
+  // seq is global across tasks. An interleaved stream also ends the previous
+  // burst, but a deferred write error must still reach the originating turn.
+  private switchStream(next?: MessageCoalescer) {
+    if (this.lastStream === next) return;
+    const previous = this.lastStream;
+    this.lastStream = next;
+    previous?.flushDeferred();
+  }
+
   private push(event: AgentEvent) {
     const stored = this.store.appendEvent(event);
     this.emit({ type: 'event_push', ...stored });
@@ -173,10 +233,12 @@ export class AgentSessions {
   }
 
   diagnostic(taskId: string, message: string, level: 'info' | 'warning' | 'error' = 'info') {
+    this.switchStream();
     this.push({ taskId, sessionId: 'orchestrator', timestamp: now(), kind: 'diagnostic', level, message });
   }
 
   recordReport(task: StoredTask, providerId: string, worktreePath: string, text: string) {
+    this.switchStream();
     const session = this.store.createSession({
       id: randomUUID(), taskId: task.id, providerId, nodeId: task.nodeId, worktreePath,
     });
@@ -231,6 +293,7 @@ export class AgentSessions {
     const session = this.sessions.get(taskId);
     if (!session?.queue) throw new AgentDeskError('INVALID_STATE', 'No active execution session');
     if (!prompt.trim()) throw new AgentDeskError('INVALID_INPUT', 'Empty prompt');
+    this.switchStream();
     // ACP only supports one outstanding prompt per session. Drain subsequent turns in order.
     session.queue.push(prompt);
     session.followUps?.push(prompt);
@@ -238,6 +301,7 @@ export class AgentSessions {
   }
 
   async cancel(taskId: string) {
+    this.switchStream();
     this.gate.cancelTaskPending(taskId);
     const session = this.sessions.get(taskId);
     if (session) {
@@ -272,9 +336,12 @@ export class AgentSessions {
     const unpriced = 'Cannot enforce API budget for ' + provider.id + ' without pricingPer1MTokens or direct USD cost';
     let direct = false;
     if (requiresCost) this.diagnostic(taskId, unpriced, 'warning');
-    let id: string;
+    const messages = new MessageCoalescer(this.options.coalesceMs ?? 120, event => this.push(event));
+    let eventSessionId: string;
     const onPermissionRequest = (request: PermissionRequest, adapterSignal: AbortSignal = signal) => {
-      if (request.taskId !== taskId || request.sessionId !== id) throw new Error('Invalid permission identity');
+      this.switchStream(messages);
+      messages.flush();
+      if (request.taskId !== taskId || request.sessionId !== eventSessionId) throw new Error('Invalid permission identity');
       handled.add(request.id);
       const result = (async () => {
         const toolSignal = AbortSignal.any([signal, adapterSignal, ended.signal]);
@@ -311,15 +378,26 @@ export class AgentSessions {
       onSessionResumed: (value) => { sessionResumed = value; },
     };
     let adapter: AgentAdapter;
+    let id: string;
     try {
-      adapter = (turn.adapterFactory ?? this.options.adapterFactory)?.(provider, options)
-        ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
-      id = await adapter.startSession({
-        resumeSessionId: turn.readOnly ? undefined : turn.resumeSessionId,
-        taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],
-      });
+      if (turn.warm) {
+        ({ adapter, adapterSessionId: id, providerSessionId } = turn.warm);
+        eventSessionId = randomUUID();
+        turn.warm.adapter.rebindSession(id, {
+          eventSessionId, signal, onPermissionRequest, timeoutMs: options.timeoutMs, idleTimeoutMs: options.idleTimeoutMs,
+        });
+      } else {
+        adapter = (turn.adapterFactory ?? this.options.adapterFactory)?.(provider, options)
+          ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
+        id = await adapter.startSession({
+          resumeSessionId: turn.readOnly ? undefined : turn.resumeSessionId,
+          taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],
+        });
+        eventSessionId = id;
+      }
     } catch (error) {
       ended.abort();
+      if (turn.warm) await turn.warm.adapter.closeSession(turn.warm.adapterSessionId);
       await Promise.allSettled(waiting);
       if (error instanceof AgentDeskError && error.code === 'PRIVACY_POLICY_VIOLATION') throw error;
       if (!signal.aborted && error instanceof Error && isQuotaLimitMessage(error.message)
@@ -330,7 +408,7 @@ export class AgentSessions {
     }
 
     let initialPrompt = turn.prompt;
-    if (!turn.readOnly && !sessionResumed && turn.conversation) {
+    if (!turn.readOnly && !turn.warm && !sessionResumed && turn.conversation) {
       initialPrompt = '<agentdesk_conversation>\n' + turn.conversation + '\n</agentdesk_conversation>\n\n' + initialPrompt;
     }
     if (config.promptPrefix) initialPrompt = config.promptPrefix + '\n' + initialPrompt;
@@ -339,11 +417,19 @@ export class AgentSessions {
       adapter, id, readOnly: !!turn.readOnly, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps,
     };
     this.sessions.set(taskId, session);
+    signal.addEventListener('abort', messages.flushDeferred, { once: true });
     let exitCode = 1;
     let saved = false;
     try {
-      this.store.createSession({ id, taskId, providerId: provider.id, providerSessionId, nodeId: task.nodeId, worktreePath: worktree.path });
+      this.store.createSession({ id: eventSessionId, taskId, providerId: provider.id, providerSessionId, nodeId: task.nodeId, worktreePath: worktree.path });
       saved = true;
+      if (turn.warm) {
+        this.switchStream();
+        this.push({
+          taskId, sessionId: eventSessionId, timestamp: now(), kind: 'diagnostic', level: 'info',
+          message: '已命中温热会话池（复用常驻进程与上下文，零冷启动）',
+        });
+      }
       if (sessionResumed) this.diagnostic(taskId, '已恢复原生会话（' + provider.id + ' · 复用历史上下文与提示词缓存）');
       if (session.queue) this.publishTask(this.store.requireTask(taskId));
       let response = '';
@@ -355,10 +441,13 @@ export class AgentSessions {
         let quotaExceeded = false;
         for await (const event of this.prompt(adapter, id, queue.shift()!, signal)) {
           if (event.kind === 'diagnostic' && event.level === 'error' && isQuotaLimitMessage(event.message)) quotaExceeded = true;
-          if (event.sessionId !== id || event.taskId !== taskId) throw new Error('Invalid event identity');
+          if (event.sessionId !== eventSessionId || event.taskId !== taskId) throw new Error('Invalid event identity');
+          this.switchStream(messages);
+          if (event.kind === 'message') messages.append(event);
+          else messages.flush();
           if (event.kind === 'usage' && event.usage.directCostUsd !== undefined) direct = true;
           const estimatedCostUsd = event.kind === 'usage' ? this.recordUsage(turn, event, adapter, direct) : undefined;
-          if (event.kind !== 'usage') this.push(event);
+          if (event.kind !== 'usage' && event.kind !== 'message') this.push(event);
           if (signal.aborted) continue;
           if (event.kind === 'message' && turn.readOnly && (!event.channel || event.channel === 'output')) response += event.text;
           if (event.kind === 'status' && (event.status === 'failed' || event.status === 'cancelled')) {
@@ -375,7 +464,7 @@ export class AgentSessions {
           cost += estimatedCostUsd;
           if (approvedCost !== undefined && cost > approvedCost) {
             const request: PermissionRequest = {
-              id: randomUUID(), taskId, sessionId: id, timestamp: now(), action: 'run_command', risk: 'medium',
+              id: randomUUID(), taskId, sessionId: eventSessionId, timestamp: now(), action: 'run_command', risk: 'medium',
               description: `API cost $${cost} exceeds the approved budget $${approvedCost}. Continue this task?`,
             };
             this.push({ kind: 'permission_request', ...request });
@@ -388,12 +477,16 @@ export class AgentSessions {
             approvedCost = cost;
           }
         }
+        messages.flush();
         if (requiresCost && !direct && !signal.aborted) throw new Error(unpriced);
       }
       signal.throwIfAborted();
       exitCode = 0;
       return response.trim();
     } finally {
+      signal.removeEventListener('abort', messages.flushDeferred);
+      if (this.lastStream === messages) this.lastStream = undefined;
+      messages.flushDeferred();
       ended.abort();
       this.sessions.delete(taskId);
       if (!turn.readOnly && saved) this.publishTask(this.store.requireTask(taskId));
@@ -401,10 +494,21 @@ export class AgentSessions {
       try {
         if (session.stopping) await session.stopping;
         else if (signal.aborted || exitCode !== 0) await adapter.cancel(id);
-        else await adapter.closeSession(id);
+        else {
+          let parked = false;
+          try {
+            if (!turn.readOnly && turn.parkSession && adapter instanceof UniversalAcpAdapter && adapter.isSessionAlive(id)) {
+              adapter.releaseTurn(id);
+              parked = await turn.parkSession({ adapter, adapterSessionId: id, providerSessionId });
+            }
+          } finally {
+            if (!parked) await adapter.closeSession(id);
+          }
+        }
       } finally {
         await Promise.allSettled(waiting);
-        if (saved) this.store.endSession(id, signal.aborted ? 130 : exitCode);
+        if (saved) this.store.endSession(eventSessionId, signal.aborted ? 130 : exitCode);
+        messages.flush();
       }
     }
   }

@@ -130,6 +130,22 @@ describe('safe executable and terminal resolution', () => {
     }
   }));
 
+  it.runIf(process.platform === 'win32')('reuses the snapshot worker across consecutive exited parents', async () => {
+    const handles = () => process.getActiveResourcesInfo().filter(name => /^(Pipe|Process)Wrap$/i.test(name)).length;
+    const baseline = handles();
+    const elapsed = [];
+    for (let i = 0; i < 3; i++) {
+      const parent = spawnSafeProcess(process.execPath, ['-e', 'process.exit(0)']);
+      await once(parent, 'exit');
+      const start = performance.now();
+      await killProcessTree(parent);
+      elapsed.push(performance.now() - start);
+    }
+    console.info('killProcessTree ms', elapsed.map(ms => ms.toFixed(1)));
+    for (const ms of elapsed.slice(1)) expect(ms).toBeLessThan(150);
+    await vi.waitFor(() => expect(handles()).toBeLessThanOrEqual(baseline));
+  }, 30_000);
+
   it.runIf(process.platform === 'win32')('reaps a grandchild after its parent exits immediately', () => temporaryDir(async (dir) => {
     const file = join(dir, 'grandchild.pid');
     const script = [
@@ -390,6 +406,45 @@ describe('stdio ACP', () => {
       await client.prompt({ ...remote, prompt: 'edit' });
       expect(updates).toContainEqual(expect.objectContaining({ rawOutput: { outcome: { outcome: 'cancelled' } } }));
     } finally { await client.close(); }
+  });
+
+  it('isolates exit notification from reentrant close and throwing listeners', async () => {
+    const onExit = vi.fn(() => {
+      void client.close();
+      throw new Error('observer failed');
+    });
+    const client = new AcpClient({ ...manifest.acp, onExit });
+    try {
+      await client.initialize();
+      expect(client.isAlive).toBe(true);
+      await client.close();
+      expect(client.isAlive).toBe(false);
+    } finally { await client.close(); }
+    expect(onExit).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops the first signal and applies rebound timeouts, cancellation and exit subscriptions', async () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const adapter = new UniversalAcpAdapter({ manifest, signal: first.signal, timeoutMs: 5000 });
+    const id = await adapter.startSession(start);
+    const exit = vi.fn(), removed = vi.fn();
+    adapter.onSessionExit(id, exit);
+    adapter.onSessionExit(id, removed)();
+    try {
+      await collect(adapter.prompt(id, 'meter'));
+      adapter.rebindSession(id, { eventSessionId: 'next', signal: second.signal, timeoutMs: 3000, idleTimeoutMs: 2000 });
+      first.abort();
+      const events = await collect(adapter.prompt(id, 'meter'));
+      expect(events.every(e => e.sessionId === 'next')).toBe(true);
+      expect(adapter.isSessionAlive(id)).toBe(true);
+      const waiting = collect(adapter.prompt(id, 'hang'));
+      second.abort();
+      expect(await waiting).toContainEqual(expect.objectContaining({ kind: 'status', status: 'cancelled', sessionId: 'next' }));
+      expect(adapter.isSessionAlive(id)).toBe(false);
+    } finally { await adapter.closeSession(id); }
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled();
   });
 
   it('keeps command arguments and file targets when a provider omits the optional tool kind', () => {

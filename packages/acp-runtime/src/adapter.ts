@@ -31,11 +31,13 @@ export type StartSessionOptions = Parameters<AgentAdapter['startSession']>[0];
 type SessionSpawnOptions = SpawnOptions & { cwd: string; extraArgs: readonly string[]; resumeSessionId?: string };
 
 interface Transport {
+  client?: AcpClient;
   prompt(prompt: string): Promise<void | 'cancelled'>;
   close(cancel: boolean): Promise<void>;
 }
 
 type Outcome = 'allow' | 'deny' | 'cancelled';
+type TurnBindings = ExecutionOptions & Pick<AdapterOptions, 'onPermissionRequest'>;
 
 class Session {
   private readonly pending = new Map<string, (outcome: Outcome) => void>();
@@ -44,7 +46,25 @@ class Session {
   private controller?: AbortController;
   closing?: Promise<void>;
 
-  constructor(readonly context: EventContext) {}
+  readonly exitListeners = new Set<() => void>();
+  bindings: TurnBindings;
+
+  constructor(public context: EventContext, { signal, timeoutMs, idleTimeoutMs, onPermissionRequest }: TurnBindings) {
+    this.bindings = { signal, timeoutMs, idleTimeoutMs, onPermissionRequest };
+  }
+
+  rebindContext(context: EventContext, bindings: TurnBindings) {
+    if (this.stream || this.closing) throw new Error('Session busy or closed');
+    this.context = context;
+    this.bindings = bindings;
+  }
+
+  notifyExit() {
+    for (const listener of this.exitListeners) {
+      try { listener(); } catch { /* Notify remaining observers. */ }
+    }
+    this.exitListeners.clear();
+  }
 
   emit(event: AgentEvent): void {
     if (this.stream && this.controller) this.stream.push(event);
@@ -102,7 +122,7 @@ class Session {
     const stream = this.stream = new Readable({ objectMode: true, read() {} });
     this.controller = new AbortController();
     this.status('running');
-    for (const event of this.diagnostics.splice(0)) this.emit(event);
+    for (const event of this.diagnostics.splice(0)) this.emit({ ...event, ...this.context });
     let failure: unknown;
     let cancelled = false;
     const finished = transport.prompt(prompt).then((result) => {
@@ -137,10 +157,10 @@ class Session {
 }
 
 abstract class Adapter implements AgentAdapter {
-  private readonly sessions = new Map<string, { session: Session; transport: Transport }>();
+  protected readonly sessions = new Map<string, { session: Session; transport: Transport }>();
   readonly manifest: ProviderManifest;
 
-  constructor(protected readonly options: AdapterOptions) {
+  constructor(protected options: AdapterOptions) {
     this.manifest = options.manifest;
   }
 
@@ -154,7 +174,7 @@ abstract class Adapter implements AgentAdapter {
     this.options.signal?.throwIfAborted();
     assertDataPolicyCompatible(options.projectPolicy ?? 'private', this.manifest.defaults.dataPolicy, options.accountPolicy);
     const sessionId = randomUUID();
-    const session = new Session({ taskId: options.taskId, sessionId });
+    const session = new Session({ taskId: options.taskId, sessionId }, this.options);
     const transport = await this.connect(session, {
       resumeSessionId: options.resumeSessionId,
       extraArgs: options.config.extraArgs ?? this.options.extraArgs ?? [],
@@ -172,7 +192,7 @@ abstract class Adapter implements AgentAdapter {
     const entry = this.sessions.get(sessionId);
     if (!entry) throw new Error('Unknown session: ' + sessionId);
     try {
-      yield* entry.session.run(entry.transport, prompt, this.options.signal);
+      yield* entry.session.run(entry.transport, prompt, entry.session.bindings.signal);
     } finally {
       if (entry.session.closing) this.sessions.delete(sessionId);
     }
@@ -196,8 +216,40 @@ abstract class Adapter implements AgentAdapter {
 }
 
 export class UniversalAcpAdapter extends Adapter {
+  // The pool owns a dedicated adapter. Drop the launch environment and completed
+  // turn's closures while the transport retains its remote ID and usage cursor.
+  releaseTurn(sessionId: string): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    entry.session.rebindContext(entry.session.context, {});
+    if (this.sessions.size === 1) this.options = { manifest: this.manifest };
+    entry.transport.client?.setIdle(true);
+  }
+
+  isSessionAlive(sessionId: string): boolean {
+    const entry = this.sessions.get(sessionId);
+    return !entry?.session.closing && !!entry?.transport.client?.isAlive;
+  }
+
+  rebindSession(sessionId: string, { eventSessionId, ...bindings }: TurnBindings & { eventSessionId: string }): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry?.transport.client?.isAlive) throw new Error('Unknown or closed session: ' + sessionId);
+    entry.session.rebindContext({ taskId: entry.session.context.taskId, sessionId: eventSessionId }, bindings);
+    entry.transport.client.setIdle(false);
+  }
+
+  onSessionExit(sessionId: string, listener: () => void): () => void {
+    const session = this.sessions.get(sessionId)?.session;
+    if (!session || !this.isSessionAlive(sessionId)) {
+      listener();
+      return () => {};
+    }
+    session.exitListeners.add(listener);
+    return () => { session.exitListeners.delete(listener); };
+  }
+
   protected async connect(session: Session, spawnOptions: SessionSpawnOptions): Promise<Transport> {
-    const { signal, timeoutMs, idleTimeoutMs } = this.options;
+    const { signal } = session.bindings;
     signal?.throwIfAborted();
     let sessionId: string | undefined;
     let replaying = false;
@@ -215,7 +267,7 @@ export class UniversalAcpAdapter extends Adapter {
       || (u.cacheWriteTokens ?? 0) > 0 || u.directCostUsd !== undefined;
     const client = new AcpClient({
       ...this.manifest.acp, args: [...this.manifest.acp.args, ...spawnOptions.extraArgs], spawnOptions,
-      signal, timeoutMs, idleTimeoutMs,
+      onExit: () => session.notifyExit(),
       onDiagnostic: (line) => session.diagnostic(line),
       onUpdate: (params) => {
         // Loading may replay prior messages and costs. Do not advance the usage cursor either.
@@ -240,7 +292,7 @@ export class UniversalAcpAdapter extends Adapter {
         }
       },
       onPermissionRequest: async (params) => !sessionId || params.sessionId !== sessionId
-        ? 'cancelled' : session.permission(params, this.options.onPermissionRequest),
+        ? 'cancelled' : session.permission(params, session.bindings.onPermissionRequest),
     });
     // Cancellation can arrive before startSession has returned a local session ID.
     const abort = () => { void client.close().catch(() => undefined); };
@@ -272,6 +324,7 @@ export class UniversalAcpAdapter extends Adapter {
       this.options.onProviderSessionId?.(sessionId);
       this.options.onSessionResumed?.(resumed);
       return {
+        client,
         async prompt(prompt) {
           lastUsage = undefined;
           sawBillableUsage = false;
@@ -280,7 +333,8 @@ export class UniversalAcpAdapter extends Adapter {
           toolTurns = 0;
           gauge.contextUsed = undefined;
           gauge.contextSize = undefined;
-          const result = await client.prompt({ sessionId: remote.sessionId, prompt });
+          const { signal, timeoutMs, idleTimeoutMs } = session.bindings;
+          const result = await client.prompt({ sessionId: remote.sessionId, prompt, signal, timeoutMs, idleTimeoutMs });
           const usage = extractUsage(result, cursor);
           if (usage) {
             if (usage.contextUsed !== undefined) gauge.contextUsed = usage.contextUsed;

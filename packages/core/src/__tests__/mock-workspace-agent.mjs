@@ -6,12 +6,12 @@ import { createInterface } from 'node:readline';
 const sessionId = 'mock-provider-session';
 const git = (...args) => execFileSync('git', args, {
   encoding: 'utf8', shell: false, windowsHide: true,
-  env: { ...process.env, LANG: 'en_US.UTF-8', PYTHONUTF8: '1', FORCE_COLOR: '0', NO_COLOR: '1' },
+  env: { ...process.env, LANG: 'en_US.UTF-8', LC_ALL: 'C.UTF-8', PYTHONUTF8: '1', FORCE_COLOR: '0', NO_COLOR: '1' },
 });
 const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\r\n');
 const reply = (id, result) => send({ id, result });
-const message = (text) => send({
-  method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+const message = (text, sessionUpdate = 'agent_message_chunk') => send({
+  method: 'session/update', params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } },
 });
 const finish = (id) => reply(id, { stopReason: 'end_turn', usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 10 } });
 let pending;
@@ -41,6 +41,7 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
     readOnlyPrompt = undefined;
   }
   if (method === 'session/prompt') {
+    if (process.argv.includes('--report-pid')) message('pid=' + process.pid + '\n');
     // Route the original command after the optional historical context.
     const rawText = params.prompt[0].text;
     const hasConversationBlock = rawText.includes('同一任务历史对话上下文');
@@ -104,7 +105,8 @@ for await (const line of createInterface({ input: process.stdin.setEncoding('utf
       } else if (!readFileSync('AGENTS.md', 'utf8').includes('Task contract')) {
         process.exit(11);
       }
-      message('clean checkout');
+      // Workspace checks are progress messages, separate from the assistant's reply.
+      message('clean checkout', 'agent_thought_chunk');
       first = false;
     }
     if (text === 'no changes') { finish(id); continue; }

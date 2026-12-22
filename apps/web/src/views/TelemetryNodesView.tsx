@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { NodeDescriptor, ProbeResult, TelemetryInsights } from '@agentdesk/shared';
 import {
   Activity, BarChart3, Calendar, Cloud, Cpu, Database, FolderKanban, Layers3, Monitor, Radar, RefreshCw,
@@ -246,14 +246,21 @@ export function TelemetryNodesView() {
   const [provider, filterProvider] = useState('');
   const [projectId, filterProject] = useState('');
   const [days, setDays] = useState<number>(30);
+  const [usageRevision, setUsageRevision] = useState(state.usageRevision);
+  useEffect(() => {
+    if (state.usageRevision === usageRevision) return;
+    const timer = window.setTimeout(() => setUsageRevision(state.usageRevision), 1500);
+    return () => window.clearTimeout(timer);
+  }, [state.usageRevision, usageRevision]);
   const { data, error, loading } = useResource(`telemetry:${projectId}:${provider}:${days}`, async () => {
     const usageFilter = { projectId: projectId || undefined, providerId: provider || undefined };
+    const since = days > 0 ? new Date(Date.now() - days * 86_400_000).toISOString() : undefined;
     const [insights, records] = await Promise.all([
       api.insights({ ...usageFilter, days }),
-      api.usage(usageFilter),
+      api.usage({ ...usageFilter, since, limit: 200 }),
     ]);
     return { insights, records };
-  }, revision + state.usageRevision);
+  }, revision + usageRevision);
 
   const projectName = (id: string) => state.projects.find(p => p.id === id)?.name ?? id;
   const online = state.nodes.filter(n => n.status === 'online').length;

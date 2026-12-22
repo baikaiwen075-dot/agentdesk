@@ -76,13 +76,16 @@ function Timeline({ task, mobileScroll, children }: InspectorProps & { children?
   useEffect(() => {
     if (following.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [events, scroll, task.reviewSummary]);
-  const rows: AgentEvent[] = [];
-  for (const event of events ?? []) {
-    const last = rows.at(-1);
-    if (event.kind === 'message' && last?.kind === 'message' && last.sessionId === event.sessionId && last.channel === event.channel) {
-      last.text += event.text;
-    } else rows.push({ ...event });
-  }
+  const rows = useMemo(() => {
+    const merged: AgentEvent[] = [];
+    for (const event of events ?? []) {
+      const last = merged.at(-1);
+      if (event.kind === 'message' && last?.kind === 'message' && last.sessionId === event.sessionId && last.channel === event.channel) {
+        last.text += event.text;
+      } else merged.push({ ...event });
+    }
+    return merged;
+  }, [events]);
   const provider = state.providers.find(p => p.id === task.providerId);
   const reviewed = rows.findLastIndex(event => event.kind === 'diagnostic' && event.message === 'Cross-review complete');
   return <div ref={ref} className="scroll timeline grow">
