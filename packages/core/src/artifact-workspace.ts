@@ -300,9 +300,11 @@ export async function archiveArtifactsToProject(project: Project, task: StoredTa
   const date = new Date();
   const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('');
   const slug = task.title.normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 40).replace(/^-|-$/g, '') || 'task';
-  const folder = day + '-' + slug + '-' + task.id.slice(0, 8).replace(/[^\w-]/g, '_');
+  const base = day + '-' + slug + '-' + task.id.slice(0, 8).replace(/[^\w-]/g, '_');
+  // A scheduled thread can produce several independent archives on the same day.
+  let folder = base;
+  for (let n = 2; stat(join(outputs, folder)); n++) folder = base + '-' + n;
   const path = join(outputs, folder);
-  if (stat(path)) throw invalid('归档目标已存在，未覆盖文件');
   const staging = await mkdtemp(join(outputs, '.ad-'));
   try {
     if (!await copyArtifacts(root, staging, excluded)) throw invalid('没有可归档的产出物');

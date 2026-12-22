@@ -44,7 +44,10 @@ export class Scheduler {
     const data = ScheduleSchema.parse({ ...current, ...changes });
     const changed = data.enabled !== current.enabled || data.cronExpr !== current.cronExpr;
     const nextRunAt = changed ? next(data.cronExpr, new Date()) : current.nextRunAt;
-    return this.store.updateSchedule(id, { ...changes, nextRunAt: data.enabled ? nextRunAt : undefined });
+    const resetThread = data.projectId !== current.projectId || data.nodeId !== current.nodeId || data.reuseSession === false;
+    return this.store.updateSchedule(id, {
+      ...changes, nextRunAt: data.enabled ? nextRunAt : undefined, ...(resetThread && { threadTaskId: undefined }),
+    });
   }
 
   delete(id: string) {
@@ -85,7 +88,7 @@ export class Scheduler {
         return this.store.updateSchedule(id, { lastBriefingId: briefing.id, lastStatus: 'succeeded' });
       }
       const task = await this.runner.dispatch(s);
-      const result = this.store.updateSchedule(id, { lastTaskId: task.id });
+      const result = this.store.updateSchedule(id, { lastTaskId: task.id, ...(s.reuseSession && { threadTaskId: task.id }) });
       // Reviewing can be transient during Auto-Loop. Wait for the entire job, not its first review event.
       tracking = true;
       this.track(this.finishTask(id, task.id));

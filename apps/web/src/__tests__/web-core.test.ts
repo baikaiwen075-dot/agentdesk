@@ -2,7 +2,7 @@ import { Children, createElement, createRef, isValidElement, useState, type Reac
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  DEPARTMENT_PACKS, McpServerConfigSchema, type McpServerConfig,
+  DEPARTMENT_PACKS, McpServerConfigSchema, ScheduleSchema, type McpServerConfig,
   PROTOCOL_VERSION as version, type AgentEvent, type NodeDescriptor, type PermissionRequest, type Project, type ProviderManifest,
 } from '@agentdesk/shared';
 import { ScheduleModal, cronPreview } from '../components/ScheduleModal';
@@ -698,6 +698,7 @@ describe('review and project workflows', () => {
       providerId: 'codex', prompt: '整理日志', nodeId: 'oci-phoenix', useMemory: false,
     } }));
     expect(schedule).toContain('value="oci-phoenix" selected=""');
+    expect(schedule).toContain('<input type="checkbox"/>在同一个对话线程中持续运行');
     expect(schedule).toContain('<input type="checkbox"/>启用长期记忆召回注入');
     const mobile = render(createElement(QuickTaskForm, { done, mobile: true }));
     for (const text of ['跟随项目', 'local-win', 'oci-phoenix', 'checked=""/>启用长期记忆']) expect(mobile).toContain(text);
@@ -1474,12 +1475,21 @@ describe('SSR shell', () => {
   });
 
   it('renders automation templates, briefing controls and three future local triggers', () => {
+    const recurring = templates.filter(t => t.kind === 'task');
+    expect(recurring.map(t => t.reuseSession)).toEqual([true, true, true]);
+    const schedule = ScheduleSchema.parse({
+      ...recurring[0], id: 'daily', enabled: true, projectId: project.id, providerId: 'codex', createdAt: timestamp, updatedAt: timestamp,
+    });
     function View() {
-      return createElement(DeskContext.Provider, { value: useDeskModel('') },
+      const base = useDeskModel('');
+      const schedules = { ...base.schedules, data: [schedule] };
+      return createElement(DeskContext.Provider, { value: { ...base, schedules } },
+        createElement(ScheduleModal, { close: vi.fn(), value: recurring[0] }),
         createElement(AutomationBriefingView), createElement(ScheduleModal, { close: vi.fn() }));
     }
     const html = renderToStaticMarkup(createElement(View));
     for (const label of [...templates.map(t => t.name), '每日综合汇报中心', 'Telegram 推送设置', '最近 7 天',
+      'checked=""/>在同一个对话线程中持续运行', '单对话续跑',
       '工作日固定时间', '自定义 Cron', '接下来 3 次触发时间', 'type="time"', '同时推送到 Telegram']) expect(html).toContain(label);
     expect(cronPreview('30 7 * * *', new Date(2026, 11, 15, 8)).dates.map(d => d.getDate())).toEqual([16, 17, 18]);
     expect(cronPreview('坏表达式').error).toBeTruthy();
@@ -1562,7 +1572,7 @@ describe('SSR shell', () => {
         uncachedInputTokens: 20000, cacheReadTokens: 90000, cacheWriteTokens: 0, outputTokens: 10000,
         peakContextUsed: 50000, peakContextSize: 128000,
       },
-      daily: [{ date: '2026-12-16', tokens: 120000, costUsd: 0.25, tasks: 5, toolCalls: 42 }],
+      daily: [{ date: '2026-12-16', tokens: 1_990_000, costUsd: 0.25, tasks: 5, toolCalls: 42 }],
       byProject: [{ id: 'p', name: 'AgentDesk', tokens: 120000, costUsd: 0.25, tasks: 5 }],
       byProvider: [{ id: 'deepseek-harness', tokens: 120000, costUsd: 0.25, tasks: 5 }],
       byDepartment: [{ id: 'operations' as const, label: '03 基础设施运维', total: 5, completed: 3, tokens: 120000 }],
@@ -1589,6 +1599,8 @@ describe('SSR shell', () => {
     }
     try {
       const html = renderToStaticMarkup(createElement(CombinedV07View));
+      expect(html).toContain('x1="46" x2="466"');
+      expect(html).toContain('1.99M');
       for (const label of [
         '批准并切换本任务为「智能自动」',
         'Telegram 机器人推送设置', 'Telegram Bot Token', 'Telegram Chat ID', '发送 Telegram 测试消息',

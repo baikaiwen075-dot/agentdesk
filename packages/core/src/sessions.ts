@@ -51,6 +51,8 @@ interface Turn {
   config: CompiledWorkspaceConfig;
   profile: RoleProfile;
   prompt: string;
+  resumeSessionId?: string;
+  conversation?: string;
   signal: AbortSignal;
   readOnly?: boolean;
   followUps?: string[];
@@ -293,16 +295,19 @@ export class AgentSessions {
       return result;
     };
     let providerSessionId: string | undefined;
+    let sessionResumed = false;
     const options: AdapterOptions = {
       manifest: provider, signal, onPermissionRequest, spawnOptions: { env: config.envOverrides },
       timeoutMs: this.options.timeoutMs, idleTimeoutMs: this.options.idleTimeoutMs, extraArgs: config.extraArgs,
       onProviderSessionId: (value) => { providerSessionId = value; },
+      onSessionResumed: (value) => { sessionResumed = value; },
     };
     let adapter: AgentAdapter;
     try {
       adapter = (turn.adapterFactory ?? this.options.adapterFactory)?.(provider, options)
         ?? (provider.tier === 'L2' && provider.headless ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
       id = await adapter.startSession({
+        resumeSessionId: turn.readOnly ? undefined : turn.resumeSessionId,
         taskId, worktree, config, projectPolicy: project.dataPolicy, accountPolicy: this.options.accountPolicies?.[provider.id],
       });
     } catch (error) {
@@ -316,7 +321,12 @@ export class AgentSessions {
       throw new ProviderUnavailableError(provider.id, 'Could not start provider ' + provider.id + '. ' + startupReason(error));
     }
 
-    const queue = [config.promptPrefix ? config.promptPrefix + '\n' + turn.prompt : turn.prompt];
+    let initialPrompt = turn.prompt;
+    if (!turn.readOnly && !sessionResumed && turn.conversation) {
+      initialPrompt = '<agentdesk_conversation>\n' + turn.conversation + '\n</agentdesk_conversation>\n\n' + initialPrompt;
+    }
+    if (config.promptPrefix) initialPrompt = config.promptPrefix + '\n' + initialPrompt;
+    const queue = [initialPrompt];
     const session: ActiveSession = {
       adapter, id, readOnly: !!turn.readOnly, queue: turn.readOnly ? undefined : queue, followUps: turn.followUps,
     };
@@ -326,6 +336,7 @@ export class AgentSessions {
     try {
       this.store.createSession({ id, taskId, providerId: provider.id, providerSessionId, nodeId: task.nodeId, worktreePath: worktree.path });
       saved = true;
+      if (sessionResumed) this.diagnostic(taskId, '已恢复原生会话（' + provider.id + ' · 复用历史上下文与提示词缓存）');
       if (session.queue) this.publishTask(this.store.requireTask(taskId));
       let response = '';
       let cost = task.budgetLimitUsd === undefined ? 0 : this.store.taskCostUsd(taskId);

@@ -71,6 +71,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
   const [profile, setProfile] = useState(value?.roleProfileId);
   const [permissionMode, setPermissionMode] = useState<PermissionMode | undefined>(value?.permissionMode);
   const [pushTaskTelegram, setPushTaskTelegram] = useState(value?.kind === 'task' ? (value.pushWebhook ?? false) : false);
+  const [reuseSession, setReuseSession] = useState(value?.kind === 'task' ? (value.reuseSession ?? false) : true);
   const [automation, setAutomation] = useState<AutomationOptions>({
     autoReviewLoop: value?.autoReviewLoop, autoReviewMaxRounds: value?.autoReviewMaxRounds,
     fallbackProviderIds: value?.fallbackProviderIds,
@@ -102,7 +103,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
             projectId, providerId, prompt: field('prompt'), taskTitle: field('title') || undefined,
             roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...automation,
             autoReviewProviderId: reviewer, ...executionOptions(execution),
-            permissionMode: permissionMode ?? target?.permissionMode ?? 'auto', pushWebhook: pushTaskTelegram,
+            permissionMode: permissionMode ?? target?.permissionMode ?? 'auto', pushWebhook: pushTaskTelegram, reuseSession,
           }),
         });
         if (!parsed.success) throw new Error('请检查名称、指令、时间和写入范围');
@@ -154,6 +155,8 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
             label="定时执行审批模式（无人值守产线推荐「智能自动」或「完全访问」）"/>
           <label className="row"><input type="checkbox" checked={pushTaskTelegram}
             onChange={e => setPushTaskTelegram(e.target.checked)}/>完成后推送结果摘要到 Telegram</label>
+          <label className="row"><input type="checkbox" checked={reuseSession}
+            onChange={e => setReuseSession(e.target.checked)}/>在同一个对话线程中持续运行（推荐：复用历史上下文与提示词缓存，避免任务与审阅列表刷屏）</label>
           <details>
             <summary>执行节点、记忆、写入范围、角色、自动审阅与预算</summary>
             <div className="stack mt-3">

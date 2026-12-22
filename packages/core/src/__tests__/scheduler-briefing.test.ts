@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { gitFixture, temporaryDirectory } from '../../../git-worktree/src/__tests__/git-fixture.js';
 import { AgentDeskOrchestrator, AgentDeskStore, deliverBriefingWebhook, webhookTestMessage } from '../index.js';
-import { contributor, mock } from './fixtures.js';
+import { contributor, decision, mock } from './fixtures.js';
 
 const daily = { name: '晨报', kind: 'briefing', cronExpr: '* * * * *' } as const;
 const webhook = { enabled: true, kind: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/${secret:KEY}' } as const;
@@ -16,6 +16,46 @@ function setup(path?: string) {
 }
 
 describe('persistent scheduler', () => {
+  it('migrates legacy schedules and retains their binding across failed dispatch and restart', async () => {
+    const path = join(temporaryDirectory(), 'schedules.db');
+    const old = new AgentDeskStore(path);
+    const projectId = old.createProject({ name: '项目', repoPath: join(temporaryDirectory(), 'missing') }).id;
+    const { id } = old.createSchedule({ ...daily, kind: 'task', projectId, providerId: mock.id, prompt: '无' });
+    old.close();
+    const db = new DatabaseSync(path);
+    db.exec('ALTER TABLE schedules DROP COLUMN reuse_session; ALTER TABLE schedules DROP COLUMN thread_task_id;');
+    db.close();
+    const migrated = new AgentDeskStore(path);
+    expect(migrated.requireSchedule(id).reuseSession).toBeUndefined();
+    migrated.updateSchedule(id, { reuseSession: true, threadTaskId: 'bound' });
+    migrated.close();
+    const { engine, store } = setup(path);
+    await expect(engine.runScheduleNow(id)).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(store.requireSchedule(id)).toMatchObject({ reuseSession: true, threadTaskId: 'bound', lastStatus: 'failed' });
+    expect(engine.updateSchedule(id, { nodeId: 'oci-phoenix' }).threadTaskId).toBeUndefined();
+  });
+
+  it('runs twice in one persistent task and clears its binding when disabled', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const { engine, store } = setup();
+    const projectId = store.createProject({ name: '执行', repoPath, worktreeRoot }).id;
+    const s = engine.createSchedule({ ...daily, projectId, kind: 'task', providerId: mock.id, prompt: 'chat:每日', reuseSession: true });
+    const run = async () => {
+      const result = await engine.runScheduleNow(s.id);
+      await vi.waitFor(() => expect(store.requireSchedule(s.id).lastStatus).toBe('succeeded'), { timeout: 20_000 });
+      return result;
+    };
+    const first = await run();
+    expect(first.threadTaskId).toBeTruthy();
+    expect(await run()).toMatchObject({ lastTaskId: first.threadTaskId, threadTaskId: first.threadTaskId });
+    expect(store.listTasks()).toHaveLength(1);
+    expect(store.listSessions(first.threadTaskId!)).toHaveLength(2);
+    expect(store.listTaskEvents(first.threadTaskId!).some(({ event }) => event.kind === 'diagnostic'
+      && /\[定时执行 · \d{4}-\d{2}-\d{2} \d{2}:\d{2}\]\nchat:每日/.test(event.message))).toBe(true);
+    expect(engine.updateSchedule(s.id, { reuseSession: false }).threadTaskId).toBeUndefined();
+    expect(store.requireSchedule(s.id).reuseSession).toBe(false);
+  }, 45_000);
+
   it('migrates existing rows, reopens flags and reports and recovers interrupted schedules', async () => {
     const path = join(temporaryDirectory(), 'old.db');
     const old = new AgentDeskStore(path);
@@ -179,6 +219,34 @@ describe('briefing privacy and progress', () => {
 });
 
 describe('webhook wire format', () => {
+  it('adopts the last task and pushes only the newest queued or revised reply', async () => {
+    const { repoPath, worktreeRoot } = gitFixture();
+    const store = new AgentDeskStore();
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+    const engine = new AgentDeskOrchestrator({ store, providers: [mock], schedulerIntervalMs: 0, fetchImpl, resolveSecret: () => 'tok' });
+    onTestFinished(async () => { await engine.close(); store.close(); });
+    store.setBriefingWebhook({ ...webhook, kind: 'telegram', telegramChatId: '123' });
+    const projectId = store.createProject({ name: '执行', repoPath, worktreeRoot }).id;
+    const task = await engine.dispatchSingleTask({ projectId, providerId: mock.id, title: '巡检', prompt: 'first' });
+    const pending = await vi.waitUntil(() => engine.permissionGate.listPending()[0], { timeout: 15_000 });
+    const s = engine.createSchedule({ ...daily, kind: 'task', projectId, providerId: mock.id, prompt: 'chat:排队', pushWebhook: true });
+    store.updateSchedule(s.id, { lastTaskId: task.id });
+    engine.updateSchedule(s.id, { reuseSession: true });
+    expect((await engine.runScheduleNow(s.id)).threadTaskId).toBe(task.id);
+    engine.decideApproval(decision(pending!.id), 'desktop');
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1), { timeout: 15_000 });
+    expect(store.listSessions(task.id)).toHaveLength(1);
+    const payload = () => String(fetchImpl.mock.calls.at(-1)?.[1]?.body);
+    expect(payload()).toContain('Reply:排队');
+    expect(payload()).not.toContain('finished first.txt');
+    engine.updateSchedule(s.id, { prompt: 'chat:修订' });
+    await engine.runScheduleNow(s.id);
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2), { timeout: 15_000 });
+    expect(payload()).toContain('Reply:修订');
+    expect(payload()).not.toContain('Reply:排队');
+    expect(store.listSessions(task.id)).toHaveLength(2);
+  }, 50_000);
+
   it.each(['generic', 'telegram', 'discord', 'feishu'] as const)('formats %s with secrets only at delivery', async kind => {
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
     const message = { ...webhookTestMessage(), markdown: '测'.repeat(2000) };

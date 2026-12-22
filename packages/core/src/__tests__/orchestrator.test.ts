@@ -10,11 +10,11 @@ import { contributor, decision, mock, reviewer, subtask } from './fixtures.js';
 import { verify } from '../verify.js';
 
 const timeout = { timeout: 25_000, interval: 50 };
-function setup() {
+function setup(provider = mock) {
   const { root, repoPath, worktreeRoot } = gitFixture();
   const store = new AgentDeskStore();
   const project = store.createProject({ repoPath, worktreeRoot, name: 'Test' });
-  const providers = [mock, reviewer, contributor];
+  const providers = [provider, reviewer, contributor];
   const engine = new AgentDeskOrchestrator({
     store, providers, runtimeDir: join(root, 'runtime'),
     adapterFactory: (_, options) => new UniversalAcpAdapter(options),
@@ -822,14 +822,64 @@ describe('AgentDeskOrchestrator', () => {
     unsubscribe();
   }, 45_000);
 
+  it('resumes an archived folder schedule in the same cwd without overwriting earlier outputs', async () => {
+    const { engine, store, projectId } = setup({ ...mock, acp: { ...mock.acp, args: [...mock.acp.args, '--supports-load'] } });
+    store.updateProject(projectId, { workspaceMode: 'folder_artifacts' });
+    const s = engine.createSchedule({
+      projectId, providerId: mock.id, kind: 'task', name: '巡检', cronExpr: '0 9 * * *', prompt: 'artifact:第一轮', reuseSession: true,
+    });
+    const run = async () => {
+      const result = await engine.runScheduleNow(s.id);
+      await vi.waitFor(() => expect(store.requireSchedule(s.id).lastStatus).toBe('succeeded'), timeout);
+      const task = store.requireTask(result.threadTaskId!);
+      expect(task.mergedTargetCommit).toMatch(/^archived:/);
+      return task;
+    };
+    const first = await run();
+    engine.updateSchedule(s.id, { providerId: contributor.id });
+    await expect(engine.runScheduleNow(s.id)).rejects.toBeInstanceOf(PrivacyPolicyViolationError);
+    expect(store.requireTask(first.id).worktreePath).toBe(first.worktreePath);
+    expect(store.requireSchedule(s.id).threadTaskId).toBe(first.id);
+    engine.updateSchedule(s.id, { providerId: mock.id, prompt: 'artifact:第二轮' });
+    const second = await run();
+    expect(second.id).toBe(first.id);
+    expect(store.listTasks()).toHaveLength(1);
+    expect(second.worktreePath).not.toBe(first.worktreePath);
+    expect(readFileSync(join(first.worktreePath!, 'report.md'), 'utf8')).toBe('第一轮');
+    expect(readFileSync(join(second.worktreePath!, 'report.md'), 'utf8')).toBe('第二轮');
+    const sessions = store.listSessions(first.id);
+    expect(sessions).toHaveLength(2);
+    expect(sessions[1]!.worktreePath).toBe(sessions[0]!.worktreePath);
+    expect(store.listTaskEvents(first.id).some(({ event }) => event.kind === 'diagnostic' && event.message.startsWith('已恢复原生会话'))).toBe(true);
+  }, 55_000);
+
   it('continues multi-turn conversation in an unmerged completed task and carries prior history', async () => {
     const { engine, store, projectId, status } = setup();
+    const rules: Buffer[] = [];
+    const unsubscribe = engine.subscribe(frame => {
+      if (frame.type === 'event_push' && frame.event.kind === 'message' && frame.event.text === 'clean checkout') {
+        rules.push(readFileSync(join(store.requireTask(frame.event.taskId).worktreePath!, 'AGENTS.md')));
+      }
+    });
+    onTestFinished(() => { unsubscribe(); });
     const chat = await engine.dispatchSingleTask({
       projectId, title: 'multi-turn-chat', providerId: mock.id, prompt: 'chat:你好第一轮',
     });
     await status(chat.id, 'completed');
     expect(engine.canPromptTask(chat.id)).toBe(true);
     const firstTree = store.requireTask(chat.id).worktreePath;
+    const prompts = vi.spyOn(UniversalAcpAdapter.prototype, 'prompt');
+    const starts = vi.spyOn(UniversalAcpAdapter.prototype, 'startSession');
+    onTestFinished(() => { prompts.mockRestore(); starts.mockRestore(); });
+    for (const worktreePath of ['C:\\worker\\run-a12', '/tmp/ad-b34']) {
+      const session = store.createSession({
+        taskId: chat.id, nodeId: chat.nodeId, providerId: mock.id, providerSessionId: 'scratch', worktreePath,
+      });
+      store.appendEvent({ kind: 'message', sessionId: session.id, taskId: chat.id, timestamp: new Date().toISOString(), text: '只读审阅内容' });
+    }
+    store.createSession({
+      taskId: chat.id, nodeId: chat.nodeId, providerId: reviewer.id, providerSessionId: 'other', worktreePath: firstTree!,
+    });
     expect(engine.sendFollowUpPrompt(chat.id, 'chat:继续第二轮')).toEqual({ queued: true, mode: 'revise' });
     await vi.waitFor(() => {
       const latest = store.requireTask(chat.id);
@@ -843,5 +893,13 @@ describe('AgentDeskOrchestrator', () => {
       expect(outputs).toContain('Reply:继续第二轮|hasHistory=true');
     }, timeout);
     expect(store.requireTask(chat.id).worktreePath).toBe(firstTree);
+    expect(starts.mock.calls[0]![0].resumeSessionId).toBe('mock-provider-session');
+    const fallback = prompts.mock.calls[0]![1];
+    expect(fallback).toMatch(/^<agentdesk_conversation>\n[\s\S]*你好第一轮[\s\S]*\n<\/agentdesk_conversation>\n\nchat:继续第二轮$/);
+    expect(fallback).not.toContain('只读审阅内容');
+    expect(rules).toHaveLength(2);
+    expect(rules[0]!.toString()).toContain('## Task contract');
+    expect(rules[1]).toEqual(rules[0]);
+    expect(rules[1]!.toString()).not.toContain('同一任务历史对话上下文');
   }, 35_000);
 });

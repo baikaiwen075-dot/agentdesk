@@ -183,20 +183,23 @@ export class WorkerExecutor {
         config.envOverrides.AGENTDESK_TASK_ID = taskId;
       }
       let providerSessionId: string | undefined;
+      let resumed: boolean | undefined;
       const options = {
         manifest, signal, timeoutMs: input.timeoutMs ?? this.options.timeoutMs,
         idleTimeoutMs: input.idleTimeoutMs ?? this.options.idleTimeoutMs,
         onProviderSessionId: (value: string) => { providerSessionId = value; },
+        onSessionResumed: (value: boolean) => { resumed = value; },
       };
       const adapter = this.options.adapterFactory?.(manifest, options) ?? (manifest.tier === 'L2' && manifest.headless
         ? new HeadlessJsonAdapter(options) : new UniversalAcpAdapter(options));
       const id = await adapter.startSession({
+        resumeSessionId: assets ? input.resumeSessionId : undefined,
         taskId, worktree, projectPolicy, accountPolicy, config: config ?? {
           providerId, worktreePath: runtime, generatedFiles: [], mountedSkillDirs: [],
         },
       });
       this.turns.set(taskId, { adapter, id, worktree, release, writeScope, prefix: config?.promptPrefix, pending: new Map() });
-      return { sessionId: id, providerSessionId, worktree };
+      return { sessionId: id, providerSessionId, ...(resumed !== undefined && { resumed }), worktree };
     } catch (error) { await release(); throw error; }
   }
 

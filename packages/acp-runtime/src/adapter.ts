@@ -14,20 +14,21 @@ import {
 } from './normalizer.js';
 import { probeProvider } from './probe.js';
 import { killProcessTree, spawnSafeProcess, type SpawnOptions } from './spawner.js';
-import { readLines, type Fields } from './wire.js';
+import { fields, readLines, type Fields } from './wire.js';
 
 export interface AdapterOptions extends ExecutionOptions {
   manifest: ProviderManifest;
   spawnOptions?: SpawnOptions;
   extraArgs?: readonly string[];
   onProviderSessionId?: (id: string) => void;
+  onSessionResumed?: (resumed: boolean) => void;
   onPermissionRequest?: (
     request: PermissionRequest, signal: AbortSignal,
   ) => PermissionDecision | void | Promise<PermissionDecision | void>;
 }
 
 export type StartSessionOptions = Parameters<AgentAdapter['startSession']>[0];
-type SessionSpawnOptions = SpawnOptions & { cwd: string; extraArgs: readonly string[] };
+type SessionSpawnOptions = SpawnOptions & { cwd: string; extraArgs: readonly string[]; resumeSessionId?: string };
 
 interface Transport {
   prompt(prompt: string): Promise<void | 'cancelled'>;
@@ -155,6 +156,7 @@ abstract class Adapter implements AgentAdapter {
     const sessionId = randomUUID();
     const session = new Session({ taskId: options.taskId, sessionId });
     const transport = await this.connect(session, {
+      resumeSessionId: options.resumeSessionId,
       extraArgs: options.config.extraArgs ?? this.options.extraArgs ?? [],
       cwd: options.worktree.path, env: { ...this.options.spawnOptions?.env, ...options.config.envOverrides },
     });
@@ -198,6 +200,7 @@ export class UniversalAcpAdapter extends Adapter {
     const { signal, timeoutMs, idleTimeoutMs } = this.options;
     signal?.throwIfAborted();
     let sessionId: string | undefined;
+    let replaying = false;
     let lastUsage: string | undefined;
     let sawBillableUsage = false;
     let emittedOutputTokens = 0;
@@ -215,6 +218,8 @@ export class UniversalAcpAdapter extends Adapter {
       signal, timeoutMs, idleTimeoutMs,
       onDiagnostic: (line) => session.diagnostic(line),
       onUpdate: (params) => {
+        // Loading may replay prior messages and costs. Do not advance the usage cursor either.
+        if (replaying) return;
         if (!sessionId || params.sessionId !== sessionId) return;
         for (const event of normalizeAcpUpdate(params, session.context, cursor)) {
           if (event.kind === 'usage') {
@@ -242,9 +247,30 @@ export class UniversalAcpAdapter extends Adapter {
     signal?.addEventListener('abort', abort, { once: true });
     try {
       await client.initialize();
-      const remote = await client.newSession({ cwd: spawnOptions.cwd });
-      sessionId = remote.sessionId;
-      this.options.onProviderSessionId?.(remote.sessionId);
+      const caps = client.peerCapabilities;
+      const supportsLoad = caps.loadSession === true;
+      const supportsResume = Boolean(fields(caps.sessionCapabilities).resume);
+      const { resumeSessionId, cwd } = spawnOptions;
+      if (resumeSessionId && (supportsLoad || supportsResume)) {
+        replaying = true;
+        sessionId = resumeSessionId;
+        try {
+          if (supportsLoad) await client.loadSession({ sessionId, cwd });
+          else await client.resumeSession({ sessionId, cwd });
+        } catch {
+          signal?.throwIfAborted();
+          sessionId = undefined;
+          session.diagnostic('未能恢复历史会话，已自动开启新会话');
+        } finally {
+          await Promise.resolve();
+          replaying = false;
+        }
+      }
+      const resumed = sessionId !== undefined;
+      sessionId ??= (await client.newSession({ cwd })).sessionId;
+      const remote = { sessionId };
+      this.options.onProviderSessionId?.(sessionId);
+      this.options.onSessionResumed?.(resumed);
       return {
         async prompt(prompt) {
           lastUsage = undefined;

@@ -40,6 +40,7 @@ export interface AgentAdapter {
   probe(): Promise<ProbeResult>;
   startSession(options: {
     taskId: string;
+    resumeSessionId?: string;
     worktree: WorktreeInfo;
     config: CompiledWorkspaceConfig;
     projectPolicy?: DataPolicy;

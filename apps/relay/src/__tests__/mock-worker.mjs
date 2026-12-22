@@ -8,20 +8,27 @@ const message = text => send({ method: 'session/update', params: { sessionId,
   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
 const finish = id => reply(id, { stopReason: 'end_turn', usage: { input_tokens: 42, output_tokens: 8 } });
 let pending;
+let resumed = false;
 for await (const line of createInterface({ input: process.stdin.setEncoding('utf8'), crlfDelay: Infinity })) {
   const { id, method, params, result } = JSON.parse(line);
-  if (method === 'initialize') reply(id, { protocolVersion: 1, agentCapabilities: {} });
+  if (method === 'initialize') reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true } });
+  if (method === 'session/load') {
+    if (params.sessionId !== sessionId || params.cwd !== process.cwd()) process.exit(8);
+    resumed = true;
+    reply(id, {});
+  }
   if (method === 'session/new') reply(id, { sessionId });
   if (method === 'session/prompt') {
     const text = params.prompt[0].text;
     if (text.endsWith('hold')) { message('pid=' + process.pid); continue; }
     if (text.startsWith('只读产出物审阅')) {
-      if (!text.includes('远端初稿') || existsSync('.mcp.json')) process.exit(7);
+      if (resumed || !text.includes('远端初稿') || existsSync('.mcp.json')) process.exit(7);
       message('未发现问题\n[VERDICT: PASS]');
       finish(id);
       continue;
     }
     if (text.endsWith('revise')) {
+      if (!resumed || text !== 'revise' || readFileSync('AGENTS.md', 'utf8').includes('同一任务历史对话上下文')) process.exit(9);
       if (readFileSync('draft.md', 'utf8') !== '远端初稿' || !existsSync('large.bin')) process.exit(3);
       unlinkSync('large.bin');
       writeFileSync('draft.md', '远端初稿，已修订');

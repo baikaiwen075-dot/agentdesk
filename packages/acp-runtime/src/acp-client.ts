@@ -22,6 +22,12 @@ interface PendingRequest {
   sessionId?: string;
 }
 
+interface RestoreSessionOptions {
+  sessionId: string;
+  cwd: string;
+  mcpServers?: readonly JsonValue[];
+}
+
 export class AcpClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<number, PendingRequest>();
@@ -70,6 +76,14 @@ export class AcpClient {
     const sessionId = text(result.sessionId);
     if (!sessionId) throw new Error('Missing ACP sessionId');
     return { sessionId };
+  }
+
+  loadSession({ sessionId, cwd, mcpServers = [] }: RestoreSessionOptions) {
+    return this.request('session/load', { sessionId, cwd, mcpServers });
+  }
+
+  resumeSession({ sessionId, cwd, mcpServers = [] }: RestoreSessionOptions) {
+    return this.request('session/resume', { sessionId, cwd, mcpServers });
   }
 
   prompt({ sessionId, prompt, ...options }: ExecutionOptions & { sessionId: string; prompt: string }): Promise<Fields> {

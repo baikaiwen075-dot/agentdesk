@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-const sessionId = 'provider-session';
+let sessionId = 'provider-session';
+const supportsLoad = process.argv.includes('--supports-load');
+const supportsResume = process.argv.includes('--supports-resume');
 const send = (body) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\r\n', 'utf8');
 const reply = (id, result) => send({ id, result });
 const update = (sessionUpdate, details) => send({
@@ -75,7 +77,26 @@ for await (const line of lines) {
     }
     const inherited = Object.keys(process.env).filter((key) =>
       /^AGENTDESK_(?:SECRET_|RELAY_TOKEN|CF_ACCESS_CLIENT_|DAEMON_AUTH_TOKEN)/i.test(key));
-    reply(id, { protocolVersion: 1, agentCapabilities: {}, received: params.clientCapabilities, inherited });
+    const agentCapabilities = {
+      ...(supportsLoad && { loadSession: true }),
+      ...(supportsResume && { sessionCapabilities: { resume: {} } }),
+    };
+    reply(id, { protocolVersion: 1, agentCapabilities, received: params.clientCapabilities, inherited });
+  } else if (method === 'session/load' || method === 'session/resume') {
+    if (method !== (supportsLoad ? 'session/load' : 'session/resume') || !supportsLoad && !supportsResume
+      || params.cwd !== process.cwd() || !Array.isArray(params.mcpServers) || params.mcpServers.length) {
+      throw new Error('Invalid restore request');
+    }
+    if (process.argv.includes('--fail-load')) {
+      send({ id, error: { code: -32000, message: 'Unknown session' } });
+      continue;
+    }
+    sessionId = params.sessionId;
+    if (method === 'session/load') {
+      update('agent_message_chunk', { content: { type: 'text', text: 'historical output' } });
+      update('usage_update', { size: 8192, used: 512, cost: { currency: 'USD', amount: 9 } });
+    }
+    reply(id, {});
   } else if (method === 'session/new') {
     if (process.cwd() !== params.cwd || !Array.isArray(params.mcpServers)) throw new Error('Invalid new session');
     reply(id, { sessionId });

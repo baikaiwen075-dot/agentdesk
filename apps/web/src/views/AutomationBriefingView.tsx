@@ -14,11 +14,11 @@ import { shortTime } from './CockpitView';
 
 export const templates: ScheduleInput[] = [
   { name: '个人早间简报', kind: 'briefing', cronExpr: '30 7 * * *', pushWebhook: true },
-  { name: '02 情报研究每日产线', kind: 'task', cronExpr: '0 8 * * *', department: 'intelligence', permissionMode: 'auto', pushWebhook: true,
+  { name: '02 情报研究每日产线', kind: 'task', cronExpr: '0 8 * * *', department: 'intelligence', permissionMode: 'auto', pushWebhook: true, reuseSession: true,
     prompt: '按今日日期收集最近 24 小时 AI 动态与 GitHub 热门开源项目，核对发布页、许可证与活跃度，按价值排序写入 tech-intelligence-brief.md，并输出简明中文核心摘要。' },
-  { name: '03 甲骨文云与服务运维巡检', kind: 'task', cronExpr: '0 9 * * *', department: 'operations', permissionMode: 'auto', pushWebhook: true,
+  { name: '03 甲骨文云与服务运维巡检', kind: 'task', cronExpr: '0 9 * * *', department: 'operations', permissionMode: 'auto', pushWebhook: true, reuseSession: true,
     prompt: '只读巡检甲骨文云主机 CPU/内存/磁盘、agentdesk-relay 与 agentdesk-daemon 服务及关键端口状态，分析异常日志与安全风险，生成 ops-health-report.md。' },
-  { name: '01 夜间自动化测试与代码巡检', kind: 'task', cronExpr: '0 3 * * *', department: 'software', permissionMode: 'auto', pushWebhook: true,
+  { name: '01 夜间自动化测试与代码巡检', kind: 'task', cronExpr: '0 3 * * *', department: 'software', permissionMode: 'auto', pushWebhook: true, reuseSession: true,
     prompt: '按项目约定运行类型检查与自动化回归测试，汇总通过率、失败用例和风险点，给出复现步骤与修复建议，不修改业务代码。' },
 ];
 const templateIcons = [Sunrise, Radar, Server, ScanLine];
@@ -35,7 +35,9 @@ function ScheduleCard({ schedule: s, edit, read }: {
   const department = s.department ?? project?.department ?? 'software';
   return <article className="schedule-row">
     <div>
-      <div className="row flex-wrap"><h3>{s.name}</h3><span className="pill violet">{DEPARTMENT_LABELS[department]}</span></div>
+      <div className="row flex-wrap"><h3>{s.name}</h3><span className="pill violet">{DEPARTMENT_LABELS[department]}</span>
+        {s.kind === 'task' && s.reuseSession && <span className="pill cyan">单对话续跑</span>}
+      </div>
       <small>{describeCronZh(s.cronExpr)} · {project?.name ?? '全部项目'} · {s.kind === 'task' ? s.providerId : '综合简报'}
         {s.pushWebhook && ' · Telegram 推送'}</small>
     </div>

@@ -66,6 +66,7 @@ export function remoteAdapter(bridge: RemoteWorkerTransport, node: NodeId, taskI
     async probe() { return (await bridge.probeProviders(node, manifest.id))[0] ?? { available: false }; },
     async startSession() {
       if (providerSessionId) options.onProviderSessionId?.(providerSessionId);
+      options.onSessionResumed?.(Boolean(prepared.resumed));
       return sessionId;
     },
     async *prompt(_, prompt) {

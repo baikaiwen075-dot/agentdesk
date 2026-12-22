@@ -58,11 +58,12 @@ function RangeBarChart({ daily, days }: { daily: TelemetryInsights['daily']; day
   const points = daily.slice(-sliceCount);
   const maxTokens = Math.max(1, ...points.map(p => p.tokens));
   const maxCost = Math.max(0.0001, ...points.map(p => p.costUsd));
-  const width = 460;
+  const width = 480;
   const height = 160;
-  const padX = 28;
+  const padLeft = 46;
+  const padRight = 14;
   const padY = 14;
-  const innerW = width - padX * 2;
+  const innerW = width - padLeft - padRight;
   const innerH = height - padY * 2 - 18;
   const slot = innerW / Math.max(1, points.length);
   const barW = Math.max(3, Math.min(10, slot * 0.34));
@@ -81,14 +82,14 @@ function RangeBarChart({ daily, days }: { daily: TelemetryInsights['daily']; day
         {[0, 0.5, 1].map(ratio => {
           const y = padY + innerH * (1 - ratio);
           return <g key={ratio}>
-            <line x1={padX} x2={width - padX} y1={y} y2={y} stroke="var(--border)" strokeDasharray="3 3"/>
-            <text x={padX - 4} y={y + 3} textAnchor="end" className="axis-label">
+            <line x1={padLeft} x2={width - padRight} y1={y} y2={y} stroke="var(--border)" strokeDasharray="3 3"/>
+            <text x={padLeft - 6} y={y + 3} textAnchor="end" className="axis-label">
               {ratio === 0 ? '0' : compactNumber(Math.round(maxTokens * ratio))}
             </text>
           </g>;
         })}
         {points.map((p, i) => {
-          const cx = padX + i * slot + slot / 2;
+          const cx = padLeft + i * slot + slot / 2;
           const th = p.tokens > 0 ? Math.max(2, (p.tokens / maxTokens) * innerH) : 0;
           const ch = p.costUsd > 0 ? Math.max(2, (p.costUsd / maxCost) * innerH) : 0;
           return <g key={p.date}>

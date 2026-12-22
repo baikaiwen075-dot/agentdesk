@@ -29,7 +29,7 @@ const schema = `
     budget_limit_usd REAL, auto_review_provider_id TEXT, auto_review_loop INTEGER, auto_review_max_rounds INTEGER,
     fallback_provider_ids_json TEXT, window_hours INTEGER NOT NULL, push_webhook INTEGER NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, next_run_at TEXT, last_status TEXT,
-    last_task_id TEXT, last_briefing_id TEXT, last_error TEXT
+    last_task_id TEXT, last_briefing_id TEXT, last_error TEXT, reuse_session INTEGER, thread_task_id TEXT
   ) STRICT;
   CREATE INDEX IF NOT EXISTS schedules_due ON schedules(enabled, next_run_at);
   CREATE INDEX IF NOT EXISTS schedules_by_project ON schedules(project_id);
@@ -152,7 +152,7 @@ function decode(row: Row): Record<string, unknown> {
   for (const [key, value] of Object.entries(row)) {
     if (value === null) continue;
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-    const flag = ['enabled', 'push_webhook', 'auto_review_loop', 'memory_enabled', 'use_memory', 'pinned', 'archived'].includes(key);
+    const flag = ['enabled', 'push_webhook', 'auto_review_loop', 'memory_enabled', 'use_memory', 'reuse_session', 'pinned', 'archived'].includes(key);
     data[field] = flag && (value === 0 || value === 1) ? value === 1
       : key.endsWith('_json') || key === 'verify_command' ? JSON.parse(String(value)) : value;
   }
@@ -191,6 +191,8 @@ export class AgentDeskStore {
       if (!projects.has('memory_enabled')) this.db.exec('ALTER TABLE projects ADD COLUMN memory_enabled INTEGER');
       if (!projects.has('permission_mode')) this.db.exec('ALTER TABLE projects ADD COLUMN permission_mode TEXT');
       const scheduleColumns = new Set(this.db.prepare('PRAGMA table_info(schedules)').all().map(row => row.name));
+      if (!scheduleColumns.has('reuse_session')) this.db.exec('ALTER TABLE schedules ADD COLUMN reuse_session INTEGER');
+      if (!scheduleColumns.has('thread_task_id')) this.db.exec('ALTER TABLE schedules ADD COLUMN thread_task_id TEXT');
       if (!scheduleColumns.has('use_memory')) {
         this.db.exec('ALTER TABLE schedules ADD COLUMN use_memory INTEGER');
       }
@@ -415,6 +417,7 @@ export class AgentDeskStore {
   private writeSchedule(s: StoredSchedule, update: boolean) {
     this.writeRow('schedules', s.id, {
       node_id: s.nodeId, use_memory: sqlBoolean(s.useMemory), permission_mode: s.permissionMode,
+      reuse_session: sqlBoolean(s.reuseSession), thread_task_id: s.threadTaskId,
       project_id: s.projectId, name: s.name, kind: s.kind, enabled: Number(s.enabled), cron_expr: s.cronExpr,
       department: s.department, provider_id: s.providerId, prompt: s.prompt, task_title: s.taskTitle,
       role_profile_id: s.roleProfileId, write_scope_json: JSON.stringify(s.writeScope), verify_command: JSON.stringify(s.verifyCommand),

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import type { z } from 'zod';
 import { killProcessTree } from '@agentdesk/acp-runtime';
 import { compileWorkspaceConfig, revokeWorkspaceConfig, type AssetLibrary } from '@agentdesk/config-compiler';
@@ -12,7 +12,7 @@ import {
   CreateMemorySchema, UpdateMemorySchema, type CreateMemory, type UpdateMemory, type MemoryQuery, type RecallMemory,
   ProviderUnavailableError, reviewLines, ScopeConflictError, WorktreeError,
   type NodeDescriptor, type PermissionDecision, type PermissionMode, type PlanSpec, type Project, type ProviderManifest,
-  type RoleProfile, type WorktreeInfo, type ScheduleInput,
+  type RoleProfile, type WorktreeInfo, type ScheduleInput, type StoredSchedule,
 } from '@agentdesk/shared';
 import {
   AdoptRaceSchema, contractBrief, detectScopeConflicts, DispatchPlanSchema, DispatchRaceSchema, DispatchTaskSchema,
@@ -67,6 +67,7 @@ const unsuccessful = (task: StoredTask) => task.status === 'failed' || task.stat
 const invalid = (message: string) => new AgentDeskError('INVALID_STATE', message);
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Task failed';
 const reviewHeadings = ['### 发现的问题', '### 潜在风险与兼容性', '### 安全审查'] as const;
+const followUpInstruction = /^(?:原地追加修改指令(?:（[^）]*）)?|追加对话指令)：\n([\s\S]*)$/;
 
 function translatedReview(original: string, response: string) {
   // A translator has no authority to issue a new verdict, even if it returns several tags.
@@ -132,13 +133,7 @@ export class AgentDeskOrchestrator {
     this.scheduler = new Scheduler(this.store, {
       briefing: input => this.generateBriefing(input),
       completion: id => this.jobs.get(id)?.done,
-      dispatch: s => this.dispatchSingleTask({
-        nodeId: s.nodeId, projectId: s.projectId!, providerId: s.providerId!, prompt: s.prompt!, title: s.taskTitle ?? s.name,
-        department: s.department, roleProfileId: s.roleProfileId, permissionMode: s.permissionMode,
-        writeScope: s.writeScope, useMemory: s.useMemory,
-        verifyCommand: s.verifyCommand, budgetLimitUsd: s.budgetLimitUsd, autoReviewProviderId: s.autoReviewProviderId,
-        autoReviewLoop: s.autoReviewLoop, autoReviewMaxRounds: s.autoReviewMaxRounds, fallbackProviderIds: s.fallbackProviderIds,
-      }),
+      dispatch: s => this.dispatchScheduledTask(s),
       notifyTask: async (schedule, task) => {
         const webhook = this.store.getBriefingWebhook();
         if (!webhook?.enabled) return;
@@ -148,16 +143,19 @@ export class AgentDeskOrchestrator {
         const targetSessionId = (execSessions.findLast(s => s.providerId === task.providerId) ?? execSessions.at(-1))?.id;
         const events = this.store.listTaskEvents(task.id, undefined, 2000);
         let reply = '';
-        let lastSession: string | undefined;
+        let turnEnded = false;
         for (const { event } of events) {
+          if (event.kind === 'diagnostic' && (event.sessionId === 'orchestrator' || event.sessionId === targetSessionId)
+            && followUpInstruction.test(event.message)) reply = '';
+          if (event.sessionId !== targetSessionId) continue;
+          // A queued instruction can arrive before the preceding turn has finished streaming.
+          if (event.kind === 'status' && event.status === 'completed') turnEnded = true;
+          else if (turnEnded && (event.kind === 'message' || (event.kind === 'status' && event.status === 'running'))) {
+            reply = '';
+            turnEnded = false;
+          }
           if (event.kind === 'message' && (!event.channel || event.channel === 'output')) {
-            if (targetSessionId) {
-              if (event.sessionId === targetSessionId) reply += event.text;
-            } else if (lastSession === event.sessionId) reply += event.text;
-            else {
-              reply = event.text;
-              lastSession = event.sessionId;
-            }
+            reply += event.text;
           }
         }
         const delivery = await deliverBriefingWebhook(
@@ -221,7 +219,14 @@ export class AgentDeskOrchestrator {
   }
 
   private isScratchReadOnlySession(worktreePath: string): boolean {
-    return /^(?:ad|run)-[A-Za-z0-9_-]+$/.test(basename(worktreePath));
+    // A Linux controller can receive Windows paths from its worker, and vice versa.
+    return /(?:^|[\\/])(?:ad|run)-[A-Za-z0-9_-]+$/.test(worktreePath);
+  }
+
+  private findResumableProviderSessionId(task: StoredTask, providerId: string, worktreePath: string): string | undefined {
+    return this.store.listSessions(task.id).findLast(s => s.providerId === providerId && s.providerSessionId
+      && !this.isScratchReadOnlySession(s.worktreePath)
+      && (task.nodeId !== this.nodeId || s.worktreePath === worktreePath))?.providerSessionId;
   }
 
   setTaskPermissionMode(taskId: string, permissionMode: PermissionMode | null) {
@@ -582,6 +587,42 @@ export class AgentDeskOrchestrator {
     return planned;
   }
 
+  private async dispatchScheduledTask(s: StoredSchedule): Promise<StoredTask> {
+    const project = this.store.requireProject(s.projectId!);
+    const targetNode = this.route(project, s.nodeId);
+    const options = {
+      providerId: s.providerId!, permissionMode: s.permissionMode, autoReviewProviderId: s.autoReviewProviderId,
+      autoReviewLoop: s.autoReviewLoop, autoReviewMaxRounds: s.autoReviewMaxRounds, fallbackProviderIds: s.fallbackProviderIds,
+    };
+    if (s.reuseSession) {
+      const candidateId = s.threadTaskId ?? s.lastTaskId;
+      let existing = candidateId ? this.store.getTask(candidateId) : undefined;
+      if (existing && existing.projectId === project.id && existing.nodeId === targetNode && !existing.planId && !existing.raceId) {
+        // Recheck current policy even when the existing session can take a queued prompt.
+        this.provider(project, options.providerId);
+        if (project.workspaceMode === 'folder_artifacts' && existing.mergedTargetCommit?.startsWith('archived:')
+          && !this.jobs.has(existing.id) && !this.mutating.has(existing.id)) {
+          const id = existing.id;
+          this.mutating.add(id);
+          try {
+            const wt = await createArtifactWorkspace(project, { ...existing, mergedTargetCommit: undefined }, [], this.artifactExcludes());
+            existing = this.sessions.update(id, { worktreePath: wt.path, mergedTargetCommit: undefined });
+          } finally { this.mutating.delete(id); }
+        }
+        if (!existing.mergedTargetCommit && (this.sessions.canPrompt(existing.id) || this.canReviseTask(existing))) {
+          const stamp = new Date().toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
+          this.sendFollowUpPrompt(existing.id, `[定时执行 · ${stamp}]\n${s.prompt!}`, options);
+          return this.store.requireTask(existing.id);
+        }
+      }
+    }
+    return this.dispatchSingleTask({
+      ...options, nodeId: targetNode, projectId: project.id, prompt: s.prompt!, title: s.taskTitle ?? s.name,
+      department: s.department, roleProfileId: s.roleProfileId, writeScope: s.writeScope, useMemory: s.useMemory,
+      verifyCommand: s.verifyCommand, budgetLimitUsd: s.budgetLimitUsd,
+    });
+  }
+
   async dispatchSingleTask(input: z.input<typeof DispatchTaskSchema>): Promise<StoredTask> {
     if (this.closing) throw invalid('Shutting down');
     const data = DispatchTaskSchema.parse(input);
@@ -844,8 +885,9 @@ export class AgentDeskOrchestrator {
     await worker.call(nodeId, 'check_policy', { providerId: provider.id, projectPolicy: project.dataPolicy });
     signal.throwIfAborted();
     const root = execution?.artifacts ? artifactRoot(project, task) : undefined;
-    const brief = execution && [contractBrief(execution.spec, task.writeScope, execution.artifacts), execution.conversation]
-      .filter(Boolean).join('\n\n');
+    const brief = execution && contractBrief(execution.spec, task.writeScope, execution.artifacts);
+    const conversation = execution?.conversation;
+    const resumeSessionId = conversation ? this.findResumableProviderSessionId(task, provider.id, task.worktreePath!) : undefined;
     const assets = execution && await portableAssets(library, profile, brief ?? '', this.options.resolveSecret);
     if (root) await this.cancellable(task, signal, bridge => bridge.call(nodeId, 'create_workspace', {
       taskId, defaultBranch: project.defaultBranch, parents: [],
@@ -855,12 +897,14 @@ export class AgentDeskOrchestrator {
       const current = this.store.requireProject(task.projectId);
       this.provider(current, provider.id);
       const input: WorkerInput<'prepare_task'> = {
+        resumeSessionId,
         taskId, providerId: provider.id, projectPolicy: current.dataPolicy, assets, writeScope: task.writeScope,
         timeoutMs: this.options.timeoutMs, idleTimeoutMs: this.options.idleTimeoutMs,
       };
       const prepared = await this.cancellable(task, signal, bridge => bridge.call(nodeId, 'prepare_task', input));
       try {
         const response = await this.sessions.run({
+          resumeSessionId, conversation,
           task, project: current, provider, profile, prompt, signal, readOnly: !execution, followUps: execution?.followUps,
           worktree: prepared.worktree, adapterFactory: remoteAdapter(worker, nodeId, taskId, prepared),
           config: { worktreePath: prepared.worktree.path, providerId: provider.id, generatedFiles: [], mountedSkillDirs: [] },
@@ -896,7 +940,8 @@ export class AgentDeskOrchestrator {
       signal.throwIfAborted();
       const project = this.store.requireProject(task.projectId);
       if (artifacts) artifactRoot(project, task);
-      const brief = [contractBrief(spec, task.writeScope, artifacts), conversation].filter(Boolean).join('\n\n');
+      const brief = contractBrief(spec, task.writeScope, artifacts);
+      const resumeSessionId = conversation ? this.findResumableProviderSessionId(task, provider.id, worktree.path) : undefined;
       const config = compileWorkspaceConfig({
         provider, worktreePath: worktree.path, runtimeDir, roleProfile: profile, library,
         contractBriefMarkdown: brief, resolveSecret: this.options.resolveSecret ?? (() => undefined),
@@ -913,7 +958,9 @@ export class AgentDeskOrchestrator {
         config.envOverrides.AGENTDESK_TASK_ID = task.id;
         const current = this.store.requireProject(task.projectId);
         this.provider(current, provider.id);
-        await this.sessions.run({ task, project: current, provider, worktree, config, profile, signal, prompt, followUps });
+        await this.sessions.run({
+          task, project: current, provider, worktree, config, profile, signal, prompt, followUps, resumeSessionId, conversation,
+        });
       } finally {
         if (artifacts) detachReferences(artifactRoot(project, task));
         const retained = revokeWorkspaceConfig(worktree.path, runtimeDir);
@@ -1114,7 +1161,7 @@ export class AgentDeskOrchestrator {
     let lastSession: string | undefined;
     for (const { event } of rows) {
       if (event.kind === 'diagnostic') {
-        const match = /^(?:原地追加修改指令(?:（[^）]*）)?|追加对话指令)：\n([\s\S]+)$/.exec(event.message);
+        const match = followUpInstruction.exec(event.message);
         if (match?.[1]?.trim()) {
           turns.push({ role: '用户', text: match[1].trim() });
           lastSession = undefined;

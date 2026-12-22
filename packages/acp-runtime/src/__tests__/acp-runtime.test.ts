@@ -201,6 +201,34 @@ describe('safe executable and terminal resolution', () => {
 });
 
 describe('stdio ACP', () => {
+  it.each(['--supports-load', '--supports-resume'])('restores a provider session with %s without replaying messages or costs', async flag => {
+    const onProviderSessionId = vi.fn(), onSessionResumed = vi.fn();
+    const adapter = new UniversalAcpAdapter({ manifest: withMode(flag), onProviderSessionId, onSessionResumed });
+    const id = await adapter.startSession({ ...start, resumeSessionId: 'prior-id' });
+    try {
+      expect(onProviderSessionId).toHaveBeenCalledWith('prior-id');
+      expect(onSessionResumed).toHaveBeenCalledWith(true);
+      const events = await collect(adapter.prompt(id, 'meter'));
+      expect(events.filter(e => e.kind === 'message')).toEqual([]);
+      expect(events.filter(e => e.kind === 'usage').map(e => e.usage.directCostUsd)).toEqual([0.25, 0, 0, 0.5]);
+    } finally { await adapter.closeSession(id); }
+  }, 15_000);
+
+  it('falls back to session/new when the provider no longer has the saved session', async () => {
+    const onProviderSessionId = vi.fn(), onSessionResumed = vi.fn();
+    const adapter = new UniversalAcpAdapter({
+      manifest: withMode('--supports-load'), extraArgs: ['--fail-load'], onProviderSessionId, onSessionResumed,
+    });
+    const id = await adapter.startSession({ ...start, resumeSessionId: 'expired' });
+    try {
+      expect(onProviderSessionId).toHaveBeenCalledWith('provider-session');
+      expect(onSessionResumed).toHaveBeenCalledWith(false);
+      const events = await collect(adapter.prompt(id, 'meter'));
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'diagnostic', message: '未能恢复历史会话，已自动开启新会话' }));
+      expect(events.filter(e => e.kind === 'usage')).toHaveLength(4);
+    } finally { await adapter.closeSession(id); }
+  }, 15_000);
+
   it('observes synchronous abort plus throw and always disposes timers and listeners', async () => {
     const controller = new AbortController();
     const remove = vi.spyOn(controller.signal, 'removeEventListener');

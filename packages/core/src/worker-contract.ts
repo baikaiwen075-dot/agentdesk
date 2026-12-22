@@ -45,8 +45,9 @@ export const workerMethods = {
   get_workspace: method(task, worktree),
   prepare_task: method(task.extend({
     providerId: text, projectPolicy: DataPolicySchema, writeScope: SubTaskSpecSchema.shape.writeScope,
+    resumeSessionId: text.optional(),
     assets: assets.optional(), timeoutMs: count.optional(), idleTimeoutMs: count.optional(),
-  }), z.object({ sessionId: id, providerSessionId: text.optional(), worktree }).strict()),
+  }), z.object({ sessionId: id, providerSessionId: text.optional(), resumed: z.boolean().optional(), worktree }).strict()),
   run_turn: method(session.extend({ prompt: text }), ok),
   close_turn: method(session, ok),
   cancel_turn: method(task, ok),

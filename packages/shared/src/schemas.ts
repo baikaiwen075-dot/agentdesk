@@ -478,6 +478,7 @@ export type BriefingInput = z.input<typeof GenerateBriefingSchema>;
 
 const scheduleFields = z.object({
   nodeId: nodeId.optional(),
+  reuseSession: z.boolean().optional(),
   useMemory: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
   ...automation, ...briefingFields, kind: z.enum(['task', 'briefing']), name: text, enabled: z.boolean(),
@@ -500,6 +501,7 @@ export const SchedulePatchSchema = scheduleFields.partial();
 export const ScheduleSchema = scheduleFields.extend({
   id: text, createdAt: timestamp, updatedAt: timestamp, lastRunAt: timestamp.optional(), nextRunAt: timestamp.optional(),
   lastStatus: z.enum(['running', 'succeeded', 'failed']).optional(), lastTaskId: text.optional(),
+  threadTaskId: text.optional(),
   lastBriefingId: text.optional(), lastError: z.string().optional(),
 }).superRefine(checkTaskSchedule);
 export type StoredSchedule = z.infer<typeof ScheduleSchema>;
