@@ -3,7 +3,7 @@ import {
   AlarmClock, CalendarClock, Copy, FileText, Pencil, Play, Plus, Radar, ScanLine, Send, Server, Sparkles, Sunrise, Trash2,
 } from 'lucide-react';
 import {
-  DEPARTMENT_LABELS, describeCronZh, SchedulePatchSchema, type BriefingInput, type ScheduleInput,
+  COLLECTOR_MODE_META, DEPARTMENT_LABELS, describeCronZh, SchedulePatchSchema, type BriefingInput, type ScheduleInput,
   type StoredBriefing, type StoredSchedule,
 } from '@agentdesk/shared';
 import { BriefingFields, ScheduleModal } from '../components/ScheduleModal';
@@ -15,9 +15,11 @@ import { shortTime } from './CockpitView';
 export const templates: ScheduleInput[] = [
   { name: '个人早间简报', kind: 'briefing', cronExpr: '30 7 * * *', pushWebhook: true },
   { name: '02 情报研究每日产线', kind: 'task', cronExpr: '0 8 * * *', department: 'intelligence', permissionMode: 'auto', pushWebhook: true, reuseSession: true,
-    prompt: '按今日日期收集最近 24 小时 AI 动态与 GitHub 热门开源项目，核对发布页、许可证与活跃度，按价值排序写入 tech-intelligence-brief.md，并输出简明中文核心摘要。' },
+    collectorMode: 'tech_intel', skipLlmIfHealthy: false,
+    prompt: '根据采集到的 GitHub、Hacker News 和 Hugging Face 动态，精选值得关注的项目和论文，按价值排序，附来源链接、简明中文摘要与推荐理由。' },
   { name: '03 甲骨文云与服务运维巡检', kind: 'task', cronExpr: '0 9 * * *', department: 'operations', permissionMode: 'auto', pushWebhook: true, reuseSession: true,
-    prompt: '只读巡检甲骨文云主机 CPU/内存/磁盘、agentdesk-relay 与 agentdesk-daemon 服务及关键端口状态，分析异常日志与安全风险，生成 ops-health-report.md。' },
+    collectorMode: 'ops_health', skipLlmIfHealthy: true,
+    prompt: '根据目标节点 CPU/内存/磁盘、agentdesk-relay 与 agentdesk-daemon 服务及监听端口状态，分析异常日志与安全风险，给出排查建议。' },
   { name: '01 夜间自动化测试与代码巡检', kind: 'task', cronExpr: '0 3 * * *', department: 'software', permissionMode: 'auto', pushWebhook: true, reuseSession: true,
     prompt: '按项目约定运行类型检查与自动化回归测试，汇总通过率、失败用例和风险点，给出复现步骤与修复建议，不修改业务代码。' },
 ];
@@ -37,6 +39,10 @@ function ScheduleCard({ schedule: s, edit, read }: {
     <div>
       <div className="row flex-wrap"><h3>{s.name}</h3><span className="pill violet">{DEPARTMENT_LABELS[department]}</span>
         {s.kind === 'task' && s.reuseSession && <span className="pill cyan">单对话续跑</span>}
+        {s.kind === 'task' && s.collectorMode && s.collectorMode !== 'none' && <span className="pill emerald">
+          {COLLECTOR_MODE_META[s.collectorMode].shortLabel}
+          {(s.skipLlmIfHealthy ?? s.collectorMode === 'ops_health') ? ' · 零Token门控' : ' · 单轮研判'}
+        </span>}
       </div>
       <small>{describeCronZh(s.cronExpr)} · {project?.name ?? '全部项目'} · {s.kind === 'task' ? s.providerId : '综合简报'}
         {s.pushWebhook && ' · Telegram 推送'}</small>

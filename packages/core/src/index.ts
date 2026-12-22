@@ -6,6 +6,7 @@ export * from './cost-calculator.js';
 export * from './orchestrator.js';
 export * from './plans.js';
 export * from './briefings.js';
+export * from './collectors.js';
 export * from './memory.js';
 export type { StoredSchedule, StoredBriefing, BriefingWebhookConfig } from '@agentdesk/shared';
 export * from './review-verdict.js';

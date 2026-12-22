@@ -40,7 +40,9 @@ describe('department packs and artifact routes', () => {
       expect(result.json()).toMatchObject({ departmentId: 'learning', rule: { id: 'dept-learning-rule' },
         profile: { id: 'dept-learning-profile' }, mcps: expect.arrayContaining([custom]) });
       expect((await send('POST', 'departments/learning/install')).json()).toEqual(result.json());
-      expect((await send('GET', 'assets')).json().mcps).toHaveLength(3);
+      expect((await send('GET', 'assets')).json().mcps).toEqual([custom]);
+      expect((await send('POST', 'departments/software/install')).statusCode).toBe(200);
+      expect((await send('GET', 'assets')).json().mcps).toEqual([custom, expect.objectContaining({ id: 'deepwiki' })]);
       expect((await send('POST', 'departments/unknown/install')).statusCode).toBe(404);
       const project = await send('POST', 'projects', {
         id: 'p', name: '学习', repoPath: join(root, 'notes'), worktreeRoot: join(root, 'wt'), workspaceMode: 'folder_artifacts',

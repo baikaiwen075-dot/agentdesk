@@ -4,7 +4,7 @@ import { resolveSecretTemplates } from '@agentdesk/config-compiler';
 import {
   AgentDeskError, BriefingWebhookConfigSchema, DEPARTMENTS, DEPARTMENT_LABELS, GenerateBriefingSchema,
   pendingReviews, USD_TO_CNY, type BriefingInput, type BriefingWebhookConfig, type Project, type StoredBriefing,
-  type StoredSchedule, type TokenUsage,
+  COLLECTOR_MODE_META, type CollectorMode, type PipelineSeverity, type StoredSchedule, type TokenUsage,
 } from '@agentdesk/shared';
 import { summarizeUsage } from './cost-calculator.js';
 import { ingestBriefingMemory } from './memory.js';
@@ -83,18 +83,27 @@ export const webhookTestMessage = (): Message => ({
 
 export function formatScheduledTaskPushMessage(
   schedule: StoredSchedule, task: StoredTask, project: Project, assistantReply?: string,
+  pipeline?: { mode: CollectorMode; severity: PipelineSeverity; skippedLlm: boolean; durationMs?: number },
 ): Message {
   const dept = DEPARTMENT_LABELS[task.department ?? project.department ?? 'software'];
   const statusLabel = task.status === 'completed' ? '已完成'
     : task.status === 'reviewing' ? '待审阅'
     : task.status === 'cancelled' ? '已取消' : '执行失败';
-  const badge = task.status === 'completed' || task.status === 'reviewing' ? '【产线完成】' : '【产线异常】';
+  const badge = pipeline?.skippedLlm && pipeline.severity === 'ok' ? '【产线绿灯 · 0 Token】'
+    : pipeline?.severity === 'alert' ? '【产线告警】'
+    : pipeline?.severity === 'warn' ? '【产线预警】'
+    : task.status === 'completed' || task.status === 'reviewing' ? '【产线完成】' : '【产线异常】';
   const lines = [
     `${badge} ${schedule.name}`,
     `部门/项目：${dept} · ${project.name}`,
     `任务：${task.title}`,
     `状态：${statusLabel} · 节点 ${task.nodeId} · 模型 ${task.providerId ?? '未记录'}`,
   ];
+  if (pipeline) {
+    const durationSec = pipeline.durationMs === undefined ? '' : (pipeline.durationMs / 1000).toFixed(2);
+    lines.push(`采集引擎：${COLLECTOR_MODE_META[pipeline.mode].label}${durationSec ? ` · ${durationSec}s` : ''}`
+      + (pipeline.skippedLlm ? ' · 0 Token 绿灯直出' : ' · 单轮 1-shot 研判'));
+  }
   if (task.verificationStatus) lines.push(`自动验证：${task.verificationStatus === 'passed' ? '通过' : '未通过'}`);
   if (task.reviewSummary) {
     const verdict = assessReviewVerdict(task.reviewSummary);

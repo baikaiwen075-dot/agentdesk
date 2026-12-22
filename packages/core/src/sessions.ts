@@ -176,6 +176,14 @@ export class AgentSessions {
     this.push({ taskId, sessionId: 'orchestrator', timestamp: now(), kind: 'diagnostic', level, message });
   }
 
+  recordReport(task: StoredTask, providerId: string, worktreePath: string, text: string) {
+    const session = this.store.createSession({
+      id: randomUUID(), taskId: task.id, providerId, nodeId: task.nodeId, worktreePath,
+    });
+    this.push({ taskId: task.id, sessionId: session.id, timestamp: now(), kind: 'message', channel: 'output', text });
+    this.store.endSession(session.id, 0);
+  }
+
   decide(decision: PermissionDecision, via: DecisionChannel) {
     const record = this.store.transaction(() => {
       const saved = this.store.decideApproval(decision, via);

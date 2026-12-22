@@ -29,7 +29,8 @@ const schema = `
     budget_limit_usd REAL, auto_review_provider_id TEXT, auto_review_loop INTEGER, auto_review_max_rounds INTEGER,
     fallback_provider_ids_json TEXT, window_hours INTEGER NOT NULL, push_webhook INTEGER NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, next_run_at TEXT, last_status TEXT,
-    last_task_id TEXT, last_briefing_id TEXT, last_error TEXT, reuse_session INTEGER, thread_task_id TEXT
+    last_task_id TEXT, last_briefing_id TEXT, last_error TEXT, reuse_session INTEGER, thread_task_id TEXT,
+    collector_mode TEXT, skip_llm_if_healthy INTEGER
   ) STRICT;
   CREATE INDEX IF NOT EXISTS schedules_due ON schedules(enabled, next_run_at);
   CREATE INDEX IF NOT EXISTS schedules_by_project ON schedules(project_id);
@@ -139,6 +140,7 @@ export type DecisionChannel = Exclude<z.infer<typeof viaSchema>, 'policy'>;
 export interface StoredTaskEvent { seq: number; event: AgentEvent }
 export interface UsageFilter { projectId?: string; taskId?: string; providerId?: string }
 type TaskPatch = Partial<Pick<StoredTask, 'department' | 'permissionMode' | 'status' | 'providerId' | 'autoReviewProviderId' | 'branchName' | 'worktreePath'
+  | 'title' | 'prompt' | 'useMemory' | 'roleProfileId' | 'writeScope' | 'verifyCommand' | 'budgetLimitUsd'
   | 'autoReviewLoop' | 'autoReviewMaxRounds' | 'autoReviewRound' | 'fallbackProviderIds' | 'verificationStatus'
   | 'reviewSummary' | 'reviewProviderId' | 'mergedSourceCommit' | 'mergedTargetCommit'>>;
 type Generated<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
@@ -152,7 +154,8 @@ function decode(row: Row): Record<string, unknown> {
   for (const [key, value] of Object.entries(row)) {
     if (value === null) continue;
     const field = key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-    const flag = ['enabled', 'push_webhook', 'auto_review_loop', 'memory_enabled', 'use_memory', 'reuse_session', 'pinned', 'archived'].includes(key);
+    const flag = ['enabled', 'push_webhook', 'auto_review_loop', 'memory_enabled', 'use_memory',
+      'reuse_session', 'skip_llm_if_healthy', 'pinned', 'archived'].includes(key);
     data[field] = flag && (value === 0 || value === 1) ? value === 1
       : key.endsWith('_json') || key === 'verify_command' ? JSON.parse(String(value)) : value;
   }
@@ -191,6 +194,8 @@ export class AgentDeskStore {
       if (!projects.has('memory_enabled')) this.db.exec('ALTER TABLE projects ADD COLUMN memory_enabled INTEGER');
       if (!projects.has('permission_mode')) this.db.exec('ALTER TABLE projects ADD COLUMN permission_mode TEXT');
       const scheduleColumns = new Set(this.db.prepare('PRAGMA table_info(schedules)').all().map(row => row.name));
+      if (!scheduleColumns.has('collector_mode')) this.db.exec('ALTER TABLE schedules ADD COLUMN collector_mode TEXT');
+      if (!scheduleColumns.has('skip_llm_if_healthy')) this.db.exec('ALTER TABLE schedules ADD COLUMN skip_llm_if_healthy INTEGER');
       if (!scheduleColumns.has('reuse_session')) this.db.exec('ALTER TABLE schedules ADD COLUMN reuse_session INTEGER');
       if (!scheduleColumns.has('thread_task_id')) this.db.exec('ALTER TABLE schedules ADD COLUMN thread_task_id TEXT');
       if (!scheduleColumns.has('use_memory')) {
@@ -418,6 +423,7 @@ export class AgentDeskStore {
     this.writeRow('schedules', s.id, {
       node_id: s.nodeId, use_memory: sqlBoolean(s.useMemory), permission_mode: s.permissionMode,
       reuse_session: sqlBoolean(s.reuseSession), thread_task_id: s.threadTaskId,
+      collector_mode: s.collectorMode, skip_llm_if_healthy: sqlBoolean(s.skipLlmIfHealthy),
       project_id: s.projectId, name: s.name, kind: s.kind, enabled: Number(s.enabled), cron_expr: s.cronExpr,
       department: s.department, provider_id: s.providerId, prompt: s.prompt, task_title: s.taskTitle,
       role_profile_id: s.roleProfileId, write_scope_json: JSON.stringify(s.writeScope), verify_command: JSON.stringify(s.verifyCommand),
@@ -564,10 +570,12 @@ export class AgentDeskStore {
     const t = taskSchema.parse({ ...this.requireTask(id), ...patch, updatedAt: now() });
     this.run(`UPDATE tasks SET status=?, provider_id=?, auto_review_provider_id=?, branch_name=?, worktree_path=?,
       review_summary=?, updated_at=?, merged_source_commit=?, merged_target_commit=?, review_provider_id=?,
-      auto_review_loop=?, auto_review_max_rounds=?, auto_review_round=?, fallback_provider_ids_json=?, verification_status=?, department=?, permission_mode=? WHERE id=?`,
+      auto_review_loop=?, auto_review_max_rounds=?, auto_review_round=?, fallback_provider_ids_json=?, verification_status=?, department=?, permission_mode=?,
+      title=?, prompt=?, use_memory=?, role_profile_id=?, write_scope_json=?, verify_command=?, budget_limit_usd=? WHERE id=?`,
       t.status, t.providerId, t.autoReviewProviderId, t.branchName, t.worktreePath, t.reviewSummary, t.updatedAt,
       t.mergedSourceCommit, t.mergedTargetCommit, t.reviewProviderId, sqlBoolean(t.autoReviewLoop), t.autoReviewMaxRounds,
-      t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department, t.permissionMode, id);
+      t.autoReviewRound, JSON.stringify(t.fallbackProviderIds), t.verificationStatus, t.department, t.permissionMode,
+      t.title, t.prompt, sqlBoolean(t.useMemory), t.roleProfileId, JSON.stringify(t.writeScope), JSON.stringify(t.verifyCommand), t.budgetLimitUsd, id);
     return t;
   }
   deleteTask(id: string) { return this.run('DELETE FROM tasks WHERE id=?', id).changes === 1; }

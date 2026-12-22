@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { CalendarClock } from 'lucide-react';
 import {
+  COLLECTOR_MODE_META, COLLECTOR_MODES, type CollectorMode,
   CreateScheduleSchema, describeCronZh, nextCronRunAt, type BriefingInput, type DepartmentId, type PermissionMode, type ScheduleInput,
 } from '@agentdesk/shared';
 import { useAction, useDesk } from '../lib/desk';
@@ -60,6 +61,9 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
   const { api, state, project, notify, schedules } = useDesk();
   const action = useAction();
   const [kind, setKind] = useState(value?.kind ?? 'briefing');
+  const [collectorMode, setCollectorMode] = useState<CollectorMode>(value?.kind === 'task' ? value.collectorMode ?? 'none' : 'none');
+  const [skipLlmIfHealthy, setSkipLlmIfHealthy] = useState(value?.kind === 'task'
+    ? value.skipLlmIfHealthy ?? value.collectorMode === 'ops_health' : false);
   const [department, setDepartment] = useState<DepartmentId | undefined>(value?.department);
   const [brief, setBrief] = useState<BriefingInput>(value?.kind === 'briefing' ? {
     projectId: value.projectId, providerId: value.providerId, pushWebhook: value.pushWebhook, windowHours: value.windowHours,
@@ -101,6 +105,7 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
           kind, department, name: field('name'), enabled: form.has('enabled'), cronExpr,
           ...(kind === 'briefing' ? brief : {
             projectId, providerId, prompt: field('prompt'), taskTitle: field('title') || undefined,
+            ...(collectorMode !== 'none' || value?.collectorMode ? { collectorMode, skipLlmIfHealthy } : {}),
             roleProfileId: profile || undefined, writeScope: paths(field('scope')), ...automation,
             autoReviewProviderId: reviewer, ...executionOptions(execution),
             permissionMode: permissionMode ?? target?.permissionMode ?? 'auto', pushWebhook: pushTaskTelegram, reuseSession,
@@ -149,6 +154,20 @@ export function ScheduleModal({ close, value, id }: { close: () => void; value?:
                 <option key={p.id} value={p.id} disabled={blocked(target, p)}>{p.displayName}</option>)}
             </select></Field>
           </div>
+          <Field label="采集与执行引擎">
+            <select value={collectorMode} onChange={e => {
+              const next = e.target.value as CollectorMode;
+              setCollectorMode(next);
+              setSkipLlmIfHealthy(next === 'ops_health');
+            }}>
+              {COLLECTOR_MODES.map(m => <option key={m} value={m}>{COLLECTOR_MODE_META[m].label}</option>)}
+            </select>
+            <small>{COLLECTOR_MODE_META[collectorMode].description}</small>
+          </Field>
+          {collectorMode !== 'none' && <label className="row"><input type="checkbox" checked={skipLlmIfHealthy}
+            onChange={e => setSkipLlmIfHealthy(e.target.checked)}/>无异常时跳过 AI 调用（绿灯 0 Token 直出并自动归档）</label>}
+          {target && target.workspaceMode !== 'folder_artifacts' && (collectorMode !== 'none' || (department && department !== 'software')) &&
+            <small className="amber">当前项目为 Git 工作树模式；建议为非代码产线新建「产出物工作区（folder_artifacts）」项目以自动归档报告（启用确定性采集时会自动跳过 Git 分支创建）。</small>}
           <Field label="任务标题"><input name="title" defaultValue={value?.taskTitle} placeholder="默认使用定时任务名称"/></Field>
           <Field label="任务指令"><textarea rows={3} name="prompt" defaultValue={value?.prompt} required/></Field>
           <PermissionModeBar value={permissionMode ?? target?.permissionMode ?? 'auto'} change={setPermissionMode}

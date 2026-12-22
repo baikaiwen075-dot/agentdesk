@@ -284,7 +284,12 @@ export function DepartmentPacks({ register }: { register?: Register }) {
             <span className="pill">{pack.recommendedWorkspaceMode === 'git_worktree' ? 'Git Worktree' : '知识库/产出物模式'}</span>
             <span className="pill">{pack.rule.name}</span>
           </div>
-          <div className="row flex-wrap"><small>MCP</small>{pack.mcpIds.map(id => <code key={id}>{id}</code>)}</div>
+          <div className="row flex-wrap"><small>默认 MCP</small>
+            {pack.mcpIds.length ? pack.mcpIds.map(id => <code key={id}>{id}</code>) : <small>无</small>}
+          </div>
+          {pack.optionalMcpIds.length > 0 && <div className="row flex-wrap"><small>按需可选 MCP</small>
+            {pack.optionalMcpIds.map(id => <span className="pill muted" key={id}>{id}</span>)}
+          </div>}
           <div className="row flex-wrap mt-auto">
             <button className={installed ? '' : 'primary'} disabled={busy || library.loading || !!library.error}
               onClick={() => run(async () => {

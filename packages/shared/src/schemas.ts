@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { isValidCronExpression } from './cron.js';
 import {
+  COLLECTOR_MODES, PIPELINE_SEVERITIES,
   BILLING_MODES, DATA_POLICIES, INTEGRATION_TIERS, PERMISSION_MODES, PROTOCOL_VERSION, RISK_LEVELS, TASK_STATUSES,
 } from './constants.js';
 
@@ -476,7 +477,34 @@ const briefingFields = {
 export const GenerateBriefingSchema = z.object(briefingFields).strict();
 export type BriefingInput = z.input<typeof GenerateBriefingSchema>;
 
+export const CollectorModeSchema = z.enum(COLLECTOR_MODES);
+export type CollectorMode = z.infer<typeof CollectorModeSchema>;
+export const PipelineSeveritySchema = z.enum(PIPELINE_SEVERITIES);
+export type PipelineSeverity = z.infer<typeof PipelineSeveritySchema>;
+export const COLLECTOR_MODE_META: Record<CollectorMode, { label: string; shortLabel: string; description: string }> = {
+  none: { label: '纯 AI 自主执行', shortLabel: '纯 AI', description: '由模型自主调用工具完成（适合开放式代码开发与探索任务）' },
+  ops_health: { label: '03 运维确定性采集', shortLabel: '运维采集', description: '零 Token 采集 CPU/内存/磁盘/systemd/日志，绿灯直接归档，异常时单轮 AI 研判' },
+  tech_intel: { label: '02 情报确定性采集', shortLabel: '情报采集', description: '零 Token 拉取 GitHub/AI 公开动态并按记忆去重，交给 AI 单轮精选排序' },
+};
+
+const collected = z.object({
+  severity: PipelineSeveritySchema, collectedAt: timestamp, durationMs: count,
+  headline: text, anomalies: z.array(text), deterministicMarkdown: text,
+  stats: z.record(z.union([z.number().finite(), z.string(), z.boolean()])),
+}).strict();
+export const CollectedPipelineResultSchema = z.discriminatedUnion('mode', [
+  collected.extend({
+    mode: z.literal('ops_health'), reportFileName: z.literal('ops-health-report.md'), compactContext: text.max(4000),
+  }),
+  collected.extend({
+    mode: z.literal('tech_intel'), reportFileName: z.literal('tech-intelligence-brief.md'), compactContext: text.max(10_000),
+  }),
+]);
+export type CollectedPipelineResult = z.infer<typeof CollectedPipelineResultSchema>;
+
 const scheduleFields = z.object({
+  collectorMode: CollectorModeSchema.optional(),
+  skipLlmIfHealthy: z.boolean().optional(),
   nodeId: nodeId.optional(),
   reuseSession: z.boolean().optional(),
   useMemory: z.boolean().optional(),

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  DataPolicySchema, McpServerConfigSchema, ProjectSchema, RoleProfileSchema, RuleAssetSchema,
+  CollectedPipelineResultSchema, DataPolicySchema, McpServerConfigSchema, ProjectSchema, RoleProfileSchema, RuleAssetSchema,
   SubTaskSpecSchema, TaskArtifactContentSchema, TaskArtifactFileSchema, VerifyCommandSchema,
   type AgentEvent, type NodeId, type PermissionDecision, type ProbeResult, type RepositoryInspection,
 } from '@agentdesk/shared';
@@ -34,6 +34,7 @@ const parent = z.object({
 
 // Validate both halves at the network boundary. Only the worker chooses executables and checkout paths.
 export const workerMethods = {
+  collect_ops_health: method(z.object({}).strict(), CollectedPipelineResultSchema),
   check_policy: method(z.object({ providerId: text, projectPolicy: DataPolicySchema }).strict(), ok),
   probe_providers: method(z.object({ providerId: text.optional() }).strict(), z.record(probe)),
   inspect_repository: method(z.object({ repoPath }).strict(), z.object({

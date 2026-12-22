@@ -11,6 +11,7 @@ import {
 } from '@agentdesk/shared';
 import { downloadArtifactChunk, listArtifacts, readArtifact, writeArtifactChunk } from './artifact-workspace.js';
 import { inspectRequest } from './guards.js';
+import { collectOpsHealth } from './collectors.js';
 import type { SessionOptions } from './sessions.js';
 import { verify } from './verify.js';
 import { workerMethods, type PortableAssets, type WorkerInput, type WorkerMethod, type WorkerOutput } from './worker-contract.js';
@@ -287,6 +288,7 @@ export class WorkerExecutor {
   }
 
   private readonly handlers: Handlers = {
+    collect_ops_health: async () => collectOpsHealth(),
     check_policy: async input => { this.provider(input); return null; },
     probe_providers: async ({ providerId }) => {
       const providers = this.options.providers.filter(p => !providerId || p.id === providerId);

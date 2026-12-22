@@ -572,6 +572,8 @@ describe('review and project workflows', () => {
 
   it('features packs, selects folder registration and uses archive controls for folder tasks', () => {
     const hub = render(createElement(AssetHubView));
+    expect(hub).toContain('按需可选 MCP');
+    expect(hub).toContain('sequential-thinking');
     expect(hub.indexOf('数字部门包')).toBeLessThan(hub.indexOf('MCP Servers'));
     for (const pack of DEPARTMENT_PACKS) expect(hub).toContain(pack.name);
     expect(hub).toContain('一键装备部门');
@@ -1477,19 +1479,26 @@ describe('SSR shell', () => {
   it('renders automation templates, briefing controls and three future local triggers', () => {
     const recurring = templates.filter(t => t.kind === 'task');
     expect(recurring.map(t => t.reuseSession)).toEqual([true, true, true]);
+    expect(recurring.map(t => [t.collectorMode, t.skipLlmIfHealthy])).toEqual([
+      ['tech_intel', false], ['ops_health', true], [undefined, undefined],
+    ]);
     const schedule = ScheduleSchema.parse({
       ...recurring[0], id: 'daily', enabled: true, projectId: project.id, providerId: 'codex', createdAt: timestamp, updatedAt: timestamp,
     });
     function View() {
       const base = useDeskModel('');
-      const schedules = { ...base.schedules, data: [schedule] };
-      return createElement(DeskContext.Provider, { value: { ...base, schedules } },
-        createElement(ScheduleModal, { close: vi.fn(), value: recurring[0] }),
+      const ops = ScheduleSchema.parse({ ...schedule, ...recurring[1], id: 'ops' });
+      const schedules = { ...base.schedules, data: [schedule, ops] };
+      const state = { ...base.state, projects: [project] };
+      return createElement(DeskContext.Provider, { value: { ...base, state, schedules } },
+        createElement(ScheduleModal, { close: vi.fn(), value: ops }),
         createElement(AutomationBriefingView), createElement(ScheduleModal, { close: vi.fn() }));
     }
     const html = renderToStaticMarkup(createElement(View));
     for (const label of [...templates.map(t => t.name), '每日综合汇报中心', 'Telegram 推送设置', '最近 7 天',
       'checked=""/>在同一个对话线程中持续运行', '单对话续跑',
+      '情报采集 · 单轮研判', '运维采集 · 零Token门控', '采集与执行引擎', 'value="ops_health" selected=""',
+      'checked=""/>无异常时跳过 AI 调用', '当前项目为 Git 工作树模式', '自动跳过 Git 分支创建',
       '工作日固定时间', '自定义 Cron', '接下来 3 次触发时间', 'type="time"', '同时推送到 Telegram']) expect(html).toContain(label);
     expect(cronPreview('30 7 * * *', new Date(2026, 11, 15, 8)).dates.map(d => d.getDate())).toEqual([16, 17, 18]);
     expect(cronPreview('坏表达式').error).toBeTruthy();

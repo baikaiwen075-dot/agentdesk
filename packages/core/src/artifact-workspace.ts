@@ -1,5 +1,5 @@
 import { constants, lstatSync, mkdirSync, readdirSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { runtimePath } from '@agentdesk/config-compiler';
 import { resolveWorktreePath, type WorktreeDiff } from '@agentdesk/git-worktree';
@@ -211,6 +211,20 @@ function destination(root: string, path: string, excluded: readonly string[]) {
     if (!stat(dir)?.isDirectory() || relative(real(dir), dir)) throw invalid('同步目录包含链接');
   }
   return join(root, path);
+}
+
+export async function writeArtifactReport(project: Project, task: StoredTask, path: string, body: string, excluded: readonly string[]) {
+  const root = artifactRoot(project, task);
+  if (task.mergedTargetCommit || basename(path) !== path) throw invalid('报告路径无效');
+  const target = destination(root, path, excluded);
+  if (stat(target) && !locate(root, path, excluded)) throw invalid('报告目标包含链接或不是普通文件');
+  // A reused task may already have a report. Replace it atomically without following a link.
+  const staging = await mkdtemp(join(root, '.report-'));
+  try {
+    const file = join(staging, path);
+    await writeFile(file, body, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await rename(file, target);
+  } finally { await rm(staging, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
 export async function writeArtifactChunk(root: string, path: string, excluded: readonly string[], offset: number, bytes: Buffer) {
