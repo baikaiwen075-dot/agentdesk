@@ -1,4 +1,4 @@
-# AgentDesk Relay · Oracle Cloud Ubuntu 24.04 LTS
+# AgentDesk 云主控与 Relay · Oracle Cloud Ubuntu 24.04 LTS
 
 [English instructions](#english) · [返回项目首页](../../README.md)
 
@@ -13,6 +13,8 @@
 适用 OCI Ubuntu 24.04 LTS（Ampere ARM64 或 AMD/Intel x64）。以普通用户登录，准备 Git、与 CPU 架构匹配的系统级 Node.js ≥ 22.19（`/usr/bin` 或 `/usr/local/bin`）和 `package.json` 指定的 pnpm。保留 OCI 系统规则，SSH 仅允许自己的管理地址。两种方案都不要把 4789、4790 暴露到公网。
 
 ### 2. 构建与安装
+
+先选择主控。Windows 主控使用下方的 `install-relay.sh`。**云主控**直接用下方的 `install-cloud-control.sh` 替换 Relay 安装命令，首次安装和升级均只运行一个安装器。两种方案共用第 3 节的代理配置。
 
 首次安装在专用目录创建可信副本。将 `REPOSITORY_URL` 换成自己的仓库地址。已有副本时从 `cd` 开始。请使用私密且不记录输出的终端。下方命令默认选择方案 A，选方案 B 时在安装命令末尾加 `--caddy`。脚本只打印所选方案的发布步骤，不修改代理或防火墙。
 
@@ -30,23 +32,22 @@ curl -fsS http://127.0.0.1:4790/relay/health
 
 脚本用普通用户构建 shared、relay-protocol、web 和 relay，通过 sudo 安装并启动 [systemd 服务](agentdesk-relay.service)。服务使用动态低权限用户，内存上限 512 MiB，项目文件须可读。`/etc/agentdesk/relay.env` 归 root 所有，权限 0600，保存两种独立凭据的 SHA-256 摘要。初次生成时立即把终端中的手机链接和 Windows 片段转存到安全位置。重复运行会重建并重启服务，保留原有凭据。初次检查出现 `daemonConnected: false` 属正常现象。
 
-### 可选 · 24/7 云端主控
+### V0.7.5 单进程云主控与升级
 
-先按上节安装 Relay，保留默认监听地址 `127.0.0.1:4790`。在任务空闲时退出 Windows 主控，以仓库所有者登录云端 CLI，在 `/opt/agentdesk` 的私密终端运行
+先结束运行中的任务，退出 Windows 主控。以仓库所有者登录云端 CLI。将可信代码更新到 V0.7.5 后，在私密交互终端运行
 
 ```bash
+cd /opt/agentdesk
+pnpm install --frozen-lockfile
 bash deploy/ubuntu24/install-cloud-control.sh
+curl -fsS http://127.0.0.1:4790/relay/health
 ```
 
-脚本停用 Ubuntu Worker，设置 `RELAY_PRIMARY_NODE_ID=oci-phoenix`，重启 Relay 和 [主控服务](agentdesk-daemon.service)。健康页应显示 `primaryNodeId: "oci-phoenix"`、`daemonConnected: true`。Windows 关机后，手机仍可管理项目、搜索记忆并运行云端任务和定时作业。云端 SQLite 和资产保存在 `/var/lib/agentdesk`，默认工作树在该目录的 `tmp/ad-wt` 下，**不会自动迁移 Windows 数据**。
+脚本停用本机 Relay 和 Worker，只启动 [主控服务](agentdesk-daemon.service)。它在 `127.0.0.1:4790` 提供 PWA、REST、浏览器 `/ws` 和 Worker `/ws/worker`，兼容 `/ws/daemon`。现有 Tunnel 或 Caddy 可继续指向此端口并保留公网 Host。健康页应返回 `primaryNodeId: "oci-phoenix"`、`daemonConnected: true`、`directMode: true`。云端数据保存在 `/var/lib/agentdesk`，工作树默认位于其 `tmp/ad-wt` 下。Windows 数据需另行迁移。
 
-手机原有的持久令牌继续有效。保留第 4 节的 Windows URL 和令牌，将首次输出的 `AGENTDESK_MODE=cloud-worker`、`AGENTDESK_CLIENT_TOKEN` 追加到 `%USERPROFILE%\.agentdesk\relay.env`。若原主控摘要缺失，请使用脚本另行输出的 Worker 令牌。重跑会核验凭据，保留原值且不再显示令牌。
-
-启动 V0.6 的 `AgentDesk.exe` 即可打开云端控制台，并在后台运行 Windows Worker。若设置 `AGENTDESK_WORKER_TOKEN`，它优先于 `AGENTDESK_RELAY_TOKEN`。无需另起 Windows 主控。仅需命令行 Worker 时，可在构建后改用下列命令。
-
-```powershell
-node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\worker-cli.js --node-id local-win
-```
+- 全新安装只显示一次 Worker、手机、桌面三份独立令牌。将 Worker 令牌存入 Windows 的 `AGENTDESK_WORKER_TOKEN`，手机和桌面分别在「连接设置」中使用各自的客户端令牌。
+- 迁移时保留原 `relay.env` 备份和全部持久客户端摘要。已有 Worker 摘要会复用，否则复用原主控摘要，并单独显示一次新的桌面客户端令牌。旧 Windows URL 和 `AGENTDESK_RELAY_TOKEN` 可继续使用。Electron 用户设置 `AGENTDESK_MODE=cloud-worker` 和 `AGENTDESK_CLIENT_TOKEN`。也可使用 [Windows 纯 Node Worker 和 PWA](../windows/README.md)。
+- 重跑会校验并保留 `/etc/agentdesk/daemon.env`（root:root 0600）中的摘要。云主控的撤销、轮换与配对使用该文件中的 `AGENTDESK_CLIENT_TOKEN_HASHES`、`AGENTDESK_WORKER_TOKEN_HASH`、`AGENTDESK_PAIRING_CODE`，修改后运行 `sudo systemctl restart agentdesk-daemon`。查看日志用 `sudo journalctl -u agentdesk-daemon -n 50`。
 
 仅在 Windows 上有仓库时，在「项目管理」选择默认执行节点 `local-win`，填写 Windows 仓库路径并留空主控路径。控制台自动设置 `cloudRepoPath`、`initGit=false` 和主控占位路径。合并在 Windows 执行，产出物任务会回传文件并在云端归档。PWA 根据云端主控心跳显示连接状态。
 
@@ -74,7 +75,7 @@ Windows 控制端连接后，在资产中心选择云端探测 Provider。Git �
 desk.example.com -> http://127.0.0.1:4790
 ```
 
-Path 和 HTTP Host Header 留空，保留公网 `Host` 和全部路径。同一条规则覆盖 PWA、`/api`、`/relay`、`/ws` 和 `/ws/daemon`。无需再装一个连接器、创建指向实例 IP 的 A 记录、开放入站 80/443 或修改 `iptables`。[Tunnel 仅主动向外连接](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/)。如果限制出站流量，检查连接器能否访问 Cloudflare 的 7844 端口。
+Path 和 HTTP Host Header 留空，保留公网 `Host` 和全部路径。同一条规则覆盖 PWA、`/api`、`/relay`、`/ws`、`/ws/daemon` 和直连模式的 `/ws/worker`。无需再装一个连接器、创建指向实例 IP 的 A 记录、开放入站 80/443 或修改 `iptables`。[Tunnel 仅主动向外连接](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/)。如果限制出站流量，检查连接器能否访问 Cloudflare 的 7844 端口。
 
 - **没有隧道**时，先将域名接入 Cloudflare，按[控制台指南](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)创建隧道，在中继所在主机安装并启动 `cloudflared`，连接成功后添加上面的规则。妥善保管连接器安装命令中的令牌。
 - **本地管理隧道**时，参照 [cloudflared-config.yml.example](cloudflared-config.yml.example) 填写 UUID、凭据文件路径和域名。已有配置只需在末尾兜底规则前合并站点规则。使用默认配置路径时运行 `cloudflared tunnel ingress validate`，按[本地管理指南](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)为主机名配置隧道 DNS 并启动或重启连接器。
@@ -84,7 +85,7 @@ Path 和 HTTP Host Header 留空，保留公网 `Host` 和全部路径。同一�
 
 #### 方案 B（备选）：Caddy 自动 HTTPS
 
-不用 Cloudflare 时运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com --caddy`。为实例分配公网 IPv4，在自己的 DNS 服务商处把 `desk` 的 A 记录指向实例，未配置 IPv6 时不要添加 AAAA。安装 [Caddy 2](https://caddyserver.com/docs/install#debian-ubuntu-raspbian) 和 `netfilter-persistent`。仅此方案需要在 [OCI 安全列表或 NSG](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securityrules.htm) 和主机防火墙放行入站 TCP 80、443。
+Windows 主控不用 Cloudflare 时运行 `bash deploy/ubuntu24/install-relay.sh desk.example.com --caddy`。为实例分配公网 IPv4，在自己的 DNS 服务商处把 `desk` 的 A 记录指向实例，未配置 IPv6 时不要添加 AAAA。安装 [Caddy 2](https://caddyserver.com/docs/install#debian-ubuntu-raspbian) 和 `netfilter-persistent`。仅此方案需要在 [OCI 安全列表或 NSG](https://docs.oracle.com/en-us/iaas/Content/Network/Concepts/securityrules.htm) 和主机防火墙放行入站 TCP 80、443。
 
 先检查 `sudo iptables -L INPUT -n --line-numbers`。安装脚本会打印以下 IPv4 命令，请先确认不会覆盖现有来源限制。自定义规则应将允许规则放在适当的拒绝规则之前。启用 IPv6 时也需配置独立的 IPv6 规则。不要清空现有防火墙。[OCI Ubuntu 防火墙说明](https://docs.oracle.com/en-us/iaas/Content/developer/apache-on-ubuntu/01oci-ubuntu-apache-summary.htm)
 
@@ -110,6 +111,8 @@ curl -fsS https://desk.example.com/relay/health
 
 ### 4. Windows 与手机
 
+本节的 Windows 主控命令适用于独立 Relay。云主控请按 [Windows Worker 指南](../windows/README.md) 连接。
+
 先在 Windows 按[本地快速开始](../../README.md)构建。在受保护的用户目录 `%USERPROFILE%\.agentdesk\relay.env` 保存脚本打印的两行，文件仅供当前用户读取。不要放进仓库、日志或截图。
 
 ```dotenv
@@ -134,7 +137,7 @@ node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\cli.js
 
 在可信手机浏览器访问 `https://desk.example.com/relay/health`，启用 Access 时先完成 Zero Trust 登录。确认返回 `daemonConnected: true` 和在线节点后，在同一浏览器打开安装脚本给出的 `https://desk.example.com/#token=<手机令牌>`，可添加到主屏幕。网页会清除地址栏片段并在该浏览器本地保留访问令牌。独立 PWA 若没有共享浏览器存储，可在“连接设置”重新输入手机令牌。清空令牌保存可退出本机。审批前核对任务、命令、目标路径和 diff。设备丢失时务必按下文在服务器撤销令牌。
 
-### 5. 运维与配对
+### 5. 独立 Relay 运维与配对
 
 - `sudo systemctl status agentdesk-relay`、`sudo journalctl -u agentdesk-relay -n 50` 可查看运行状态。健康端点公开协议版本和节点描述。API 的 401 表示手机凭据无效，503 表示主控离线或繁忙，504 表示超时。写请求超时后先查任务状态，避免重复提交。
 - `RELAY_DAEMON_TOKEN_HASH`、`RELAY_WORKER_TOKEN_HASH` 分别对应主控和 Worker，`RELAY_CLIENT_TOKEN_HASHES` 是逗号分隔的客户端摘要。使用 `sudoedit /etc/agentdesk/relay.env` 删除丢失设备对应的摘要或替换泄露的摘要，再执行 `sudo systemctl restart agentdesk-relay`。轮换节点令牌后需同步更新并重启对应节点。生成新令牌时在私密终端运行下方命令，只把第二行写入中继配置。
@@ -152,15 +155,22 @@ Use an OCI ARM64 or x64 VM. Keep SSH restricted to your administrative IP and po
 
 Use a private terminal. The installer builds the relay and PWA, stores only SHA-256 digests of the two tokens in root-only `/etc/agentdesk/relay.env` (0600) and starts the 512 MiB [systemd service](agentdesk-relay.service). Save the credentials securely on first display. Later runs keep them. Check `curl -fsS http://127.0.0.1:4790/relay/health`. Expect `daemonConnected: false` until Windows connects. The selected mode changes the printed instructions only. Configure the proxy yourself.
 
-### Optional 24/7 cloud control
+### V0.7.5 unified cloud control and upgrades
 
-After installing the relay on `127.0.0.1:4790`, finish active tasks and exit the Windows daemon. Authenticate the cloud CLIs as the checkout owner. In a private terminal in `/opt/agentdesk`, run `bash deploy/ubuntu24/install-cloud-control.sh`.
+For cloud control, skip the standalone relay installer in every section. Finish active jobs, exit the Windows daemon and update your trusted checkout. Run these commands as the checkout owner in a private interactive terminal.
 
-The installer disables the Ubuntu worker, sets `RELAY_PRIMARY_NODE_ID=oci-phoenix` and restarts the relay and [control daemon](agentdesk-daemon.service). Check for `primaryNodeId: "oci-phoenix"` and `daemonConnected: true`. Mobile access, memory search, scheduling and cloud tasks continue while Windows is off. Cloud state starts in `/var/lib/agentdesk`, with default worktrees under `tmp/ad-wt` there. Windows data is not copied automatically.
+```bash
+cd /opt/agentdesk
+pnpm install --frozen-lockfile
+bash deploy/ubuntu24/install-cloud-control.sh
+curl -fsS http://127.0.0.1:4790/relay/health
+```
 
-Keep the existing persistent phone tokens and Windows relay URL and token. Append the one-time `AGENTDESK_MODE=cloud-worker` and `AGENTDESK_CLIENT_TOKEN` lines to `%USERPROFILE%\.agentdesk\relay.env`. If the old daemon hash was missing, use the newly printed worker token. Reruns verify and retain credentials without printing them.
+The installer disables both older services. One [daemon](agentdesk-daemon.service) serves the PWA, API, browser WebSocket and incoming workers at `127.0.0.1:4790`. Keep your proxy there and preserve Host. Check for `primaryNodeId: "oci-phoenix"`, `daemonConnected: true` and `directMode: true`. Cloud state lives in `/var/lib/agentdesk`. Windows state stays on Windows.
 
-Start V0.6 `AgentDesk.exe` to open the remote console and run the Windows worker. An explicit `AGENTDESK_WORKER_TOKEN` takes precedence over `AGENTDESK_RELAY_TOKEN`. Skip the Windows daemon launch below. For a CLI-only worker, build on Windows and run `node --env-file="$HOME\.agentdesk\relay.env" .\apps\daemon\dist\worker-cli.js --node-id local-win`.
+Fresh installs display separate worker, phone and desktop credentials once. Migration keeps `relay.env` as a backup and retains existing client hashes. It reuses the worker hash when present, otherwise it reuses the former daemon hash and issues a new desktop client token. Reruns validate and retain the hashes in root-owned `/etc/agentdesk/daemon.env` (0600). To revoke credentials edit `AGENTDESK_CLIENT_TOKEN_HASHES` or `AGENTDESK_WORKER_TOKEN_HASH` there and restart `agentdesk-daemon`.
+
+Use the [Windows Node Worker and PWA](../windows/README.md) or start Electron in `cloud-worker` mode. Existing `/ws/daemon` connections and `AGENTDESK_RELAY_TOKEN` still work alongside the new `/ws/worker` endpoint.
 
 For Windows-only Git projects, select `local-win` as the default execution node, enter the Windows repository path and leave the primary path blank. The console supplies `cloudRepoPath`, `initGit=false` and a placeholder `repoPath` on the primary. Git merges stay on Windows. Folder outputs return to the cloud for archival. The PWA connection indicator follows the control daemon's heartbeat.
 
@@ -171,6 +181,8 @@ After installing the local relay on 127.0.0.1:4790, install and authenticate the
 Trust the relay and worker with task context, portable profile assets and selected MCP secrets. Probe the cloud providers in Asset Hub. For Git tasks, prepare a separate cloud checkout and verify its absolute Linux path in Project Settings. Merges affect that checkout only. Folder tasks copy visible outputs back to Windows for local preview, archive and memory indexing. Local reference directories stay on Windows.
 
 ### Option A (recommended) · Cloudflare Tunnel
+
+For Windows control only, install the standalone relay with the command below. For cloud control, go directly to the hostname configuration.
 
 ```bash
 bash deploy/ubuntu24/install-relay.sh desk.example.com

@@ -7,6 +7,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
+    "worker:start": "node ./apps/daemon/dist/worker-cli.js",
     "desktop:start": "pnpm --filter @agentdesk/web build && pnpm --filter @agentdesk/desktop start",
     "desktop:dist:win": "pnpm --filter @agentdesk/web build && pnpm --filter @agentdesk/desktop dist:win",
     "build": "pnpm -r --if-present build",

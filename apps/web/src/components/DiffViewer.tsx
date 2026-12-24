@@ -21,7 +21,7 @@ export function useTaskDiff(task?: Task) {
   const id = task && canReadWorktree(task, state.health) ? task.id : '';
   const polling = task && active(task);
   const key = id && JSON.stringify([id, task?.worktreePath, polling ? 'active' : task?.updatedAt]);
-  return useResource(key, () => api.diff(id), revision, polling ? 4000 : 0);
+  return useResource(key, () => api.diff(id), revision, polling ? 6000 : 0);
 }
 
 export function DiffViewer({ task, resource, mobile = false }: {

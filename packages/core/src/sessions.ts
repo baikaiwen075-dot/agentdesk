@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { HeadlessJsonAdapter, UniversalAcpAdapter, type AdapterOptions } from '@agentdesk/acp-runtime';
 import {
   AgentDeskError, PermissionDeniedError, ProviderUnavailableError, PROTOCOL_VERSION,
-  type AgentAdapter, type AgentEvent, type CompiledWorkspaceConfig, type DataPolicy, type PermissionDecision,
+  type InvalidationResource, type AgentAdapter, type AgentEvent, type CompiledWorkspaceConfig, type DataPolicy, type PermissionDecision,
   type PermissionRequest, type Project, type ProviderManifest, type RoleProfile, type WorktreeInfo,
 } from '@agentdesk/shared';
 import { calculateUsageCostUsd } from './cost-calculator.js';
@@ -15,6 +15,7 @@ import type { AgentDeskStore, DecisionChannel, StoredTask } from './store.js';
 
 export type AdapterFactory = (provider: ProviderManifest, options: AdapterOptions) => AgentAdapter;
 export type OrchestrationMessage =
+  | { type: 'resource_invalidated'; resource: InvalidationResource }
   | { type: 'task_updated'; task: StoredTask }
   | { type: 'task_deleted'; taskId: string }
   | { type: 'event_push'; event: AgentEvent; seq?: number }
@@ -165,7 +166,7 @@ export class AgentSessions {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(message: OrchestrationMessage) {
+  emit(message: OrchestrationMessage) {
     for (const listener of this.listeners) {
       try { listener({ ...message, version: PROTOCOL_VERSION }); }
       catch { /* A disconnected observer cannot interrupt a task. */ }

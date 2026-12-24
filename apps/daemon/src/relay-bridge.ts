@@ -1,18 +1,13 @@
-import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
-import {
-  workerMethods, type AgentDeskOrchestrator, type RemoteWorkerTransport, type WorkerInput, type WorkerMethod, type WorkerOutput,
-} from '@agentdesk/core';
-import {
-  AgentDeskError, peerNodeId, PROTOCOL_VERSION as version, type AgentEvent, type JsonValue, type NodeDescriptor,
-  type NodeId, type PermissionDecision, type RelayMessage,
-} from '@agentdesk/shared';
+import type { AgentDeskOrchestrator } from '@agentdesk/core';
+import { peerNodeId, PROTOCOL_VERSION as version, type NodeDescriptor, type NodeId, type RelayMessage } from '@agentdesk/shared';
 import {
   decodeRelayMessage, encodeRelayMessage, HttpProxyRequestSchema, HttpProxyResponseSchema,
   MAX_RELAY_FRAME_BYTES, RELAY_CLOSE_CODES, RELAY_FRAME_BUDGET as frameBudget,
 } from '@agentdesk/relay-protocol';
+import { WorkerTransport } from './worker-transport.js';
 
 export interface RelayBridgeOptions {
   url: string;
@@ -60,7 +55,8 @@ export function relayConfig(options: RelayBridgeOptions) {
   if (url.username || url.password || url.search || url.hash || !/^\S+$/.test(options.token)) {
     throw new Error('Use a relay URL without credentials, query or fragment and a separate token');
   }
-  url.pathname = url.pathname.replace(/\/(?:ws\/daemon\/?)?$/, '') + '/ws/daemon';
+  const endpoint = /\/ws\/worker\/?$/.test(url.pathname) ? '/ws/worker' : '/ws/daemon';
+  url.pathname = url.pathname.replace(/\/(?:ws\/(?:daemon|worker)\/?)?$/, '') + endpoint;
   const access = cfAccessCredentials(options.cfAccessClientId, options.cfAccessClientSecret);
   const headers = access && {
     'CF-Access-Client-Id': access.cfAccessClientId,
@@ -104,117 +100,22 @@ function compact(frame: RelayMessage): RelayMessage | undefined {
   }
 }
 
-type WorkerResponse = Extract<RelayMessage, { type: 'worker_rpc_response' }>['response'];
-
-export class RelayBridge implements RemoteWorkerTransport {
-  private readonly pending = new Map<string, (response: WorkerResponse) => void>();
-  private readonly streams = new Map<string, (event: AgentEvent) => void>();
-  private socket?: WebSocket;
+export class RelayBridge extends WorkerTransport {
   private reconnect?: NodeJS.Timeout;
   private watchdog?: NodeJS.Timeout;
   private unsubscribe?: () => void;
   private node?: NodeDescriptor;
-  private readonly peerNodeId: NodeId;
   private attempts = 0;
 
   constructor(
     private readonly config: ReturnType<typeof relayConfig>,
     private readonly app: FastifyInstance,
-    private readonly orchestrator: AgentDeskOrchestrator,
+    orchestrator: AgentDeskOrchestrator,
     private readonly localToken?: string,
-    private readonly broadcast?: (frame: unknown) => void,
+    broadcast?: (frame: unknown) => void,
     localNodeId: NodeId = 'local-win',
   ) {
-    this.peerNodeId = peerNodeId(localNodeId);
-  }
-
-  isNodeOnline(id: NodeId) {
-    return id === this.peerNodeId && this.socket?.readyState === WebSocket.OPEN &&
-      this.orchestrator.store.getNode(id)?.status === 'online';
-  }
-
-  private presence(node: NodeDescriptor) {
-    if (node.status !== 'online') this.rejectPending();
-    const previous = this.orchestrator.store.getNode(node.id);
-    this.orchestrator.store.upsertNode(node);
-    if (previous?.status !== node.status) this.orchestrator.refreshNodeTasks(node.id);
-    this.broadcast?.({ type: 'node_heartbeat', version, node });
-  }
-
-  private rejectPending() {
-    for (const finish of this.pending.values()) finish({ error: { code: -32001, message: 'Target worker node is offline' } });
-  }
-
-  private offline() {
-    this.rejectPending();
-    const peer = this.orchestrator.store.getNode(this.peerNodeId);
-    if (peer && peer.status !== 'offline') this.presence({ ...peer, status: 'offline' });
-  }
-
-  listen(id: string, receive: (event: AgentEvent) => void) {
-    this.streams.set(id, receive);
-    return () => { this.streams.delete(id); };
-  }
-
-  decide(targetNodeId: NodeId, decision: PermissionDecision) {
-    this.send({ type: 'worker_permission_decision', version, targetNodeId, decision });
-  }
-
-  async probeProviders(node: NodeId, providerId?: string) {
-    const results = await this.call(node, 'probe_providers', { providerId });
-    return Object.entries(results).map(([providerId, result]) => ({ providerId, ...result }));
-  }
-
-  inspectRepository(node: NodeId, repoPath: string) { return this.call(node, 'inspect_repository', { repoPath }); }
-
-  private rpc(targetNodeId: NodeId, method: string, params: Record<string, JsonValue>): Promise<JsonValue> {
-    if (!this.isNodeOnline(targetNodeId)) return Promise.reject(new AgentDeskError('INVALID_STATE', 'Target worker node is offline'));
-    const requestId = randomUUID();
-    const data = encodeRelayMessage({ type: 'worker_rpc_request', version, requestId, targetNodeId, method, params });
-    if (Buffer.byteLength(data) > frameBudget) return Promise.reject(new AgentDeskError('INVALID_INPUT', 'Worker payload too large'));
-    return new Promise((resolve, reject) => {
-      const timeout = method === 'run_turn' ? 3_600_000 : 120_000;
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        reject(new AgentDeskError('INVALID_STATE', 'Worker RPC timeout: ' + method));
-      }, timeout);
-      this.pending.set(requestId, response => {
-        clearTimeout(timer);
-        this.pending.delete(requestId);
-        if ('result' in response) resolve(response.result);
-        else reject(new AgentDeskError(response.error.code === -32003 ? 'PRIVACY_POLICY_VIOLATION' : 'INVALID_STATE', response.error.message));
-      });
-      if (!this.socket || this.socket.bufferedAmount > MAX_RELAY_FRAME_BYTES) this.socket?.terminate();
-      else this.socket.send(data);
-    });
-  }
-
-  async call<M extends WorkerMethod>(node: NodeId, method: M, input: WorkerInput<M>): Promise<WorkerOutput<M>> {
-    const json = JSON.stringify(workerMethods[method].input.parse(input));
-    let params = JSON.parse(json);
-    if (Buffer.byteLength(json) > frameBudget - 1024) {
-      const transfer = randomUUID();
-      const bytes = Buffer.from(json);
-      for (let offset = 0; offset < bytes.length; offset += 1024 * 1024) {
-        await this.rpc(node, 'upload_params', { transfer, offset, data: bytes.subarray(offset, offset + 1024 * 1024).toString('base64') });
-      }
-      params = { transfer };
-    }
-    let result = await this.rpc(node, method, params);
-    const segmented = z.object({ transfer: z.string().uuid(), size: z.number().int().positive() }).strict().safeParse(result);
-    if (segmented.success) {
-      const { transfer, size } = segmented.data;
-      const parts: Buffer[] = [];
-      for (let offset = 0; offset < size;) {
-        const data = await this.rpc(node, 'download_result', { transfer, offset });
-        const bytes = Buffer.from(z.string().parse(data), 'base64');
-        if (!bytes.length || offset + bytes.length > size) throw new Error('Invalid worker response chunk');
-        parts.push(bytes);
-        offset += bytes.length;
-      }
-      result = JSON.parse(Buffer.concat(parts).toString('utf8'));
-    }
-    return workerMethods[method].output.parse(result) as WorkerOutput<M>;
+    super(peerNodeId(localNodeId), orchestrator, broadcast);
   }
 
   // The server owns the heartbeat schedule and the SQLite node record.
@@ -252,21 +153,13 @@ export class RelayBridge implements RemoteWorkerTransport {
       try {
         if (binary) throw new Error('Expected text');
         const frame = decodeRelayMessage(data.toString('utf8'));
-        if (frame.type === 'heartbeat' && frame.node.id === this.peerNodeId) {
-          this.presence(frame.node);
-        } else if (frame.type === 'worker_rpc_response') {
-          this.pending.get(frame.requestId)?.(frame.response);
-        } else if (frame.type === 'worker_event' || frame.type === 'worker_permission_request') {
-          if (frame.nodeId !== this.peerNodeId) throw new Error('Wrong worker node');
-          const event: AgentEvent = frame.type === 'worker_event' ? frame.event : { ...frame.request, kind: 'permission_request' };
-          this.streams.get(event.sessionId)?.(event);
-        } else if (frame.type === 'rpc_request') {
+        if (frame.type === 'rpc_request') {
           void this.proxy(socket, frame);
         } else if (frame.type === 'approval_decision') {
           // A competing decision may have already won the transaction.
           try { this.orchestrator.decideApproval(frame.decision, 'mobile'); }
           catch { /* A stale approval must not interrupt unrelated requests. */ }
-        } else throw new Error('Unexpected relay frame');
+        } else this.receiveWorkerFrame(frame);
       } catch { socket.close(RELAY_CLOSE_CODES.INVALID_FRAME, 'Invalid relay frame'); }
     });
     socket.on('error', () => socket.terminate());

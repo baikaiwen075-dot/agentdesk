@@ -10,19 +10,26 @@ import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import { loadProviderManifests, probeAllProviders } from '@agentdesk/acp-runtime';
 import { loadAssetLibrary, SecretStore, writePrivateFile, type AssetLibrary } from '@agentdesk/config-compiler';
-import { generateAccessToken, hashToken, RELAY_CLOSE_CODES, verifyTokenHash } from '@agentdesk/relay-protocol';
+import { generateAccessToken, hashToken, MAX_RELAY_FRAME_BYTES, RELAY_CLOSE_CODES, verifyTokenHash } from '@agentdesk/relay-protocol';
 import { AgentDeskOrchestrator, AgentDeskStore, type OrchestratorOptions } from '@agentdesk/core';
 import {
-  DAEMON_CREDENTIAL, DEFAULT_DAEMON_PORT, NodeDescriptorSchema, NodeIdSchema, PermissionDecisionSchema, PROTOCOL_VERSION, RelayAuthSchema,
+  DAEMON_CREDENTIAL, DEFAULT_DAEMON_PORT, NodeDescriptorSchema, NodeIdSchema, peerNodeId, PermissionDecisionSchema, PROTOCOL_VERSION, RelayAuthSchema,
   type NodeDescriptor, type ProviderManifest,
 } from '@agentdesk/shared';
 import { errorResponse, registerApi } from './api.js';
+import { DirectWorkerHost } from './worker-host.js';
 import { RelayBridge, relayConfig, relayFromEnv, type RelayBridgeOptions } from './relay-bridge.js';
 
 export interface DaemonOptions extends Omit<OrchestratorOptions, 'providers' | 'store' | 'library'> {
   host?: string;
   authToken?: string;
   authTokenHash?: string;
+  clientTokens?: readonly string[];
+  clientTokenHashes?: readonly string[];
+  workerToken?: string;
+  workerTokenHash?: string;
+  pairingCode?: string;
+  publicAccess?: boolean;
   port?: number;
   dataDir?: string;
   dbPath?: string;
@@ -40,7 +47,7 @@ const approval = z.object({
   type: z.literal('approval_decision'), version: z.literal(PROTOCOL_VERSION).optional(),
   decision: PermissionDecisionSchema, decidedVia: z.enum(['desktop', 'mobile', 'api']).default('desktop'),
 }).strict();
-const reserved = (url: string) => /^\/(?:api|ws)(?:[/?]|$)/i.test(url);
+const reserved = (url: string) => /^\/(?:api|ws|relay)(?:[/?]|$)/i.test(url);
 const authFrame = RelayAuthSchema.omit({ nodeId: true }).partial({ version: true });
 const bearer = (header?: string) => /^Bearer +([^\s,]+)$/i.exec(header ?? '')?.[1];
 
@@ -78,18 +85,14 @@ function takeSecrets(dataDir: string) {
   return { get, set };
 }
 
-function daemonDigest(host: string, token?: string, hash?: string) {
-  if (hash !== undefined) {
-    if (!/^[a-f0-9]{64}$/i.test(hash)) throw new Error('Invalid daemon authTokenHash');
-    return hash;
+const list = (value?: string) => value?.split(',').map(item => item.trim()).filter(Boolean) ?? [];
+const pairBody = z.object({ pairingCode: z.string().min(1).max(256), label: z.string().max(128).optional() }).strict();
+
+function credential(value: string, name: string, hashed = false) {
+  if (hashed ? !/^[a-f0-9]{64}$/i.test(value) : !/^[\x21-\x7e]+$/.test(value) || value.includes(',')) {
+    throw new Error('Invalid daemon ' + name);
   }
-  if (token !== undefined) {
-    if (!/^[\x21-\x7e]+$/.test(token) || token.includes(',')) throw new Error('Invalid daemon authToken');
-    return hashToken(token);
-  }
-  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
-    throw new Error('Non-loopback daemon requires AGENTDESK_DAEMON_AUTH_TOKEN or authTokenHash');
-  }
+  return hashed ? value.toLowerCase() : hashToken(value);
 }
 
 function assetSignature(root: string) {
@@ -118,9 +121,40 @@ function defaultPoolTtl() {
 }
 
 export async function createDaemonServer(options: DaemonOptions = {}) {
-  const { relay = relayFromEnv(), authToken = process.env.AGENTDESK_DAEMON_AUTH_TOKEN, authTokenHash, ...localOptions } = options;
+  const {
+    relay = relayFromEnv(), authToken = process.env.AGENTDESK_DAEMON_AUTH_TOKEN,
+    authTokenHash = process.env.AGENTDESK_DAEMON_AUTH_TOKEN_HASH,
+    clientTokens = list(process.env.AGENTDESK_CLIENT_TOKENS),
+    clientTokenHashes = list(process.env.AGENTDESK_CLIENT_TOKEN_HASHES),
+    workerToken = process.env.AGENTDESK_WORKER_TOKEN, workerTokenHash = process.env.AGENTDESK_WORKER_TOKEN_HASH,
+    pairingCode = process.env.AGENTDESK_PAIRING_CODE, publicAccess, ...localOptions
+  } = options;
   const host = options.host === '[::1]' ? '::1' : options.host ?? '127.0.0.1';
-  const digest = daemonDigest(host, authToken, authTokenHash);
+  if (relay && (workerToken !== undefined || workerTokenHash !== undefined)) {
+    throw new Error('Cannot enable both outbound relay bridge and direct worker ingress');
+  }
+  const clientDigests = new Set([
+    ...clientTokens.map(token => credential(token, 'clientTokens')),
+    ...clientTokenHashes.map(hash => credential(hash, 'clientTokenHashes', true)),
+  ]);
+  if (authToken !== undefined) clientDigests.add(credential(authToken, 'authToken'));
+  if (authTokenHash !== undefined) clientDigests.add(credential(authTokenHash, 'authTokenHash', true));
+  const workerPlain = workerToken === undefined ? undefined : credential(workerToken, 'workerToken');
+  const workerDigest = workerTokenHash === undefined ? workerPlain : credential(workerTokenHash, 'workerTokenHash', true);
+  let pairingDigest = pairingCode === undefined ? undefined : credential(pairingCode, 'pairingCode');
+  if ((workerDigest && (clientDigests.has(workerDigest) || workerDigest === pairingDigest))
+      || (pairingDigest && clientDigests.has(pairingDigest))) {
+    throw new Error('Use distinct credentials for clients, worker and pairing');
+  }
+  const publicAccessEnv = ['1', 'true'].includes(process.env.AGENTDESK_PUBLIC_ACCESS ?? '');
+  const directCloud = Boolean(workerDigest || publicAccess || publicAccessEnv || clientTokens.length || clientTokenHashes.length);
+  const requiresAuth = Boolean(clientDigests.size || pairingDigest);
+  if (!requiresAuth) {
+    if (!['127.0.0.1', 'localhost', '::1'].includes(host)) {
+      throw new Error('Non-loopback daemon requires AGENTDESK_DAEMON_AUTH_TOKEN or authTokenHash');
+    }
+    if (directCloud) throw new Error('Direct cloud requires client tokens or a pairing code');
+  }
   const tunnel = relay && relayConfig(relay);
   const port = z.number().int().min(0).max(65535).parse(options.port ?? DEFAULT_DAEMON_PORT);
   const nodeId = NodeIdSchema.parse(options.nodeId ?? process.env.AGENTDESK_NODE_ID
@@ -150,13 +184,20 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const app = Fastify();
   // Relay HTTP calls use app.inject. Give that local hop its own ephemeral credential,
   // so a hash-only daemon never needs the plaintext listener token.
-  const bridgeToken = tunnel && digest ? generateAccessToken() : undefined;
+  const bridgeToken = tunnel && requiresAuth ? generateAccessToken() : undefined;
   const bridgeDigest = bridgeToken && hashToken(bridgeToken);
+  const validClient = (token?: string) => !!token && (
+    [...clientDigests].some(hash => verifyTokenHash(token, hash)) || (bridgeDigest && verifyTokenHash(token, bridgeDigest))
+  );
   for (const node of store.listNodes()) {
     if (node.id !== nodeId && node.status !== 'offline') store.upsertNode({ ...node, status: 'offline' });
   }
   const bridge = tunnel && new RelayBridge(tunnel, app, orchestrator, bridgeToken, broadcast, nodeId);
   if (bridge) orchestrator.setRemoteWorker(bridge);
+  const workerHost = workerDigest ? new DirectWorkerHost({
+    peerNodeId: peerNodeId(nodeId), workerDigest, orchestrator, getCurrentNode: () => currentNode, broadcast,
+  }) : undefined;
+  if (workerHost) orchestrator.setRemoteWorker(workerHost);
   app.setErrorHandler((error, _request, reply) => {
     const { status, ...body } = errorResponse(error);
     return reply.code(status).send(body);
@@ -164,15 +205,22 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   // Local control routes can execute project commands. Apply the same origin check to HTTP and WS upgrades.
   app.addHook('onRequest', async (request, reply) => {
     if (reserved(request.url)) reply.header('Cache-Control', 'no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Referrer-Policy', 'no-referrer');
     const { origin, host: authority } = request.headers;
-    const validHost = !authority || [host, 'localhost', '127.0.0.1', '[::1]', request.socket.localAddress].includes(request.hostname);
+    const validHost = directCloud || !authority || [host, 'localhost', '127.0.0.1', '[::1]', request.socket.localAddress].includes(request.hostname);
     const validOrigin = !origin || origin === 'http://' + authority || origin === 'https://' + authority
       || options.allowedOrigins?.includes(origin);
     if (!validHost || !validOrigin) return reply.code(403).send({ code: 'FORBIDDEN', message: 'Host or origin rejected' });
+    if (directCloud) {
+      const wss = authority && /^[a-z0-9.:[\]-]+$/i.test(authority) ? ' wss://' + authority : '';
+      reply.header('Content-Security-Policy', "default-src 'self'; connect-src 'self'" + wss
+        + "; style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'");
+    }
     const preflight = request.method === 'OPTIONS' && origin && request.headers['access-control-request-method'];
-    if (digest && !preflight && (request.routeOptions.url?.startsWith('/api/v1/') || request.url.startsWith('/api/v1/'))) {
+    if (requiresAuth && !preflight && (request.routeOptions.url?.startsWith('/api/v1/') || request.url.startsWith('/api/v1/'))) {
       const token = bearer(request.headers.authorization);
-      if (!token || !(verifyTokenHash(token, digest) || (bridgeDigest && verifyTokenHash(token, bridgeDigest)))) {
+      if (!validClient(token)) {
         return reply.header('WWW-Authenticate', 'Bearer').code(401).send({ code: 'UNAUTHORIZED', message: 'Unauthorized' });
       }
     }
@@ -181,7 +229,19 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     origin: [...(options.allowedOrigins ?? [])], methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     exposedHeaders: ['X-Has-More'],
   });
-  await app.register(websocket, { options: { maxPayload: 64 * 1024 } });
+  await app.register(websocket, { options: { maxPayload: MAX_RELAY_FRAME_BYTES } });
+  app.websocketServer.on('headers', headers => { headers.push('Cache-Control: no-store'); });
+  const waiting = new WeakSet<WebSocket>();
+  const watchdog = setInterval(() => {
+    for (const socket of app.websocketServer.clients) {
+      if (waiting.has(socket)) socket.terminate();
+      else if (socket.readyState === socket.OPEN) {
+        waiting.add(socket);
+        socket.once('pong', () => waiting.delete(socket));
+        socket.ping();
+      }
+    }
+  }, 25_000).unref();
 
   const authorized = new WeakSet<WebSocket>();
   function broadcast(message: unknown) {
@@ -232,7 +292,10 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     }
     try {
       broadcast({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node: currentNode });
-      if (status === 'online') bridge?.heartbeat(currentNode);
+      if (status === 'online') {
+        bridge?.heartbeat(currentNode);
+        workerHost?.notifyPrimaryHeartbeat(currentNode);
+      }
     } catch (error) {
       console.warn('Heartbeat broadcast failed', error instanceof Error ? error.message : 'Transport error');
     }
@@ -252,6 +315,9 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   app.addHook('preClose', async () => {
     closing = true;
     clearInterval(timer);
+    clearInterval(watchdog);
+    workerHost?.close();
+    for (const socket of app.websocketServer.clients) socket.terminate();
     unsubscribe();
     try { await orchestrator.close(); }
     finally { bridge?.close(); }
@@ -267,7 +333,11 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
     for (const node of store.listNodes()) {
       if (node.id !== nodeId) socket.send(JSON.stringify({ type: 'node_heartbeat', version: PROTOCOL_VERSION, node }));
     }
-    socket.on('message', (data) => {
+    socket.on('message', (data, binary) => {
+      if (binary || !Buffer.isBuffer(data) || data.length > 64 * 1024) {
+        return socket.close(RELAY_CLOSE_CODES.INVALID_FRAME, 'Invalid client frame');
+      }
+      if (socket.readyState !== socket.OPEN) return;
       try {
         const frame = approval.parse(JSON.parse(data.toString('utf8')));
         orchestrator.decideApproval(frame.decision, frame.decidedVia);
@@ -279,31 +349,70 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   }
 
   app.get('/ws', { websocket: true }, (socket, request) => {
-    if (!digest) return attach(socket);
+    if (!requiresAuth) return attach(socket);
     const reject = () => socket.close(RELAY_CLOSE_CODES.UNAUTHORIZED, 'Unauthorized');
     const header = request.headers.authorization;
     if (header !== undefined) {
       const token = bearer(header);
-      return token && verifyTokenHash(token, digest) ? attach(socket) : reject();
+      return validClient(token) ? attach(socket) : reject();
     }
     // Browser clients cannot set upgrade headers. No heartbeat, broadcasts or approvals before authentication.
-    const deadline = setTimeout(reject, 3000);
+    const deadline = setTimeout(reject, 3000).unref();
     socket.once('close', () => clearTimeout(deadline));
     socket.once('message', (data, binary) => {
       clearTimeout(deadline);
-      if (binary || socket.readyState !== socket.OPEN) return reject();
+      if (binary || !Buffer.isBuffer(data) || data.length > 4096 || socket.readyState !== socket.OPEN) return reject();
       try {
         const frame = authFrame.parse(JSON.parse(data.toString('utf8')));
-        if (verifyTokenHash(frame.token, digest)) return attach(socket);
+        if (validClient(frame.token)) return attach(socket);
       } catch { /* Malformed and invalid credentials have the same response. */ }
       reject();
     });
   });
 
+  const canDispatch = () => failures < failureLimit;
+  if (workerHost) {
+    for (const path of ['/ws/worker', '/ws/daemon']) {
+      app.get(path, { websocket: true }, socket => workerHost.attach(socket));
+    }
+  }
+  if (directCloud) {
+    app.get('/relay/health', async () => ({
+      ok: canDispatch(), version: PROTOCOL_VERSION, primaryNodeId: nodeId, daemonConnected: true,
+      workerConnected: workerHost?.isWorkerConnected() ?? false, directMode: true,
+      nodes: store.listNodes().sort((a, b) => a.id.localeCompare(b.id)),
+    }));
+  }
+  if (directCloud || pairingDigest) {
+    let attempts = 0;
+    let resetAt = 0;
+    app.post('/relay/pair', { bodyLimit: 2048 }, async (request, reply) => {
+      const now = Date.now();
+      if (now >= resetAt) {
+        attempts = 0;
+        resetAt = now + 60_000;
+      }
+      if (++attempts > 5) return reply.code(429).send({ code: 'RATE_LIMITED', message: 'Try again later' });
+      const body = pairBody.safeParse(request.body);
+      if (!pairingDigest || !body.success || !verifyTokenHash(body.data.pairingCode, pairingDigest)) {
+        return reply.code(401).send({ code: 'UNAUTHORIZED', message: 'Invalid or missing credentials' });
+      }
+      pairingDigest = undefined;
+      const token = generateAccessToken();
+      clientDigests.add(hashToken(token));
+      return { token };
+    });
+  }
+
   await app.register(async (api) => registerApi(api, {
     orchestrator, providers, probeLocal, nodeId, assetsDir, getAssetLibrary, invalidateAssets,
     resolveSecret, setManagedSecret: secrets.set,
-    currentNode: () => currentNode, canDispatch: () => failures < failureLimit,
+    currentNode: () => currentNode, canDispatch,
+    onResourceInvalidated: resource => {
+      const frame = { type: 'resource_invalidated', version: PROTOCOL_VERSION, resource } as const;
+      broadcast(frame);
+      bridge?.send(frame);
+    },
     onProgress: operation => {
       const frame = { type: 'operation_updated', version: PROTOCOL_VERSION, operation } as const;
       broadcast(frame);
@@ -313,7 +422,7 @@ export async function createDaemonServer(options: DaemonOptions = {}) {
   const web = options.webDistDir && resolve(options.webDistDir);
   if (web && statSync(web, { throwIfNoEntry: false })?.isDirectory()) {
     await app.register(staticFiles, {
-      root: web, allowedPath: (_path, _root, request) => !reserved(request.url),
+      root: web, dotfiles: 'deny', allowedPath: (_path, _root, request) => !reserved(request.url),
     });
     app.setNotFoundHandler((req, reply) => {
       if (req.method === 'GET' && !reserved(req.url) && statSync(join(web, 'index.html'), { throwIfNoEntry: false })?.isFile()) {

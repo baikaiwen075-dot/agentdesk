@@ -1,11 +1,12 @@
 import {
-  EventPushSchema, NodeDescriptorSchema, OperationProgressSchema, PermissionDecisionSchema, PermissionRequestSchema,
+  InvalidationResourceSchema, type InvalidationResource, EventPushSchema, NodeDescriptorSchema, OperationProgressSchema, PermissionDecisionSchema, PermissionRequestSchema,
   PROTOCOL_VERSION, StoredTaskSchema, type AgentEvent, type NodeDescriptor, type OperationProgress,
   type PermissionDecision, type PermissionRequest,
 } from '@agentdesk/shared';
 import type { Channel, Task } from './api.js';
 
 export type Push = { version: typeof PROTOCOL_VERSION } & (
+  | { type: 'resource_invalidated'; resource: InvalidationResource }
   | { type: 'node_heartbeat'; node: NodeDescriptor }
   | { type: 'event_push'; event: AgentEvent; seq?: number; truncated?: true }
   | { type: 'operation_updated'; operation: OperationProgress }
@@ -21,6 +22,9 @@ export function parseFrame(raw: string): Push {
   if (frame?.version !== PROTOCOL_VERSION) throw new Error('协议版本不兼容');
   const version = PROTOCOL_VERSION;
   switch (frame.type) {
+    case 'resource_invalidated':
+      if (Object.keys(frame).length !== 3) throw new Error('无效的资源通知');
+      return { version, type: frame.type, resource: InvalidationResourceSchema.parse(frame.resource) };
     case 'node_heartbeat': return { version, type: frame.type, node: NodeDescriptorSchema.parse(frame.node) };
     case 'event_push': return EventPushSchema.parse(frame);
     case 'operation_updated': return { version, type: frame.type, operation: OperationProgressSchema.parse(frame.operation) };

@@ -4,8 +4,8 @@ import { PERMISSION_MODE_META, type AgentEvent, type PermissionMode, type Provid
 import type { Task, Terminal } from '../lib/api';
 import { useAction, useDesk, useResource } from '../lib/desk';
 import { summarizeReviewFindings } from '../lib/reviewFix';
-import { active, statusText, tokens } from '../lib/state';
-import { ArtifactPreview, hasPreview, useArtifacts } from './ArtifactPreview';
+import { active, canReadWorktree, statusText, tokens } from '../lib/state';
+import { ArtifactPreview } from './ArtifactPreview';
 import { DiffViewer } from './DiffViewer';
 import { ReviewFixModal } from './ReviewFixModal';
 import { ReviewTranslation } from './ReviewTranslation';
@@ -218,9 +218,8 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
   const { api, refresh, notify, tasks, project, state } = useDesk();
   const controlNode = state.health?.nodeId ?? 'local-win';
   const folder = project?.workspaceMode === 'folder_artifacts';
-  const artifacts = useArtifacts(task);
   const tabs: Tab[] = ['进度流'];
-  if (folder || hasPreview(artifacts)) tabs.push('产出物预览');
+  if (folder || canReadWorktree(task, state.health)) tabs.push('产出物预览');
   tabs.push('实时 Diff');
   if (task.reviewSummary) tabs.push('审阅报告');
   tabs.push('契约与信息');
@@ -321,7 +320,7 @@ export function TaskInspector({ task, review, mobileScroll, reviewRequest }: Ins
         <button type="button" onClick={inspectReview}>查看全部审阅意见 →</button>
       </section> : translation}
     </Timeline>}
-    {tab === '产出物预览' && <ArtifactPreview key={task.id} task={task} resource={artifacts}/>}
+    {tab === '产出物预览' && <ArtifactPreview key={task.id} task={task}/>}
     {tab === '实时 Diff' && <DiffViewer task={task} mobile={mobile}/>}
     {tab === '审阅报告' && <ReviewReport task={task} findings={findings} review={review} action={action}/>}
     {tab === '契约与信息' && <Contract task={task}/>}

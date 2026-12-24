@@ -101,14 +101,12 @@ export function useArtifacts(task?: Task) {
   const polling = task && active(task);
   const key = task && canReadWorktree(task, state.health)
     ? JSON.stringify([task.id, task.worktreePath, polling ? 'active' : task.updatedAt]) : '';
-  return useResource(key, () => api.artifacts(task!.id), revision, polling ? 3000 : 0);
+  return useResource(key, () => api.artifacts(task!.id), revision, polling ? 5000 : 0);
 }
 
-export function hasPreview(resource: ReturnType<typeof useArtifacts>) {
-  return resource.data?.files.some(file => ['html', 'markdown', 'svg'].includes(file.kind));
-}
-
-export function ArtifactPreview({ task, resource }: { task: Task; resource: ReturnType<typeof useArtifacts> }) {
+export function ArtifactPreview({ task, resource }: { task: Task; resource?: ReturnType<typeof useArtifacts> }) {
+  const local = useArtifacts(resource ? undefined : task);
+  resource ??= local;
   const { api, notify } = useDesk();
   const { run, error, busy } = useAction();
   const [selection, select] = useState('');

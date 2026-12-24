@@ -99,6 +99,7 @@ function reconcileSelection(previous: State, next: State) {
 
 export function reducer(state: State, action: Action): State {
   switch (action.type) {
+    case 'resource_invalidated': return state;
     case 'snapshot': {
       const next = { ...state, ...action.snapshot };
       if (!selectedProject(next)) next.projectId = next.projects[0]?.id;

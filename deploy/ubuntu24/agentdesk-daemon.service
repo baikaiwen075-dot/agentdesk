@@ -1,7 +1,7 @@
 [Unit]
 Description=AgentDesk OCI control daemon
 Wants=network-online.target
-After=network-online.target agentdesk-relay.service
+After=network-online.target
 
 [Service]
 Type=simple

@@ -10,7 +10,8 @@
     }
   },
   "bin": {
-    "agentdesk-daemon": "./dist/cli.js"
+    "agentdesk-daemon": "./dist/cli.js",
+    "agentdesk-worker": "./dist/worker-cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

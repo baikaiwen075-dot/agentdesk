@@ -5,7 +5,7 @@ export const DEFAULT_WORKTREE_ROOT_NAME = 'ad-wt';
 export const UTF8_PROCESS_ENV = {
   LANG: 'en_US.UTF-8', LC_ALL: 'C.UTF-8', PYTHONUTF8: '1', FORCE_COLOR: '0', NO_COLOR: '1',
 } as const;
-export const DAEMON_CREDENTIAL = /^AGENTDESK_(?:SECRET_|(?:WORKER_TOKEN|RELAY_TOKEN|CLIENT_TOKEN|CF_ACCESS_CLIENT_ID|CF_ACCESS_CLIENT_SECRET|DAEMON_AUTH_TOKEN)$)/i;
+export const DAEMON_CREDENTIAL = /^AGENTDESK_(?:SECRET_|(?:WORKER_TOKEN(?:_HASH)?|RELAY_TOKEN|CLIENT_TOKENS?|CLIENT_TOKEN_HASHES|PAIRING_CODE|CF_ACCESS_CLIENT_ID|CF_ACCESS_CLIENT_SECRET|DAEMON_AUTH_TOKEN(?:_HASH)?)$)/i;
 
 /** Filter the inherited environment before applying explicit per-invocation overrides. */
 export function inheritedEnvironment(base: Record<string, string | undefined>) {

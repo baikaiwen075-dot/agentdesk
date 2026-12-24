@@ -6,7 +6,7 @@ import {
   CreateMemorySchema, MemoryQuerySchema, RecallMemorySchema, UpdateMemorySchema,
   SaveTelegramConfigSchema, TelegramConfigSchema, TestTelegramConfigSchema,
   AgentDeskError, parseMcpImport, PermissionDecisionSchema, ProjectSchema, PROTOCOL_VERSION,
-  type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProbeResult, type ProviderManifest,
+  type InvalidationResource, type AgentDeskErrorCode, type NodeDescriptor, type OperationProgress, type ProbeResult, type ProviderManifest,
 } from '@agentdesk/shared';
 import { buildTerminalLaunchSpec } from '@agentdesk/acp-runtime';
 import { deleteAsset, installDepartment, discoverLocalMcpServers, saveAsset, type AssetLibrary } from '@agentdesk/config-compiler';
@@ -83,6 +83,7 @@ interface ApiOptions {
   assetsDir: string;
   getAssetLibrary: () => AssetLibrary;
   invalidateAssets: () => void;
+  onResourceInvalidated?: (resource: InvalidationResource) => void;
   resolveSecret: (name: string) => string | undefined;
   setManagedSecret: (name: string, value: string) => void;
   currentNode: () => NodeDescriptor;
@@ -92,7 +93,7 @@ interface ApiOptions {
 
 export function registerApi(app: FastifyInstance, {
   orchestrator, providers, probeLocal, nodeId, assetsDir, resolveSecret, setManagedSecret, currentNode, canDispatch, onProgress,
-  getAssetLibrary, invalidateAssets,
+  getAssetLibrary, invalidateAssets, onResourceInvalidated,
 }: ApiOptions) {
   const { store } = orchestrator;
   const taskView = orchestrator.taskView.bind(orchestrator);
@@ -121,13 +122,21 @@ export function registerApi(app: FastifyInstance, {
       }
     },
   };
-  app.get('/health', async () => ({ ok: canDispatch(), version: PROTOCOL_VERSION, nodeId }));
-  app.get('/nodes', async () => {
+  const health = () => ({ ok: canDispatch(), version: PROTOCOL_VERSION, nodeId });
+  function listNodesView() {
     const node = currentNode();
     if (node.status !== 'degraded') return store.listNodes();
     try { return [...store.listNodes().filter((n) => n.id !== nodeId), node]; }
     catch { return [node]; }
-  });
+  }
+  app.get('/health', async () => health());
+  app.get('/nodes', async () => listNodesView());
+  app.get('/bootstrap', async () => ({
+    health: health(), nodes: listNodesView(), providers, projects: store.listProjects(),
+    tasks: store.listTasks().map(taskView),
+    pending: store.listApprovals(undefined, 'pending').map(item => item.request),
+    schedules: store.listSchedules(), briefings: store.listBriefings(undefined, 30), assets: serializeAssets(),
+  }));
   app.get('/providers', async () => providers);
   app.post('/providers/probe', async (req) => {
     const { providerId, nodeId: target } = z.object({
@@ -199,6 +208,7 @@ export function registerApi(app: FastifyInstance, {
   app.delete('/briefings/:id', async (req, reply) => {
     empty.parse(req.body);
     if (!store.deleteBriefing(pathId(req))) throw new AgentDeskError('NOT_FOUND', 'Briefing not found');
+    onResourceInvalidated?.('briefings');
     return reply.code(204).send();
   });
   app.get('/briefings/webhook', async () => store.getBriefingWebhook() ?? null);
@@ -360,9 +370,10 @@ export function registerApi(app: FastifyInstance, {
     empty.parse(req.body);
     const result = installDepartment(assetsDir, pathId(req));
     invalidateAssets();
+    onResourceInvalidated?.('assets');
     return result;
   });
-  app.get('/assets', async () => {
+  function serializeAssets() {
     const library = getAssetLibrary();
     return {
       rules: [...library.rules.values()], skills: [...library.skills.values()],
@@ -374,7 +385,8 @@ export function registerApi(app: FastifyInstance, {
       }),
       profiles: [...library.profiles.values()],
     };
-  });
+  }
+  app.get('/assets', async () => serializeAssets());
   app.get('/assets/mcps/discover', async (req, reply) => {
     z.object({}).strict().parse(req.query);
     reply.header('Cache-Control', 'no-store');
@@ -388,12 +400,14 @@ export function registerApi(app: FastifyInstance, {
       const { createOnly } = z.object({ createOnly: z.literal('1').optional() }).strict().parse(req.query);
       const saved = saveAsset(assetsDir, group, id, { id, ...body }, !!createOnly);
       invalidateAssets();
+      onResourceInvalidated?.('assets');
       return saved;
     });
     app.delete(path, async (req, reply) => {
       empty.parse(req.body);
       deleteAsset(assetsDir, group, pathId(req));
       invalidateAssets();
+      onResourceInvalidated?.('assets');
       return reply.code(204).send();
     });
   }

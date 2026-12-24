@@ -60,24 +60,57 @@ export function useResource<T>(key: string, load: () => Promise<T>, revision = 0
     }
     let stale = false;
     let timer: ReturnType<typeof setTimeout>;
+    const page = pollMs > 0 && typeof document !== 'undefined' ? document : undefined;
+    let generation = 0;
     async function fetchData() {
+      if (page?.hidden) return;
+      const request = ++generation;
       setLoading(true);
       try {
         const data = await load();
-        if (!stale) setResult({ key, data });
+        if (!stale && request === generation) setResult({ key, data });
       } catch (e) {
-        if (!stale) setResult(prev => ({ key, data: prev.key === key ? prev.data : undefined, error: explain(e) }));
+        if (!stale && request === generation) setResult(prev => ({ key, data: prev.key === key ? prev.data : undefined, error: explain(e) }));
       } finally {
-        if (!stale) {
+        if (!stale && request === generation) {
           setLoading(false);
-          if (pollMs) timer = setTimeout(fetchData, pollMs);
+          if (pollMs > 0 && !page?.hidden) timer = setTimeout(fetchData, pollMs);
         }
       }
     }
     void fetchData();
-    return () => { stale = true; clearTimeout(timer); };
+    const visible = () => {
+      clearTimeout(timer);
+      if (!page?.hidden) void fetchData();
+    };
+    page?.addEventListener('visibilitychange', visible);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+      page?.removeEventListener('visibilitychange', visible);
+    };
   }, [key, count, revision, pollMs]);
   return { ...(result.key === key ? result : {}), loading: !!key && (result.key !== key || loading), reload };
+}
+
+// Independent reads (including an invalidation mid-bootstrap) supersede older snapshots.
+function useSeededResource<T>(load: () => Promise<T>) {
+  const [result, setResult] = useState<{ loading: boolean; data?: T; error?: string }>({ loading: true });
+  const generation = useRef(0);
+  const begin = useCallback(() => {
+    const request = ++generation.current;
+    return (data?: T, error?: string) => {
+      if (request !== generation.current) return;
+      setResult(previous => ({ loading: false, data: data ?? previous.data, error }));
+    };
+  }, []);
+  const reload = useCallback(async () => {
+    const finish = begin();
+    setResult(previous => ({ ...previous, loading: true }));
+    try { finish(await load()); return true; }
+    catch (error) { finish(undefined, explain(error)); return false; }
+  }, [begin, load]);
+  return [{ ...result, reload }, begin] as const;
 }
 
 const emptyAssets: Assets = { rules: [], profiles: [], mcps: [], skills: [] };
@@ -121,7 +154,6 @@ export function useDeskModel(token: string) {
   const [attempt, reconnect] = useReducer((n: number) => n + 1, 0);
   const [errors, setErrors] = useState<Partial<Record<Resource, string>>>({});
   const syncError = errors.health ?? '';
-  const degraded = state.health?.ok === false || Object.values(errors).some(Boolean);
   const [wsError, setWsError] = useState('');
   const [eventError, setEventError] = useState('');
   const [revision, bump] = useReducer((n: number) => n + 1, 0);
@@ -132,13 +164,21 @@ export function useDeskModel(token: string) {
   const snapshotBuffer = useRef<Push[] | null>(null);
   const eventBuffer = useRef<{ id: string; events: AgentEvent[] } | null>(null);
   const cursor = useRef<{ id: string; seq: number } | null>(null);
-  const schedules = useResource('schedules', api.schedules, revision, 15_000);
-  const briefings = useResource('briefings', api.briefings, revision, 30_000);
-  const library = useResource('assets', api.assets, revision);
+  const lastSyncedAt = useRef(0);
+  const [schedules, seedSchedules] = useSeededResource(api.schedules);
+  const [briefings, seedBriefings] = useSeededResource(api.briefings);
+  const [library, seedAssets] = useSeededResource(api.assets);
+  const reload = useMemo(() => ({
+    schedules: schedules.reload, briefings: briefings.reload, assets: library.reload,
+  }), [schedules.reload, briefings.reload, library.reload]);
   const tasks = useMemo(() => projectTasks(state), [state.tasks, state.projectId]);
   const task = selectedTask(state, tasks);
 
   const push = useCallback((frame: Push) => {
+    if (frame.type === 'resource_invalidated') {
+      void reload[frame.resource]();
+      return;
+    }
     if (frame.type === 'operation_updated') {
       if (frame.operation.status !== 'running') bump();
       return;
@@ -162,55 +202,107 @@ export function useDeskModel(token: string) {
       if (events.length > 600) events.shift();
     }
     dispatch(frame);
-  }, [api]);
+  }, [api, reload]);
 
   const refresh = useCallback(async () => {
     const concurrent: Push[] = [];
     snapshotBuffer.current = concurrent;
+    const setSchedules = seedSchedules();
+    const setBriefings = seedBriefings();
+    const setAssets = seedAssets();
     bump();
-    await syncSnapshot(api, (key, snapshot, error) => {
-      if (snapshotBuffer.current !== concurrent) return;
-      setErrors(previous => ({ ...previous, [key]: error }));
-      if (key === 'projects') setLoading(false);
-      if (error) return;
+    let success = true;
+    function apply(snapshot: Partial<Snapshot>, replay: Push[]) {
       if (snapshot.health) primaryNodeId.current = snapshot.health.nodeId;
-      if (snapshot.tasks) knownTasks.current = new Set(snapshot.tasks.map(t => t.id));
-      const replay = concurrent.filter(frame => (key === 'tasks' || key === 'pending') && frame.type === 'task_deleted'
-        || key === 'tasks' && frame.type === 'task_updated'
-        || key === 'nodes' && frame.type === 'node_heartbeat'
-        || key === 'pending' && (frame.type === 'approval_request' || frame.type === 'approval_decision'));
+      if (snapshot.tasks) {
+        knownTasks.current = new Set(snapshot.tasks.map(t => t.id));
+        for (const frame of replay) {
+          if (frame.type === 'task_updated') knownTasks.current.add(frame.task.id);
+          if (frame.type === 'task_deleted') knownTasks.current.delete(frame.taskId);
+        }
+      }
       dispatch({ type: 'snapshot', snapshot, concurrent: replay });
-    });
-    if (snapshotBuffer.current === concurrent) snapshotBuffer.current = null;
-  }, [api]);
+    }
+    try {
+      const { schedules, briefings, assets, ...snapshot } = await api.bootstrap();
+      if (snapshotBuffer.current !== concurrent) return;
+      setSchedules(schedules);
+      setBriefings(briefings);
+      setAssets(assets);
+      setErrors({});
+      apply(snapshot, concurrent);
+    } catch (e) {
+      if (snapshotBuffer.current !== concurrent) return;
+      if (e instanceof ApiError && (e.status === 404 || e.status === 413)) {
+        const [, ...loaded] = await Promise.all([
+          syncSnapshot(api, (key, snapshot, error) => {
+            if (snapshotBuffer.current !== concurrent) return;
+            setErrors(previous => ({ ...previous, [key]: error }));
+            if (key === 'projects') setLoading(false);
+            if (error) { success = false; return; }
+            apply(snapshot, concurrent.filter(frame =>
+              (key === 'tasks' || key === 'pending') && frame.type === 'task_deleted'
+              || key === 'tasks' && frame.type === 'task_updated'
+              || key === 'nodes' && frame.type === 'node_heartbeat'
+              || key === 'pending' && (frame.type === 'approval_request' || frame.type === 'approval_decision')));
+          }),
+          reload.schedules(), reload.briefings(), reload.assets(),
+        ]);
+        if (!loaded.every(Boolean)) success = false;
+      } else {
+        success = false;
+        const error = explain(e);
+        setErrors({ health: error });
+        setSchedules(undefined, error);
+        setBriefings(undefined, error);
+        setAssets(undefined, error);
+      }
+    } finally {
+      if (snapshotBuffer.current === concurrent) {
+        if (success) lastSyncedAt.current = Date.now();
+        snapshotBuffer.current = null;
+        setLoading(false);
+      }
+    }
+  }, [api, reload, seedSchedules, seedBriefings, seedAssets]);
 
   useEffect(() => {
     setConnection('connecting');
-    void refresh();
+    let status: Connection = 'connecting';
+    let started = false;
+    const initial = () => {
+      if (started) return;
+      started = true;
+      void refresh();
+    };
     const client = connectSocket({
       token, primaryNodeId: () => primaryNodeId.current, onPush: push, onError: setWsError,
-      onStatus: status => {
-        setConnection(status);
-        if (status === 'online') {
+      onStatus: next => {
+        const recovered = status === 'offline' && next === 'online';
+        status = next;
+        setConnection(next);
+        if (next === 'online') {
           setWsError('');
-          void refresh();
+          if (started && recovered) void refresh();
+          else initial();
         }
       },
     });
-    const visible = () => { if (!document.hidden) void refresh(); };
+    const fallback = setTimeout(initial, 250);
+    const visible = () => {
+      if (!document.hidden && (status !== 'online' || Date.now() - lastSyncedAt.current > 60_000)) {
+        if (!started) initial();
+        else if (!snapshotBuffer.current) void refresh();
+      }
+    };
     document.addEventListener('visibilitychange', visible);
     return () => {
+      clearTimeout(fallback);
       snapshotBuffer.current = null;
       client.close();
       document.removeEventListener('visibilitychange', visible);
     };
   }, [token, push, refresh, attempt]);
-
-  useEffect(() => {
-    if (connection !== 'offline' && !degraded) return;
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
-    return () => clearInterval(timer);
-  }, [connection, degraded, refresh]);
 
   const taskId = task?.id;
   useEffect(() => {

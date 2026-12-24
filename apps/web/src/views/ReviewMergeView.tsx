@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { FileSearch, GitMerge, GitPullRequest, ScanEye, Wrench } from 'lucide-react';
-import { ArtifactPreview, hasPreview, useArtifacts } from '../components/ArtifactPreview';
+import { ArtifactPreview, useArtifacts } from '../components/ArtifactPreview';
 import { ReviewFixModal } from '../components/ReviewFixModal';
 import { ReviewTranslation } from '../components/ReviewTranslation';
 import { DiffViewer, useTaskDiff } from '../components/DiffViewer';
@@ -88,12 +88,12 @@ export function ReviewMergeView({ done }: { done?: () => void }) {
   const [fixing, setFixing] = useState<Task>();
   const { selected, contestants } = reviewSelection(tasks, task);
   const racing = contestants.length > 1;
-  const diff = useTaskDiff(selected);
-  const artifacts = useArtifacts(selected);
   const folder = project?.workspaceMode === 'folder_artifacts';
   const [choice, setChoice] = useState<{ id: string; tab: '产出物预览' | '实时 Diff' }>();
-  const canPreview = folder || hasPreview(artifacts);
-  const tab = selected && choice?.id === selected.id ? choice.tab : folder ? '产出物预览' : '实时 Diff';
+  const canPreview = folder || (selected && canReadWorktree(selected, state.health));
+  const tab = canPreview && selected && choice?.id === selected.id ? choice.tab : folder ? '产出物预览' : '实时 Diff';
+  const diff = useTaskDiff(racing || tab === '实时 Diff' ? selected : undefined);
+  const artifacts = useArtifacts(tab === '产出物预览' ? selected : undefined);
   return <div className={'workbench review' + (racing ? ' racing' : '')}>
     <TaskQueue review/>
     {selected ? <>

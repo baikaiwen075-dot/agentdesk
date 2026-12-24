@@ -16,5 +16,16 @@ export default defineConfig({
       '/ws': { target: daemon, changeOrigin: false, ws: true },
     },
   },
-  build: { outDir: 'dist' },
+  build: {
+    outDir: 'dist',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react';
+          if (id.includes('/node_modules/zod/')) return 'vendor-zod';
+          if (id.includes('/node_modules/lucide-react/')) return 'vendor-icons';
+        },
+      },
+    },
+  },
 });

@@ -5,9 +5,7 @@ import { useAction, useDebouncedQuery, useDesk, useResource } from '../lib/desk'
 import { memoryView, views } from './Header';
 import { Loading, Modal, Notice } from './ui';
 
-export function commandShortcut(event: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey' | 'isComposing'>) {
-  return !event.isComposing && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k';
-}
+export { commandShortcut } from '../lib/shortcuts';
 
 interface Command {
   label: string;

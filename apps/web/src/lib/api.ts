@@ -77,6 +77,17 @@ export interface Assets {
   mcps: McpServerConfig[];
   profiles: RoleProfile[];
 }
+export interface Bootstrap {
+  health: Health;
+  nodes: NodeDescriptor[];
+  providers: ProviderManifest[];
+  projects: Project[];
+  tasks: Task[];
+  pending: PermissionRequest[];
+  schedules: StoredSchedule[];
+  briefings: StoredBriefing[];
+  assets: Assets;
+}
 export type WritableGroup = Exclude<keyof Assets, 'skills'>;
 export type Asset<G extends WritableGroup = WritableGroup> = Assets[G][number];
 export type Usage = UsageRecord & {
@@ -162,6 +173,7 @@ export function createApi(token = '') {
   }
 
   return {
+    bootstrap: () => request<Bootstrap>('/bootstrap'),
     health: () => request<Health>('/health'),
     nodes: () => request<NodeDescriptor[]>('/nodes'),
     providers: () => request<ProviderManifest[]>('/providers'),

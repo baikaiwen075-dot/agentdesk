@@ -1,25 +1,28 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { DepartmentId } from '@agentdesk/shared';
 import { CheckCheck } from 'lucide-react';
 import { DeskContext, useDeskModel } from './lib/desk';
 import { readToken, storeToken } from './lib/auth';
 import { pendingCount } from './lib/state';
 import { useTheme } from './lib/theme';
-import { CommandModal, commandShortcut, type MemoryTarget } from './components/CommandModal';
+import { commandShortcut } from './lib/shortcuts';
+import type { MemoryTarget } from './components/CommandModal';
 import { Sidebar } from './components/Sidebar';
 import { Header, memoryView, SettingsModal, type ThemeControls, views } from './components/Header';
-import { ProjectModal } from './components/ProjectModal';
-import { QuickTaskModal } from './components/QuickTaskModal';
-import { Notice } from './components/ui';
+import { Loading, Notice } from './components/ui';
 import { CockpitView, type CockpitProps } from './views/CockpitView';
-import { AutomationBriefingView } from './views/AutomationBriefingView';
-import { MissionControlView } from './views/MissionControlView';
-import { PlanStudioView } from './views/PlanStudioView';
-import { ReviewMergeView } from './views/ReviewMergeView';
-import { AssetHubView } from './views/AssetHubView';
-import { MemoryVaultView } from './views/MemoryVaultView';
-import { TelemetryNodesView } from './views/TelemetryNodesView';
 import { MobileShell } from './views/MobileShell';
+
+const ProjectModal = lazy(() => import('./components/ProjectModal').then(m => ({ default: m.ProjectModal })));
+const QuickTaskModal = lazy(() => import('./components/QuickTaskModal').then(m => ({ default: m.QuickTaskModal })));
+const AutomationBriefingView = lazy(() => import('./views/AutomationBriefingView').then(m => ({ default: m.AutomationBriefingView })));
+const MissionControlView = lazy(() => import('./views/MissionControlView').then(m => ({ default: m.MissionControlView })));
+const PlanStudioView = lazy(() => import('./views/PlanStudioView').then(m => ({ default: m.PlanStudioView })));
+const ReviewMergeView = lazy(() => import('./views/ReviewMergeView').then(m => ({ default: m.ReviewMergeView })));
+const AssetHubView = lazy(() => import('./views/AssetHubView').then(m => ({ default: m.AssetHubView })));
+const MemoryVaultView = lazy(() => import('./views/MemoryVaultView').then(m => ({ default: m.MemoryVaultView })));
+const TelemetryNodesView = lazy(() => import('./views/TelemetryNodesView').then(m => ({ default: m.TelemetryNodesView })));
+const CommandModal = lazy(() => import('./components/CommandModal').then(m => ({ default: m.CommandModal })));
 
 const media = '(max-width: 767.98px)';
 
@@ -54,7 +57,6 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
     if (requestId) requestAnimationFrame(() => document.getElementById('approval-' + requestId)?.scrollIntoView({ block: 'center' }));
   };
   const pending = pendingCount(state);
-
   useEffect(() => {
     if (mobile || modal) return;
     function shortcut(event: KeyboardEvent) {
@@ -65,12 +67,10 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
   }, [mobile, modal]);
-
   useEffect(() => {
     document.title = (pending ? '(' + pending + ') ' : '') + 'AgentDesk · ' +
       (mobile || preview ? '移动工作区' : views[view]?.label);
   }, [pending, mobile, preview, view]);
-
   return <DeskContext.Provider value={desk}>
     <div className="app" data-theme={theme.theme}>
       {!mobile && <Sidebar {...navigation} navigate={navigate}/>}
@@ -81,21 +81,25 @@ function Workspace({ mobile, token, save, ...theme }: ThemeControls & { mobile: 
         {mobile || preview ? <div className={!mobile ? 'preview' : 'mobile-frame'}>
           <MobileShell createWorkspace={createWorkspace} {...{ register, settings }} {...theme}/>
         </div> : <main className="desktop-main" key={view + '/' + (project?.id ?? '')}>
-          {view === 0 && <CockpitView open={open} register={createWorkspace}/>}
-          {view === 1 && <MissionControlView {...{ register, dispatchTask }} plan={() => setView(2)} review={() => setView(3)}/>}
-          {view === 2 && <PlanStudioView register={register} done={done}/>}
-          {view === 3 && <ReviewMergeView done={done}/>}
-          {view === 4 && <AutomationBriefingView/>}
-          {view === 5 && <AssetHubView register={createWorkspace}/>}
-          {view === memoryView && <MemoryVaultView key={memory?.visit} initialQuery={memory?.query} selectedId={memory?.id}/>}
-          {view === 7 && <TelemetryNodesView/>}
+          <Suspense fallback={<Loading/>}>
+            {view === 0 && <CockpitView open={open} register={createWorkspace}/>}
+            {view === 1 && <MissionControlView {...{ register, dispatchTask }} plan={() => setView(2)} review={() => setView(3)}/>}
+            {view === 2 && <PlanStudioView register={register} done={done}/>}
+            {view === 3 && <ReviewMergeView done={done}/>}
+            {view === 4 && <AutomationBriefingView/>}
+            {view === 5 && <AssetHubView register={createWorkspace}/>}
+            {view === memoryView && <MemoryVaultView key={memory?.visit} initialQuery={memory?.query} selectedId={memory?.id}/>}
+            {view === 7 && <TelemetryNodesView/>}
+          </Suspense>
         </main>}
       </div>
-      {modal === 'command' && !mobile && <CommandModal {...{ navigate, register, dispatchTask, close }}
-        toggleTheme={theme.toggleTheme} openTask={task => open('tasks', task)}/>}
+      <Suspense fallback={<Loading/>}>
+        {modal === 'command' && !mobile && <CommandModal {...{ navigate, register, dispatchTask, close }}
+          toggleTheme={theme.toggleTheme} openTask={task => open('tasks', task)}/>}
 
-      {modal === 'project' && <ProjectModal key={project?.id} close={close} initialDepartment={department}/>}
-      {modal === 'quick' && <QuickTaskModal close={close} done={done}/>}
+        {modal === 'project' && <ProjectModal key={project?.id} close={close} initialDepartment={department}/>}
+        {modal === 'quick' && <QuickTaskModal close={close} done={done}/>}
+      </Suspense>
       {modal === 'settings' && <SettingsModal {...{ token, save, close }}/>}
       {toast && <div className="toast row" role="status"><CheckCheck/>{toast}</div>}
     </div>

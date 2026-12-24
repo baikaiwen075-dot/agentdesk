@@ -763,8 +763,12 @@ export const RelayDecisionSchema = z.object({
   type: z.literal('approval_decision'), version, decision: PermissionDecisionSchema,
   decidedVia: z.enum(['desktop', 'mobile', 'api']).optional(),
 }).strict();
+export const InvalidationResourceSchema = z.enum(['schedules', 'briefings', 'assets']);
+export type InvalidationResource = z.infer<typeof InvalidationResourceSchema>;
+
 export const RelayMessageSchema = z.discriminatedUnion('type', [
   RelayAuthSchema,
+  z.object({ type: z.literal('resource_invalidated'), version, resource: InvalidationResourceSchema }).strict(),
   z.object({
     type: z.literal('worker_rpc_request'), version, requestId: text, targetNodeId: nodeId, method: text,
     params: z.union([z.array(jsonValue), z.record(jsonValue)]).optional(),

@@ -1,19 +1,24 @@
-import { useRef, useState } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
 import { ArrowLeft, ClipboardList, Gauge, FolderPlus, Plug, Plus, Settings2, ShieldAlert } from 'lucide-react';
 import { CockpitView, type CockpitProps } from './CockpitView';
-import { AutomationBriefingView } from './AutomationBriefingView';
-import { DepartmentPacks, McpServers } from './AssetHubView';
-import { Approvals } from '../components/ApprovalCard';
 import { Brand, ConnectionStatus, ProjectPicker, ThemeButton, type ThemeControls } from '../components/Header';
-import { QuickTaskForm } from '../components/QuickTaskModal';
-import { ReviewPanel } from './ReviewMergeView';
-import { RaceComparePanel } from '../components/RaceComparePanel';
-import { ReviewFixModal } from '../components/ReviewFixModal';
-import { TaskInspector } from '../components/TaskInspector';
 import { TaskQueue } from '../components/TaskQueue';
-import { Empty, Tabs } from '../components/ui';
+import { Empty, Loading, Tabs } from '../components/ui';
 import { useDesk } from '../lib/desk';
 import { pendingCount, reviewSelection } from '../lib/state';
+
+const AutomationBriefingView = lazy(() => import('./AutomationBriefingView').then(m => ({ default: m.AutomationBriefingView })));
+const DepartmentPacks = lazy(() => import('./AssetHubView').then(m => ({ default: m.DepartmentPacks })));
+const McpServers = lazy(() => import('./AssetHubView').then(m => ({ default: m.McpServers })));
+const Approvals = lazy(() => import('../components/ApprovalCard').then(m => ({ default: m.Approvals })));
+const QuickTaskForm = lazy(() => import('../components/QuickTaskModal').then(m => ({ default: m.QuickTaskForm })));
+const ReviewPanel = lazy(() => import('./ReviewMergeView').then(m => ({ default: m.ReviewPanel })));
+const RaceComparePanel = lazy(() => import('../components/RaceComparePanel').then(m => ({ default: m.RaceComparePanel })));
+const ReviewFixModal = lazy(() => import('../components/ReviewFixModal').then(m => ({ default: m.ReviewFixModal })));
+// Static rendering of an already opened task must include its inspector.
+const TaskInspector = import.meta.env.SSR
+  ? (await import('../components/TaskInspector')).TaskInspector
+  : lazy(() => import('../components/TaskInspector').then(m => ({ default: m.TaskInspector })));
 
 export function MobileShell({ settings, register, createWorkspace = register, theme, toggleTheme }: Partial<ThemeControls> & { createWorkspace?: CockpitProps['register']; settings: () => void; register: () => void }) {
   const { state, project, task, tasks, dispatch } = useDesk();
@@ -51,32 +56,34 @@ export function MobileShell({ settings, register, createWorkspace = register, th
       <button className="icon" aria-label="连接设置" onClick={settings}><Settings2/></button>
     </header>
     <main className="mobile-main" ref={main} key={[project?.id, tab, detailTask?.id].join('/')}>
-      {tab === '驾驶舱' ? <CockpitView open={open} register={createWorkspace}/> : tab === '定时与汇报' ? <>
-        <button className="ghost" onClick={() => select('驾驶舱')}><ArrowLeft/>返回驾驶舱</button>
-        <AutomationBriefingView/>
-      </> : tab === 'MCP' ? <section className="panel scroll">
-        <Tabs tabs={['数字部门包', 'MCP Servers'] as const} current={assetTab} onChange={setAssetTab}/>
-        {assetTab === '数字部门包' ? <DepartmentPacks register={createWorkspace}/> : <McpServers/>}
-      </section> : tab === '审批' ? <Approvals mobile/> : <>
-        {detailTask ? <>
-          <TaskInspector task={detailTask} mobileScroll={main} reviewRequest={detail?.report ? detail : undefined}/>
-          {project?.workspaceMode === 'folder_artifacts' && detailTask.status === 'reviewing' &&
-            <div className="stack mobile-archive">
-              {contestants.length > 1 && <RaceComparePanel selected={detailTask} tasks={contestants}/>}
-              <ReviewPanel key={detailTask.id} task={detailTask} racing={contestants.length > 1} fix={() => setFixing(detailTask.id)}/>
-              {fixing === detailTask.id && <ReviewFixModal task={detailTask} project={project} close={() => setFixing(undefined)} done={() => setFixing(undefined)}/>}
-            </div>}
-        </> : <>
-          <ProjectPicker register={register}/>
-          {!project ? <Empty icon={FolderPlus} title="请先选择项目">
-            <button className="primary" onClick={register}>注册项目</button>
-          </Empty> : tab === '任务' ? <TaskQueue open={({ id, raceId }, report) => inspect({ id, projectId: project.id, raceId, report })}/> :
-            <section className="panel scroll p-4">
-              <h2 className="mb-4"><Plus/>快速派单</h2>
-              <QuickTaskForm mobile done={({ id, raceId }) => { select('任务'); inspect({ id, projectId: project.id, raceId }); }}/>
-            </section>}
+      <Suspense fallback={<Loading/>}>
+        {tab === '驾驶舱' ? <CockpitView open={open} register={createWorkspace}/> : tab === '定时与汇报' ? <>
+          <button className="ghost" onClick={() => select('驾驶舱')}><ArrowLeft/>返回驾驶舱</button>
+          <AutomationBriefingView/>
+        </> : tab === 'MCP' ? <section className="panel scroll">
+          <Tabs tabs={['数字部门包', 'MCP Servers'] as const} current={assetTab} onChange={setAssetTab}/>
+          {assetTab === '数字部门包' ? <DepartmentPacks register={createWorkspace}/> : <McpServers/>}
+        </section> : tab === '审批' ? <Approvals mobile/> : <>
+          {detailTask ? <>
+            <TaskInspector task={detailTask} mobileScroll={main} reviewRequest={detail?.report ? detail : undefined}/>
+            {project?.workspaceMode === 'folder_artifacts' && detailTask.status === 'reviewing' &&
+              <div className="stack mobile-archive">
+                {contestants.length > 1 && <RaceComparePanel selected={detailTask} tasks={contestants}/>}
+                <ReviewPanel key={detailTask.id} task={detailTask} racing={contestants.length > 1} fix={() => setFixing(detailTask.id)}/>
+                {fixing === detailTask.id && <ReviewFixModal task={detailTask} project={project} close={() => setFixing(undefined)} done={() => setFixing(undefined)}/>}
+              </div>}
+          </> : <>
+            <ProjectPicker register={register}/>
+            {!project ? <Empty icon={FolderPlus} title="请先选择项目">
+              <button className="primary" onClick={register}>注册项目</button>
+            </Empty> : tab === '任务' ? <TaskQueue open={({ id, raceId }, report) => inspect({ id, projectId: project.id, raceId, report })}/> :
+              <section className="panel scroll p-4">
+                <h2 className="mb-4"><Plus/>快速派单</h2>
+                <QuickTaskForm mobile done={({ id, raceId }) => { select('任务'); inspect({ id, projectId: project.id, raceId }); }}/>
+              </section>}
+          </>}
         </>}
-      </>}
+      </Suspense>
     </main>
     <nav className="bottom-nav" aria-label="移动导航">
       {[{ label: '驾驶舱', Icon: Gauge }, { label: '审批', Icon: ShieldAlert }, { label: '任务', Icon: ClipboardList }, { label: '派单', Icon: Plus },
